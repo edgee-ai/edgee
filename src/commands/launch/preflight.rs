@@ -45,6 +45,10 @@ pub(super) fn check(command: &Command) -> Result<()> {
             "kilo",
             "Kilo Code is not installed. Install it with `npm install -g @kilocode/cli`",
         ),
+        Command::Agy(_) => (
+            "agy",
+            "Antigravity CLI is not installed. Install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash`",
+        ),
         Command::CopilotCli(_) => (
             "copilot",
             "GitHub Copilot CLI is not installed. Install it from https://github.com/github/copilot-cli",

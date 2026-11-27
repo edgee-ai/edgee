@@ -46,6 +46,7 @@ pub struct Profile {
     pub deepseek: Option<ProviderConfig>,
     pub kimi: Option<ProviderConfig>,
     pub kilo: Option<ProviderConfig>,
+    pub antigravity: Option<ProviderConfig>,
     pub copilot: Option<ProviderConfig>,
     pub cursor: Option<ProviderConfig>,
 }
@@ -53,7 +54,7 @@ pub struct Profile {
 impl Profile {
     /// The provider config for a canonical provider key (`claude`,
     /// `claude_desktop`, `codebuddy`, `codex`, `codex_desktop`, `opencode`,
-    /// `crush`, `pi`, `deepseek`, `kimi`, `kilo`, `copilot`, `cursor`), if present.
+    /// `crush`, `pi`, `deepseek`, `kimi`, `kilo`, `antigravity`, `copilot`, `cursor`), if present.
     pub fn provider(&self, key: &str) -> Option<&ProviderConfig> {
         match key {
             "claude" => self.claude.as_ref(),
@@ -67,6 +68,7 @@ impl Profile {
             "deepseek" => self.deepseek.as_ref(),
             "kimi" => self.kimi.as_ref(),
             "kilo" => self.kilo.as_ref(),
+            "antigravity" => self.antigravity.as_ref(),
             "copilot" => self.copilot.as_ref(),
             "cursor" => self.cursor.as_ref(),
             _ => None,
@@ -99,6 +101,7 @@ impl Profile {
         self.pi = None;
         self.deepseek = None;
         self.kilo = None;
+        self.antigravity = None;
         self.copilot = None;
         self.cursor = None;
     }

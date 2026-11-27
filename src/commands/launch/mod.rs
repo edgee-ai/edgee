@@ -4,6 +4,7 @@
 //! live in [`README.md`](README.md) in this directory. Read that before adding
 //! a new agent.
 
+pub mod agy;
 pub mod claude;
 pub mod claude_desktop;
 mod claude_mods;
@@ -62,6 +63,8 @@ enum Command {
     Kimi(kimi::Options),
     /// Kilo Code CLI
     Kilo(kilo::Options),
+    /// Antigravity CLI
+    Agy(agy::Options),
     /// GitHub Copilot CLI
     #[command(name = "copilot-cli")]
     CopilotCli(copilot_cli::Options),
@@ -124,6 +127,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         Command::Deepseek(o) => deepseek::run(o, reroute).await,
         Command::Kimi(o) => kimi::run(o, reroute).await,
         Command::Kilo(o) => kilo::run(o, reroute).await,
+        Command::Agy(o) => agy::run(o, reroute).await,
         Command::CopilotCli(o) => copilot_cli::run(o, reroute).await,
         Command::Intellij(o) => intellij::run(o, reroute).await,
         Command::Phpstorm(o) => phpstorm::run(o, reroute).await,
@@ -533,6 +537,34 @@ mod tests {
             },
             other => panic!("wrong subcommand: {other:?}"),
         }
+    }
+
+    fn agy_args(argv: &[&str]) -> Vec<String> {
+        let opts = crate::Options::try_parse_from(argv).expect("parses");
+        assert!(
+            opts.profile.is_none(),
+            "edgee consumed a flag meant for the agent: {argv:?}"
+        );
+        match opts.command {
+            crate::commands::Command::Launch(launch) => match launch.command {
+                Command::Agy(c) => c.args,
+                other => panic!("wrong target: {other:?}"),
+            },
+            other => panic!("wrong subcommand: {other:?}"),
+        }
+    }
+
+    // Issue #222: `edgee launch agy -c` used to fail with "unrecognized
+    // subcommand". `-c` is agy's `--continue`, and like `-p/--print` and
+    // `--model` it must reach agy untouched.
+    #[test]
+    fn agy_passes_agent_flags_through_verbatim() {
+        assert_eq!(agy_args(&["edgee", "launch", "agy", "-c"]), ["-c"]);
+        assert_eq!(
+            agy_args(&["edgee", "launch", "agy", "--model", "google/gemini-3-pro", "-p", "my prompt"]),
+            ["--model", "google/gemini-3-pro", "-p", "my prompt"],
+        );
+        assert_eq!(agy_args(&["edgee", "launch", "agy", "--", "-c"]), ["-c"]);
     }
 
     fn pi_args(argv: &[&str]) -> Vec<String> {

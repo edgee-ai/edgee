@@ -33,6 +33,7 @@ const PROVIDERS: &[&str] = &[
     "deepseek",
     "kimi",
     "kilo",
+    "antigravity",
     "cursor",
     "copilot",
 ];
