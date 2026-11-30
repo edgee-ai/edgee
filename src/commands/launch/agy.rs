@@ -4,21 +4,30 @@
 //!
 //! `AGY_LLM_GATEWAY_URL` switches agy to a gateway and skips Google sign-in
 //! (<https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway>).
-//! `_WIRE_PROTOCOL=openai` makes it POST OpenAI Chat Completions to
-//! `<url>/v1/chat/completions` (verified against agy 1.5.18: streaming with
-//! `include_usage`, `Authorization: Bearer <key>`, `_HEADERS` forwarded). The
-//! default `genai` protocol needs a Gemini ingress the gateway does not have.
+//! agy's default `genai` wire protocol POSTs Gemini `streamGenerateContent` to
+//! `<url>/v1beta/models/<model>:streamGenerateContent?alt=sse`, which the
+//! gateway serves natively (verified against agy 1.5.15 with a loopback mock:
+//! Bearer key and `_HEADERS` forwarded, no model-list or metric calls). The
+//! old `openai` wire stays reachable through `EDGEE_AGY_WIRE=openai`; the ACP
+//! server rejects it.
 //!
 //! agy has no model discovery in this mode, so the model list is fetched from
-//! the gateway's `/v1/models` and handed over through `_MODELS`.
+//! the gateway's `/v1/models` and handed over through `_MODELS`. On `genai` the
+//! ids are bare (`gemini-3.1-pro`): agy only raises the output limit and turns
+//! thinking on for the bare ids in its own registry, and the gateway resolves a
+//! bare path model to `google/<id>`.
+//!
+//! `agy acp` (Zed, JetBrains) needs agy 1.3.0 and `AGY_ACP_ENABLE_GATEWAY_AUTH`
+//! to take the same gateway environment; it is set on every launch.
 //!
 //! ## MCP: one additive entry in `~/.gemini/config/mcp_config.json`
 //!
 //! agy has no per-launch MCP flag and does not document env expansion in
 //! `headers`, so the `edgee` server (and its bearer token) is written to the
 //! global file for the run and removed on exit. Only the `edgee` key is touched.
-//! agy has no per-launch prompt flag either, so the model is not nudged to use
-//! the session tools.
+//! agy has no per-launch prompt lever either (`--settings` rejects any
+//! instructions or rules key), so the model is not nudged to use the session
+//! tools.
 
 use std::path::{Path, PathBuf};
 
@@ -27,11 +36,18 @@ use serde_json::{json, Map, Value};
 
 use super::util;
 
-/// Used when the gateway lists no model of its own to pick.
-const DEFAULT_MODEL: &str = "google/gemini-3-pro";
+/// Used when the gateway lists no model of its own to pick. A model in agy's
+/// own registry once bare, so the output limit and thinking are tuned.
+const DEFAULT_MODEL: &str = "google/gemini-3.1-pro";
 
 /// Escape hatch for the default model.
 const MODEL_ENV_OVERRIDE: &str = "EDGEE_AGY_MODEL";
+
+/// Escape hatch back to the OpenAI wire (`openai`; anything else means `genai`).
+const WIRE_ENV_OVERRIDE: &str = "EDGEE_AGY_WIRE";
+
+/// First agy release whose ACP server speaks the gateway protocol.
+const MIN_ACP_VERSION: (u32, u32, u32) = (1, 3, 0);
 
 /// First agy release that documents gateway mode.
 const MIN_VERSION: (u32, u32, u32) = (1, 2, 15);
@@ -44,6 +60,48 @@ pub struct Options {
     /// Extra args passed through to the agy CLI
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
+}
+
+/// Wire protocol agy speaks to the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    Genai,
+    Openai,
+}
+
+impl Wire {
+    fn from_override(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("openai") => Wire::Openai,
+            _ => Wire::Genai,
+        }
+    }
+}
+
+/// Refuses launches agy cannot serve: below [`MIN_VERSION`], and `agy acp` below
+/// [`MIN_ACP_VERSION`] or on the OpenAI wire. An unparsable version is let through.
+fn check_launch(version: Option<(u32, u32, u32)>, args: &[String], wire: Wire) -> Result<()> {
+    let is_acp = args.first().map(String::as_str) == Some("acp");
+    if is_acp {
+        anyhow::ensure!(
+            wire == Wire::Genai,
+            "`agy acp` (Zed, JetBrains) only supports the genai wire protocol, which {WIRE_ENV_OVERRIDE}=openai turns off. Unset it, or run `edgee launch agy` for the terminal agent."
+        );
+    }
+    let Some(version) = version else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        version >= MIN_VERSION,
+        "Antigravity CLI {}.{}.{} predates gateway mode. Upgrade to {}.{}.{} or newer, then launch agy again.",
+        version.0, version.1, version.2, MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2,
+    );
+    anyhow::ensure!(
+        !is_acp || version >= MIN_ACP_VERSION,
+        "`agy acp` needs Antigravity CLI {}.{}.{} or newer to use a gateway (found {}.{}.{}). Upgrade agy, then launch again.",
+        MIN_ACP_VERSION.0, MIN_ACP_VERSION.1, MIN_ACP_VERSION.2, version.0, version.1, version.2,
+    );
+    Ok(())
 }
 
 /// First `major.minor.patch` token in `agy --version` output.
@@ -111,14 +169,40 @@ fn gateway_headers(
     lines.join("\n")
 }
 
-fn gateway_env(gateway_url: &str, api_key: &str, headers: String, models: &[String]) -> Vec<(&'static str, String)> {
-    vec![
+/// Ids as agy must see them: bare Google ids on `genai` (deduplicated), the
+/// gateway's own ids on `openai`.
+fn wire_models(wire: Wire, models: &[String]) -> Vec<String> {
+    if wire == Wire::Openai {
+        return models.to_vec();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(models.len());
+    for model in models {
+        let id = model.strip_prefix("google/").unwrap_or(model);
+        if !out.iter().any(|m| m == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+fn gateway_env(
+    gateway_url: &str,
+    api_key: &str,
+    headers: String,
+    models: &[String],
+    wire: Wire,
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![
         ("AGY_LLM_GATEWAY_URL", gateway_url.trim_end_matches('/').to_string()),
         ("AGY_LLM_GATEWAY_API_KEY", api_key.to_string()),
-        ("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai".to_string()),
         ("AGY_LLM_GATEWAY_HEADERS", headers),
         ("AGY_LLM_GATEWAY_MODELS", models.join(",")),
-    ]
+        ("AGY_ACP_ENABLE_GATEWAY_AUTH", "1".to_string()),
+    ];
+    if wire == Wire::Openai {
+        env.push(("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "openai".to_string()));
+    }
+    env
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -218,25 +302,45 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     options.open(path)?.write_all(content.as_bytes())
 }
 
-pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()> {
-    anyhow::ensure!(
-        opts.args.first().map(String::as_str) != Some("acp"),
-        "`agy acp` (Zed, JetBrains) rejects the OpenAI gateway protocol Edgee uses, so it cannot be routed yet. Run `edgee launch agy` for the terminal agent."
+/// Hands agy the gateway, the Edgee key and the model list.
+async fn gateway_mode_env(
+    creds: &crate::config::Profile,
+    gateway_url: &str,
+    api_key: &str,
+    session_id: &str,
+    wire: Wire,
+) -> Result<Vec<(&'static str, String)>> {
+    // agy has no model discovery in gateway mode, so hand it the list.
+    let (served, catalog) = tokio::join!(
+        util::fetch_gateway_models(gateway_url, api_key),
+        util::fetch_model_catalog(creds),
     );
+    let served = util::without_app_subscription_models(served, &catalog);
+    let default_model = pick_default_model(std::env::var(MODEL_ENV_OVERRIDE).ok().as_deref(), &served);
+    let models = wire_models(wire, &model_list(&default_model, &served));
 
+    let repo_origin = crate::git::detect_origin();
+    let debug_headers = util::resolve_debug_log_keypair()?.map(|keypair| keypair.header_values());
+    let headers = gateway_headers(
+        api_key,
+        session_id,
+        repo_origin.as_deref(),
+        debug_headers
+            .as_ref()
+            .map(|h| (h.pubkey.as_str(), h.salt.as_str())),
+    );
+    Ok(gateway_env(gateway_url, api_key, headers, &models, wire))
+}
+
+pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()> {
+    let wire = Wire::from_override(std::env::var(WIRE_ENV_OVERRIDE).ok().as_deref());
     match std::process::Command::new(util::resolve_binary("agy"))
         .arg("--version")
         .output()
     {
         Ok(output) => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(version) = parse_version(&text) {
-                anyhow::ensure!(
-                    version >= MIN_VERSION,
-                    "Antigravity CLI {}.{}.{} predates gateway mode. Upgrade to {}.{}.{} or newer, then launch agy again.",
-                    version.0, version.1, version.2, MIN_VERSION.0, MIN_VERSION.1, MIN_VERSION.2,
-                );
-            }
+            let version = parse_version(&String::from_utf8_lossy(&output.stdout));
+            check_launch(version, &opts.args, wire)?;
         }
         Err(e) => anyhow::bail!("Cannot run `agy --version`: {e}"),
     }
@@ -280,24 +384,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let session_id = reroute.create_session(&creds, "antigravity").await?;
 
     // Step 4: agy has no model discovery in gateway mode, so hand it the list.
-    let (served, catalog) = tokio::join!(
-        util::fetch_gateway_models(&gateway_url, &api_key),
-        util::fetch_model_catalog(&creds),
-    );
-    let served = util::without_app_subscription_models(served, &catalog);
-    let default_model = pick_default_model(std::env::var(MODEL_ENV_OVERRIDE).ok().as_deref(), &served);
-    let models = model_list(&default_model, &served);
-
-    let repo_origin = crate::git::detect_origin();
-    let debug_headers = util::resolve_debug_log_keypair()?.map(|keypair| keypair.header_values());
-    let headers = gateway_headers(
-        &api_key,
-        &session_id,
-        repo_origin.as_deref(),
-        debug_headers
-            .as_ref()
-            .map(|h| (h.pubkey.as_str(), h.salt.as_str())),
-    );
+    let launch_env = gateway_mode_env(&creds, &gateway_url, &api_key, &session_id, wire).await?;
 
     if let Some(path) = admin_settings_path().filter(|p| p.exists()) {
         eprintln!(
@@ -308,7 +395,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     }
 
     let mut cmd = std::process::Command::new(util::resolve_binary("agy"));
-    for (name, value) in gateway_env(&gateway_url, &api_key, headers, &models) {
+    for (name, value) in launch_env {
         cmd.env(name, value);
     }
     cmd.env("EDGEE_SESSION_ID", &session_id);
@@ -408,14 +495,61 @@ mod tests {
     }
 
     #[test]
-    fn env_selects_the_openai_wire_and_trims_the_url() {
-        let env = gateway_env("https://api.edgee.ai/", "key", "h: v".into(), &strings(&["a/b", "c/d"]));
+    fn genai_is_the_default_wire_and_only_openai_is_an_override() {
+        assert_eq!(Wire::from_override(None), Wire::Genai);
+        assert_eq!(Wire::from_override(Some("genai")), Wire::Genai);
+        assert_eq!(Wire::from_override(Some("bogus")), Wire::Genai);
+        assert_eq!(Wire::from_override(Some(" OpenAI ")), Wire::Openai);
+    }
+
+    #[test]
+    fn genai_env_leaves_the_wire_to_agy_and_trims_the_url() {
+        let env = gateway_env("https://api.edgee.ai/", "key", "h: v".into(), &strings(&["a/b", "c/d"]), Wire::Genai);
         let get = |name: &str| env.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
         assert_eq!(get("AGY_LLM_GATEWAY_URL"), Some("https://api.edgee.ai"));
         assert_eq!(get("AGY_LLM_GATEWAY_API_KEY"), Some("key"));
-        assert_eq!(get("AGY_LLM_GATEWAY_WIRE_PROTOCOL"), Some("openai"));
+        assert_eq!(get("AGY_LLM_GATEWAY_WIRE_PROTOCOL"), None);
         assert_eq!(get("AGY_LLM_GATEWAY_HEADERS"), Some("h: v"));
         assert_eq!(get("AGY_LLM_GATEWAY_MODELS"), Some("a/b,c/d"));
+        assert_eq!(get("AGY_ACP_ENABLE_GATEWAY_AUTH"), Some("1"));
+        assert!(env.iter().all(|(n, _)| !n.contains("_TIER_")));
+    }
+
+    #[test]
+    fn the_openai_override_sets_the_wire() {
+        let env = gateway_env("https://x", "k", String::new(), &strings(&["a"]), Wire::Openai);
+        let wire = env.iter().find(|(n, _)| *n == "AGY_LLM_GATEWAY_WIRE_PROTOCOL");
+        assert_eq!(wire.map(|(_, v)| v.as_str()), Some("openai"));
+    }
+
+    #[test]
+    fn genai_models_are_bare_google_ids_and_openai_keeps_prefixes() {
+        let list = strings(&["google/gemini-3.1-pro", "anthropic/claude-sonnet-5-5", "gemini-3.1-pro", "google/gemini-3.8-flash"]);
+        assert_eq!(
+            wire_models(Wire::Genai, &list),
+            ["gemini-3.1-pro", "anthropic/claude-sonnet-5-5", "gemini-3.8-flash"]
+        );
+        assert_eq!(wire_models(Wire::Openai, &list), list);
+    }
+
+    #[test]
+    fn acp_needs_agy_1_3_0_and_the_genai_wire() {
+        let acp = strings(&["acp"]);
+        let v = |s: &str| parse_version(s);
+        assert!(check_launch(v("1.2.15"), &acp, Wire::Genai).is_err());
+        assert!(check_launch(v("1.3.0"), &acp, Wire::Genai).is_ok());
+        assert!(check_launch(v("1.5.15"), &acp, Wire::Genai).is_ok());
+        assert!(check_launch(None, &acp, Wire::Genai).is_ok());
+        assert!(check_launch(v("1.5.15"), &acp, Wire::Openai).is_err());
+    }
+
+    #[test]
+    fn the_terminal_agent_only_needs_the_gateway_mode_version() {
+        let args = strings(&["-p", "hi"]);
+        assert!(check_launch(parse_version("1.2.15"), &args, Wire::Genai).is_ok());
+        assert!(check_launch(parse_version("1.2.15"), &args, Wire::Openai).is_ok());
+        assert!(check_launch(parse_version("1.2.14"), &args, Wire::Genai).is_err());
+        assert!(check_launch(parse_version("1.2.14"), &[], Wire::Genai).is_err());
     }
 
     fn read_json(path: &Path) -> Value {

@@ -504,50 +504,61 @@ Like `opencode` and `crush`, and unlike `claude` and `codex`, this target runs
 **entirely on Edgee-supplied credentials** — it does not redirect an agent the
 user already authenticated. `kilo auth` is left alone and unused on this path.
 
-## `agy` — Antigravity's enterprise gateway mode, OpenAI wire
+## `agy`: Antigravity's enterprise gateway mode, genai wire
 
 `agy` (Antigravity CLI, closed source, replaced Gemini CLI on 2026-05-19) has a documented
 [enterprise gateway mode](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway)
 driven entirely by environment variables, so this target writes nothing for routing:
 
 ```sh
-AGY_LLM_GATEWAY_URL=https://api.edgee.ai        # gateway root, agy appends /v1/chat/completions
+AGY_LLM_GATEWAY_URL=https://api.edgee.ai        # gateway root, agy appends /v1beta/models/<model>:streamGenerateContent
 AGY_LLM_GATEWAY_API_KEY=<edgee key>             # sent as Authorization: Bearer
-AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai
 AGY_LLM_GATEWAY_HEADERS=<Name: Value per line>  # x-edgee-session-id, x-edgee-repo, ...
 AGY_LLM_GATEWAY_MODELS=<id,id,...>              # no model discovery in gateway mode
+AGY_ACP_ENABLE_GATEWAY_AUTH=1                   # lets `agy acp` use the same gateway
 ```
 
-Verified on 2026-11-26 with agy 1.5.15 and 1.5.18 against a loopback mock: one streaming
-`POST /v1/chat/completions` per turn (`stream_options.include_usage`, 15 tools), Bearer key and
-custom headers arriving, no `/v1/models` or `/v1beta` calls in `-p` mode. Not verified against the
-real gateway or a real model turn.
+The wire protocol is agy's default, `genai` (native Gemini `streamGenerateContent`, served by the
+gateway's Gemini ingress), so `AGY_LLM_GATEWAY_WIRE_PROTOCOL` is left unset.
+
+Verified on 2026-11-27 with agy 1.5.15 against a loopback mock: one streaming
+`POST /v1beta/models/<model>:streamGenerateContent?alt=sse` per turn (14 tools, `systemInstruction`,
+`labels`), a `functionCall` / `functionResponse` round trip, Bearer key and custom headers arriving,
+no model-list, `countTokens` or `/v1beta:*` calls, and `agy acp` driven over JSON-RPC reaching the
+mock with the same request shape. Not verified against the real gateway or a real model turn.
 
 Load-bearing details:
 
-- **The model list comes from us.** agy never calls `/v1/models`, so launch fetches it
-  (filtered like `deepseek`) and passes it through `_MODELS`, default first. The default is
-  `EDGEE_AGY_MODEL`, else `google/gemini-3-pro` when the gateway lists it, else its first
-  `google/` model.
-- **Runs on the Edgee key, not the user's Google plan.** Google sign-in talks to
-  `cloudcode-pa.googleapis.com` (internal Code Assist protocol), which cannot be proxied, and gateway
-  mode is mutually exclusive with sign-in. Same shape as `kimi` and `kilo`.
-- **`genai` is the default protocol and is not used.** It speaks `streamGenerateContent`, which the
-  gateway does not serve yet. Moving to it (a follow-up, gateway work first) would also unblock
-  `agy acp`, which rejects `openai`; launch refuses `agy acp` with that explanation.
+- **The model list comes from us, as bare ids.** agy never calls `/v1/models`, so launch fetches it
+  (filtered like `deepseek`) and passes it through `_MODELS`, default first. agy only raises the
+  output limit (65536 instead of 4096) and turns thinking on for the bare ids in its own registry
+  (`gemini-3.1-pro`, `gemini-3.8-flash`, ...), so `google/<id>` is sent as `<id>` and the gateway
+  resolves a bare path model to `google/<id>`. Other authors keep their prefix and run at agy's
+  conservative defaults. The default is `EDGEE_AGY_MODEL`, else `google/gemini-3.1-pro` when the
+  gateway lists it, else its first `google/` model.
+- **`EDGEE_AGY_WIRE=openai` is the escape hatch.** It restores the old OpenAI wire
+  (`POST /v1/chat/completions`, prefixed ids). Any other value means `genai`.
+- **`agy acp` is supported** (Zed, JetBrains) on agy 1.3.0 or newer and the `genai` wire; it reads
+  only the environment, so no file is written. Older agy and `EDGEE_AGY_WIRE=openai` are refused
+  with an explanation.
+- **Runs on the Edgee key, not the user's Google plan.** Google sign-in is skipped in gateway mode
+  and the two cannot be combined. Same shape as `kimi` and `kilo`. Keeping the Google plan while
+  routing through Edgee is a follow-up.
 - **Admin settings outrank the environment.** A machine-level `admin_settings.json`
   (`/etc/antigravity`, `/Library/Application Support/Antigravity`, `%ProgramData%\Antigravity`)
   silently overrides the variables above, so launch warns when one exists.
 - **Minimum agy 1.2.15**, the first release documenting gateway mode, checked with
   `agy --version`. Documented platforms are macOS arm64 and Linux x86_64.
+- **Tier variables are not set.** `AGY_LLM_GATEWAY_TIER_PRO/_FLASH/_FLASH_LITE` are undocumented and
+  their effect is unverified.
 - **MCP is a temporary entry in the global config.** agy has no per-launch MCP flag and does not
   document env expansion in `headers`, so `mcpServers.edgee` (`serverUrl` + bearer token +
   `X-Edgee-Launch-Id`) is written to `~/.gemini/config/mcp_config.json` (owner-only when created)
   and removed on exit; other servers and keys are untouched, and an invalid file aborts the launch.
   A killed launch leaves the entry until the next one, and two concurrent launches share it (the
   later launch id wins, the first exit removes it).
-- **No session-naming nudge.** agy has no per-launch prompt flag, so the model has the Edgee tools
-  but is not told to call them.
+- **No session-naming nudge.** agy's per-session `--settings` rejects unknown keys and has no
+  instructions or rules key, so the model has the Edgee tools but is not told to call them.
 - Not routed: Google telemetry, the auto-updater and Sentry. Web fetch runs locally in gateway mode.
 
 ## `copilot-cli` — relay, not env injection: the BYOK lever costs the user their plan
