@@ -533,30 +533,37 @@ Load-bearing details:
   (filtered like `deepseek`) and passes it through `_MODELS`, default first. agy only raises the
   output limit (65536 instead of 4096) and turns thinking on for the bare ids in its own registry
   (`gemini-3.1-pro`, `gemini-3.8-flash`, ...), so `google/<id>` is sent as `<id>` and the gateway
-  resolves a bare path model to `google/<id>`. Other authors keep their prefix and run at agy's
-  conservative defaults. The default is `EDGEE_AGY_MODEL`, else `google/gemini-3.1-pro` when the
-  gateway lists it, else its first `google/` model.
+  resolves a bare path model through its aliases (`gemini-3.1-pro` to
+  `google/gemini-3.1-pro-preview`), falling back to `google/<id>`. Other authors keep their prefix
+  and run at agy's conservative defaults. The default is `EDGEE_AGY_MODEL`, else
+  `google/gemini-3.1-pro-preview` when the gateway lists it, else its first `google/` model; agy
+  sees it as `gemini-3.1-pro`, and the OpenAI wire sends the canonical id.
 - **`EDGEE_AGY_WIRE=openai` is the escape hatch.** It restores the old OpenAI wire
   (`POST /v1/chat/completions`, prefixed ids). Any other value means `genai`.
 - **`agy acp` is supported** (Zed, JetBrains) on agy 1.3.0 or newer and the `genai` wire; it reads
   only the environment, so no file is written. Older agy and `EDGEE_AGY_WIRE=openai` are refused
-  with an explanation.
+  with an explanation. stdout belongs to the JSON-RPC stream, so ACP launches never prompt (an
+  unset MCP preference means no MCP; a profile needing login or an org asks for one terminal
+  `edgee launch agy` first), skip onboarding and print no session stats.
 - **Runs on the Edgee key, not the user's Google plan.** Google sign-in is skipped in gateway mode
   and the two cannot be combined. Same shape as `kimi` and `kilo`. Keeping the Google plan while
   routing through Edgee is a follow-up.
 - **Admin settings outrank the environment.** A machine-level `admin_settings.json`
   (`/etc/antigravity`, `/Library/Application Support/Antigravity`, `%ProgramData%\Antigravity`)
-  silently overrides the variables above, so launch warns when one exists.
+  silently overrides the variables above, so launch refuses when its `gateway.url` differs from
+  the Edgee gateway or the file is not valid JSON. An unreadable file does not block the launch.
 - **Minimum agy 1.2.15**, the first release documenting gateway mode, checked with
   `agy --version`. Documented platforms are macOS arm64 and Linux x86_64.
 - **Tier variables are not set.** `AGY_LLM_GATEWAY_TIER_PRO/_FLASH/_FLASH_LITE` are undocumented and
   their effect is unverified.
 - **MCP is a temporary entry in the global config.** agy has no per-launch MCP flag and does not
   document env expansion in `headers`, so `mcpServers.edgee` (`serverUrl` + bearer token +
-  `X-Edgee-Launch-Id`) is written to `~/.gemini/config/mcp_config.json` (owner-only when created)
-  and removed on exit; other servers and keys are untouched, and an invalid file aborts the launch.
-  A killed launch leaves the entry until the next one, and two concurrent launches share it (the
-  later launch id wins, the first exit removes it).
+  `X-Edgee-Launch-Id`) is written to `~/.gemini/config/mcp_config.json` (forced to owner-only,
+  since it holds the token) and removed on exit only while it still carries this launch's id; other
+  servers and keys are untouched, and an invalid file aborts the launch. An `edgee` entry without
+  a launch id is the user's own: it is left alone and the session tools are off for that run. A
+  killed launch leaves the entry until the next one. Two concurrent launches share the one entry
+  (last writer wins), so the earlier launch's tools use the later launch's session.
 - **No session-naming nudge.** agy's per-session `--settings` rejects unknown keys and has no
   instructions or rules key, so the model has the Edgee tools but is not told to call them.
 - Not routed: Google telemetry, the auto-updater and Sentry. Web fetch runs locally in gateway mode.

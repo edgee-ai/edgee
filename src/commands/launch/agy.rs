@@ -15,7 +15,7 @@
 //! the gateway's `/v1/models` and handed over through `_MODELS`. On `genai` the
 //! ids are bare (`gemini-3.1-pro`): agy only raises the output limit and turns
 //! thinking on for the bare ids in its own registry, and the gateway resolves a
-//! bare path model to `google/<id>`.
+//! bare path model to its canonical id (`google/gemini-3.1-pro-preview`).
 //!
 //! `agy acp` (Zed, JetBrains) needs agy 1.3.0 and `AGY_ACP_ENABLE_GATEWAY_AUTH`
 //! to take the same gateway environment; it is set on every launch.
@@ -36,9 +36,13 @@ use serde_json::{json, Map, Value};
 
 use super::util;
 
-/// Used when the gateway lists no model of its own to pick. A model in agy's
-/// own registry once bare, so the output limit and thinking are tuned.
-const DEFAULT_MODEL: &str = "google/gemini-3.1-pro";
+/// Used when the gateway lists no model of its own to pick. Canonical so it
+/// matches the served listing; see [`DEFAULT_MODEL_AGY_ID`] for the genai wire.
+const DEFAULT_MODEL: &str = "google/gemini-3.1-pro-preview";
+
+/// agy's registry id for [`DEFAULT_MODEL`]. Only a registry id gets the raised
+/// output limit and thinking; the gateway resolves it back to the canonical id.
+const DEFAULT_MODEL_AGY_ID: &str = "gemini-3.1-pro";
 
 /// Escape hatch for the default model.
 const MODEL_ENV_OVERRIDE: &str = "EDGEE_AGY_MODEL";
@@ -78,10 +82,26 @@ impl Wire {
     }
 }
 
+/// `agy acp` speaks JSON-RPC over our inherited stdout, so a launch in that mode
+/// must not print to stdout or prompt.
+fn is_acp(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("acp")
+}
+
+/// ACP clients (Zed, JetBrains) cannot answer a login or org prompt, so a
+/// profile that would need one is sent to a terminal launch first.
+fn require_setup_for_acp(logged_in: bool, org_selected: bool) -> Result<()> {
+    anyhow::ensure!(
+        logged_in && org_selected,
+        "`agy acp` cannot prompt for login or an organization. Run `edgee launch agy` in a terminal once first, then start the ACP server again."
+    );
+    Ok(())
+}
+
 /// Refuses launches agy cannot serve: below [`MIN_VERSION`], and `agy acp` below
 /// [`MIN_ACP_VERSION`] or on the OpenAI wire. An unparsable version is let through.
 fn check_launch(version: Option<(u32, u32, u32)>, args: &[String], wire: Wire) -> Result<()> {
-    let is_acp = args.first().map(String::as_str) == Some("acp");
+    let is_acp = is_acp(args);
     if is_acp {
         anyhow::ensure!(
             wire == Wire::Genai,
@@ -169,15 +189,19 @@ fn gateway_headers(
     lines.join("\n")
 }
 
-/// Ids as agy must see them: bare Google ids on `genai` (deduplicated), the
-/// gateway's own ids on `openai`.
+/// Ids as agy must see them: bare Google ids on `genai` (deduplicated, the
+/// default under its registry id), the gateway's own ids on `openai`.
 fn wire_models(wire: Wire, models: &[String]) -> Vec<String> {
     if wire == Wire::Openai {
         return models.to_vec();
     }
     let mut out: Vec<String> = Vec::with_capacity(models.len());
     for model in models {
-        let id = model.strip_prefix("google/").unwrap_or(model);
+        let id = if model == DEFAULT_MODEL {
+            DEFAULT_MODEL_AGY_ID
+        } else {
+            model.strip_prefix("google/").unwrap_or(model)
+        };
         if !out.iter().any(|m| m == id) {
             out.push(id.to_string());
         }
@@ -229,6 +253,30 @@ fn admin_settings_path() -> Option<PathBuf> {
     }
 }
 
+/// Refuses a launch agy would silently route elsewhere: admin settings that pin
+/// another `gateway.url`, or that agy cannot parse. `None` means no readable file.
+fn check_admin_settings(content: Option<&str>, gateway_url: &str) -> Result<()> {
+    let Some(content) = content else {
+        return Ok(());
+    };
+    let settings: Value = serde_json::from_str(content).map_err(|e| {
+        anyhow::anyhow!(
+            "admin_settings.json is not valid JSON ({e}), so agy may ignore Edgee's gateway. Ask your administrator to fix it, then launch agy again."
+        )
+    })?;
+    let pinned = settings
+        .pointer("/gateway/url")
+        .and_then(Value::as_str)
+        .map(|url| url.trim_end_matches('/'));
+    if let Some(pinned) = pinned.filter(|url| *url != gateway_url.trim_end_matches('/')) {
+        anyhow::bail!(
+            "admin_settings.json pins the agy gateway to {pinned}, which overrides Edgee ({}). Ask your administrator to remove `gateway.url`, or use another machine.",
+            gateway_url.trim_end_matches('/')
+        );
+    }
+    Ok(())
+}
+
 fn edgee_mcp_entry(mcp_url: &str, token: &str, launch_id: &str) -> Value {
     json!({
         "serverUrl": mcp_url,
@@ -236,10 +284,15 @@ fn edgee_mcp_entry(mcp_url: &str, token: &str, launch_id: &str) -> Value {
     })
 }
 
-/// Sets (`Some`) or removes (`None`) the `edgee` server in an agy MCP config,
-/// leaving every other key alone. Bails rather than clobbering a file agy would
-/// refuse to load. Removal deletes a file that ends up empty.
-fn set_edgee_server(path: &Path, entry: Option<Value>) -> Result<()> {
+enum ServerChange<'a> {
+    Set(Value),
+    Remove { launch_id: &'a str },
+}
+
+/// Sets or removes the `edgee` server in an agy MCP config, leaving every other
+/// key alone. Bails rather than clobbering a file agy would refuse to load.
+/// Removal deletes a file that ends up empty. Returns whether the file changed.
+fn set_edgee_server(path: &Path, change: ServerChange<'_>) -> Result<bool> {
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -265,18 +318,35 @@ fn set_edgee_server(path: &Path, entry: Option<Value>) -> Result<()> {
         .and_then(Value::as_object_mut)
         .ok_or_else(invalid)?;
 
-    match entry {
-        Some(entry) => {
+    let launch_id_of = |server: &Value| {
+        server
+            .pointer("/headers/X-Edgee-Launch-Id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    match change {
+        ServerChange::Set(entry) => {
+            // Without a launch id the entry was not written by us.
+            if servers.get(MCP_SERVER_NAME).is_some_and(|s| launch_id_of(s).is_none()) {
+                return Ok(false);
+            }
             servers.insert(MCP_SERVER_NAME.into(), entry);
         }
-        None => {
+        ServerChange::Remove { launch_id } => {
+            let ours = servers
+                .get(MCP_SERVER_NAME)
+                .and_then(launch_id_of)
+                .is_some_and(|id| id == launch_id);
+            if !ours {
+                return Ok(false);
+            }
             servers.remove(MCP_SERVER_NAME);
             if servers.is_empty() && object.len() == 1 {
                 return match std::fs::remove_file(path) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                         Err(e).with_context(|| format!("Failed to remove {}", path.display()))
                     }
-                    _ => Ok(()),
+                    _ => Ok(true),
                 };
             }
         }
@@ -287,11 +357,12 @@ fn set_edgee_server(path: &Path, entry: Option<Value>) -> Result<()> {
             .with_context(|| format!("Failed to create {}", dir.display()))?;
     }
     write_private(path, &format!("{}\n", serde_json::to_string_pretty(&root)?))
-        .with_context(|| format!("Failed to write {}", path.display()))
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(true)
 }
 
-/// The file holds a bearer token while a session runs, so a new one is
-/// owner-only. An existing file keeps the mode the user gave it.
+/// The file holds a bearer token while a session runs, so it is made owner-only
+/// even when it already existed with a looser mode.
 fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -299,7 +370,10 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(content.as_bytes())
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(content.as_bytes())
 }
 
 /// Hands agy the gateway, the Edgee key and the model list.
@@ -345,7 +419,15 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         Err(e) => anyhow::bail!("Cannot run `agy --version`: {e}"),
     }
 
+    let acp = is_acp(&opts.args);
     let mut creds = crate::config::read()?;
+
+    if acp {
+        require_setup_for_acp(
+            creds.user_token.as_deref().is_some_and(|t| !t.is_empty()),
+            creds.org_id.as_deref().is_some_and(|o| !o.is_empty()),
+        )?;
+    }
 
     // Step 1: ensure we are authenticated
     if creds.user_token.as_deref().unwrap_or("").is_empty() {
@@ -360,7 +442,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let reprovisioned = crate::commands::auth::login::ensure_valid_provider_key("antigravity")
         .await?
         .created;
-    if reprovisioned {
+    if reprovisioned && !acp {
         crate::commands::auth::login::ensure_onboarded("antigravity").await?;
     }
     creds = crate::config::read()?;
@@ -370,7 +452,17 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let org = super::fetch_active_org(&creds).await;
     let gateway_url = super::gateway_base_url_with_org(org.as_ref());
     let mcp_disabled = super::mcp_injection_disabled_with_org(org.as_ref());
-    if !mcp_disabled {
+
+    // Admin settings outrank the environment, so refuse before any side effect.
+    if let Some(path) = admin_settings_path() {
+        // An unreadable file (permissions) is unreadable to agy as well.
+        let content = std::fs::read_to_string(&path).ok();
+        check_admin_settings(content.as_deref(), &gateway_url)
+            .with_context(|| format!("Refusing to launch: {}", path.display()))?;
+    }
+
+    // ACP never prompts: an unset preference means no MCP.
+    if !mcp_disabled && !acp {
         crate::commands::auth::login::ensure_mcp_preference().await?;
         creds = crate::config::read()?;
     }
@@ -386,14 +478,6 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // Step 4: agy has no model discovery in gateway mode, so hand it the list.
     let launch_env = gateway_mode_env(&creds, &gateway_url, &api_key, &session_id, wire).await?;
 
-    if let Some(path) = admin_settings_path().filter(|p| p.exists()) {
-        eprintln!(
-            "  {} found {}: agy applies admin settings over the environment, so Edgee routing may be overridden.",
-            console::style("warning:").yellow(),
-            path.display()
-        );
-    }
-
     let mut cmd = std::process::Command::new(util::resolve_binary("agy"));
     for (name, value) in launch_env {
         cmd.env(name, value);
@@ -408,11 +492,16 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         let home = home_dir().context("Could not determine your home directory")?;
         let path = mcp_config_path(&home);
         let token = creds.user_token.as_deref().unwrap_or("");
-        set_edgee_server(
-            &path,
-            Some(edgee_mcp_entry(&crate::config::mcp_base_url(), token, &session_id)),
-        )?;
-        mcp_config = Some(path);
+        let entry = edgee_mcp_entry(&crate::config::mcp_base_url(), token, &session_id);
+        if set_edgee_server(&path, ServerChange::Set(entry))? {
+            mcp_config = Some(path);
+        } else {
+            eprintln!(
+                "  {} {} already defines an `{MCP_SERVER_NAME}` MCP server that Edgee did not write; leaving it as is, so the Edgee session tools are off for this run.",
+                console::style("note:").yellow(),
+                path.display()
+            );
+        }
     }
 
     cmd.args(&opts.args);
@@ -421,7 +510,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // Drop the token from disk before reporting anything. Best effort: the next
     // launch rewrites the entry anyway.
     if let Some(path) = mcp_config {
-        let _ = set_edgee_server(&path, None);
+        let _ = set_edgee_server(&path, ServerChange::Remove { launch_id: &session_id });
     }
 
     let status = status.map_err(|e| {
@@ -434,8 +523,11 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         }
     })?;
 
-    // No-ops when the gateway saw no traffic for this session.
-    super::print_session_stats(&creds, &session_id, "Antigravity CLI").await;
+    // No-ops when the gateway saw no traffic for this session. Skipped for ACP,
+    // where stdout belongs to the JSON-RPC stream.
+    if !acp {
+        super::print_session_stats(&creds, &session_id, "Antigravity CLI").await;
+    }
 
     if let Some(code) = status.code() {
         std::process::exit(code);
@@ -470,6 +562,8 @@ mod tests {
         assert_eq!(pick_default_model(None, &[]), DEFAULT_MODEL);
         assert_eq!(pick_default_model(None, &strings(&[DEFAULT_MODEL, "a/b"])), DEFAULT_MODEL);
         assert_eq!(pick_default_model(None, &served), "google/gemini-3.5-flash");
+        let listed = strings(&["google/gemini-3.5-flash", "google/gemini-3.1-pro-preview"]);
+        assert_eq!(pick_default_model(None, &listed), "google/gemini-3.1-pro-preview");
         assert_eq!(pick_default_model(None, &strings(&["a/b", "c/d"])), "a/b");
     }
 
@@ -533,6 +627,13 @@ mod tests {
     }
 
     #[test]
+    fn the_default_model_reaches_agy_under_its_bare_registry_id() {
+        let list = strings(&[DEFAULT_MODEL, "google/gemini-3.8-flash"]);
+        assert_eq!(wire_models(Wire::Genai, &list), ["gemini-3.1-pro", "gemini-3.8-flash"]);
+        assert_eq!(wire_models(Wire::Openai, &list), list);
+    }
+
+    #[test]
     fn acp_needs_agy_1_3_0_and_the_genai_wire() {
         let acp = strings(&["acp"]);
         let v = |s: &str| parse_version(s);
@@ -552,6 +653,39 @@ mod tests {
         assert!(check_launch(parse_version("1.2.14"), &[], Wire::Genai).is_err());
     }
 
+    #[test]
+    fn admin_settings_pinning_another_gateway_refuse_the_launch() {
+        let ours = "https://api.edgee.ai/";
+        assert!(check_admin_settings(None, ours).is_ok());
+        assert!(check_admin_settings(Some(r#"{"gateway":{"url":"https://api.edgee.ai"}}"#), ours).is_ok());
+        assert!(check_admin_settings(Some(r#"{"gateway":{"url":"https://api.edgee.ai/"}}"#), "https://api.edgee.ai").is_ok());
+        assert!(check_admin_settings(Some(r#"{"other":1}"#), ours).is_ok());
+        assert!(check_admin_settings(Some(r#"{"gateway":{}}"#), ours).is_ok());
+
+        let err = check_admin_settings(Some(r#"{"gateway":{"url":"https://corp.example"}}"#), ours)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("admin_settings.json") && err.contains("https://corp.example"), "{err}");
+        assert!(check_admin_settings(Some("{ not json"), ours).is_err());
+    }
+
+    #[test]
+    fn only_a_leading_acp_arg_means_the_acp_server() {
+        assert!(is_acp(&strings(&["acp"])));
+        assert!(is_acp(&strings(&["acp", "--verbose"])));
+        assert!(!is_acp(&[]));
+        assert!(!is_acp(&strings(&["-p", "acp"])));
+    }
+
+    #[test]
+    fn acp_refuses_setup_that_would_prompt() {
+        assert!(require_setup_for_acp(true, true).is_ok());
+        for (logged_in, org) in [(false, true), (true, false), (false, false)] {
+            let err = require_setup_for_acp(logged_in, org).unwrap_err().to_string();
+            assert!(err.contains("edgee launch agy"), "{err}");
+        }
+    }
+
     fn read_json(path: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
@@ -565,17 +699,25 @@ mod tests {
         assert!(entry.get("url").is_none() && entry.get("type").is_none());
     }
 
+    fn remove(path: &Path, launch_id: &str) -> bool {
+        set_edgee_server(path, ServerChange::Remove { launch_id }).unwrap()
+    }
+
+    fn set(path: &Path, launch_id: &str) -> bool {
+        set_edgee_server(path, ServerChange::Set(edgee_mcp_entry("u", "t", launch_id))).unwrap()
+    }
+
     #[test]
     fn set_creates_the_file_and_remove_deletes_it_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = mcp_config_path(dir.path());
 
-        set_edgee_server(&path, Some(json!({"serverUrl": "u"}))).unwrap();
+        assert!(set(&path, "l1"));
         assert_eq!(read_json(&path)["mcpServers"]["edgee"]["serverUrl"], "u");
 
-        set_edgee_server(&path, None).unwrap();
+        assert!(remove(&path, "l1"));
         assert!(!path.exists());
-        set_edgee_server(&path, None).unwrap();
+        assert!(!remove(&path, "l1"));
     }
 
     #[test]
@@ -584,17 +726,17 @@ mod tests {
         let path = dir.path().join("mcp_config.json");
         std::fs::write(
             &path,
-            r#"{"mcpServers":{"mine":{"command":"x"},"edgee":{"serverUrl":"old"}},"other":1}"#,
+            r#"{"mcpServers":{"mine":{"command":"x"},"edgee":{"serverUrl":"old","headers":{"X-Edgee-Launch-Id":"stale"}}},"other":1}"#,
         )
         .unwrap();
 
-        set_edgee_server(&path, Some(json!({"serverUrl": "new"}))).unwrap();
+        assert!(set(&path, "l2"));
         let after_set = read_json(&path);
-        assert_eq!(after_set["mcpServers"]["edgee"]["serverUrl"], "new");
+        assert_eq!(after_set["mcpServers"]["edgee"]["headers"]["X-Edgee-Launch-Id"], "l2");
         assert_eq!(after_set["mcpServers"]["mine"]["command"], "x");
         assert_eq!(after_set["other"], 1);
 
-        set_edgee_server(&path, None).unwrap();
+        assert!(remove(&path, "l2"));
         let after_remove = read_json(&path);
         assert!(after_remove["mcpServers"].get("edgee").is_none());
         assert_eq!(after_remove["mcpServers"]["mine"]["command"], "x");
@@ -602,12 +744,43 @@ mod tests {
     }
 
     #[test]
+    fn a_user_owned_edgee_entry_is_never_replaced_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+        let original = r#"{"mcpServers":{"edgee":{"serverUrl":"mine","headers":{"Authorization":"Bearer mine"}}}}"#;
+        std::fs::write(&path, original).unwrap();
+
+        assert!(!set(&path, "l1"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!remove(&path, "l1"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn removal_only_hits_the_entry_of_the_same_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp_config.json");
+        set(&path, "other-launch");
+
+        assert!(!remove(&path, "mine"));
+        assert_eq!(
+            read_json(&path)["mcpServers"]["edgee"]["headers"]["X-Edgee-Launch-Id"],
+            "other-launch"
+        );
+        assert!(remove(&path, "other-launch"));
+    }
+
+    #[test]
     fn removing_the_last_server_keeps_a_file_with_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp_config.json");
-        std::fs::write(&path, r#"{"mcpServers":{"edgee":{}},"other":1}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"edgee":{"headers":{"X-Edgee-Launch-Id":"l1"}}},"other":1}"#,
+        )
+        .unwrap();
 
-        set_edgee_server(&path, None).unwrap();
+        assert!(remove(&path, "l1"));
 
         assert_eq!(read_json(&path)["other"], 1);
     }
@@ -618,26 +791,26 @@ mod tests {
         let path = dir.path().join("mcp_config.json");
         for original in ["{ not json", "[]", r#"{"mcpServers":[]}"#] {
             std::fs::write(&path, original).unwrap();
-            assert!(set_edgee_server(&path, Some(json!({}))).is_err());
-            assert!(set_edgee_server(&path, None).is_err());
+            assert!(set_edgee_server(&path, ServerChange::Set(json!({}))).is_err());
+            assert!(set_edgee_server(&path, ServerChange::Remove { launch_id: "l1" }).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_new_config_is_owner_only_and_an_existing_mode_is_kept() {
+    fn any_written_config_is_owner_only_even_when_it_was_not() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let fresh = dir.path().join("fresh.json");
-        set_edgee_server(&fresh, Some(json!({}))).unwrap();
+        set(&fresh, "l1");
         assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
 
         let shared = dir.path().join("shared.json");
         std::fs::write(&shared, "{}").unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
-        set_edgee_server(&shared, Some(json!({}))).unwrap();
-        assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o644);
+        set(&shared, "l1");
+        assert_eq!(std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
