@@ -28,7 +28,7 @@ use handler::{GatewayTarget, RelayHandler, Sink};
 /// Canonical relay targets (same public names as `edgee launch`). See
 /// `src/commands/launch/README.md` for naming rules.
 const TARGETS: &[&str] =
-    &["claude", "claude-desktop", "codex", "copilot-desktop", "copilot-xcode", "intellij", "phpstorm", "android-studio", "pi", "omp", "copilot-cli", "copilot-vscode", "cursor", "opencode"];
+    &["claude", "claude-desktop", "codex", "copilot-desktop", "copilot-xcode", "intellij", "phpstorm", "android-studio", "pi", "omp", "copilot-cli", "copilot-vscode", "cursor", "opencode", "agy"];
 
 /// Map a user-supplied agent name (including legacy aliases) to a canonical
 /// launch/relay target. Returns `None` for unknown names.
@@ -53,6 +53,9 @@ fn canonicalize_target(agent: &str) -> Option<&'static str> {
         "android-studio" => Some("android-studio"),
         "pi" => Some("pi"),
         "omp" => Some("omp"),
+        // Antigravity CLI on the user's own Google account (Code Assist). Its
+        // `edgee launch agy` sibling runs agy on the Edgee key instead.
+        "agy" => Some("agy"),
         // GitHub Copilot in VS Code — canonical name is `copilot-vscode`.
         "copilot-vscode" | "vscode-copilot" | "vscode" | "code" => Some("copilot-vscode"),
         _ => None,
@@ -120,6 +123,21 @@ fn is_claude_desktop(agent: &str) -> bool {
     agent == "claude-desktop"
 }
 
+fn is_agy(agent: &str) -> bool {
+    agent == "agy"
+}
+
+/// Hosts this relay MITMs on top of the always-on inference hosts.
+fn extra_intercept_hosts(agent: &str) -> &'static [&'static str] {
+    if intercepts_copilot_hosts(agent) {
+        handler::COPILOT_ONLY_HOSTS
+    } else if is_agy(agent) {
+        handler::CODE_ASSIST_HOSTS
+    } else {
+        &[]
+    }
+}
+
 /// True for GUI editors relayed as passthrough providers (VS Code Copilot,
 /// Cursor). These launch their own binary, leave the terminal free (so we
 /// announce per-request), and the gateway forwards to the editor's own backend
@@ -131,7 +149,7 @@ fn is_gui_editor(agent: &str) -> bool {
 /// Whether requests retain the agent's existing provider credentials and must
 /// be forwarded to their original upstream by the gateway.
 fn uses_upstream_credentials(agent: &str) -> bool {
-    is_gui_editor(agent) || is_copilot_cli(agent) || is_copilot_app(agent) || is_provider_cli(agent)
+    is_gui_editor(agent) || is_copilot_cli(agent) || is_copilot_app(agent) || is_provider_cli(agent) || is_agy(agent)
 }
 
 /// Display name of the GUI editor behind a relay target, for user-facing messages.
@@ -202,6 +220,9 @@ fn key_provider(target: &str) -> &str {
         // (coding_assistant `claude_desktop`), so it maps to its own provider slot
         // rather than sharing the `claude` (Claude Code) key.
         "claude-desktop" => "claude_desktop",
+        // Both agy modes (`launch agy` on the Edgee key, `relay agy` on the
+        // Google plan) meter under the one Antigravity key.
+        "agy" => "antigravity",
         // Future: "claude-vscode" => "claude",
         // Future: "codex-desktop" => "codex",
         other => other,
@@ -211,7 +232,7 @@ fn key_provider(target: &str) -> &str {
 setup_command! {
     #[command(flatten)]
     pub reroute: crate::commands::launch::reroute::Options,
-    /// Launch/relay target (claude|claude-desktop|codex|copilot-cli|copilot-desktop|copilot-xcode|intellij|phpstorm|android-studio|copilot-vscode|cursor|opencode|pi|omp).
+    /// Launch/relay target (claude|claude-desktop|codex|copilot-cli|copilot-desktop|copilot-xcode|intellij|phpstorm|android-studio|copilot-vscode|cursor|opencode|pi|omp|agy).
     /// Aliases for Copilot-in-VS-Code: vscode-copilot|vscode|code. Launched unless
     /// --no-launch. Omit to run proxy-only with the claude key.
     pub agent: Option<String>,
@@ -232,10 +253,10 @@ setup_command! {
     /// first-run onboarding. For GUI front-ends that drive the relay headlessly.
     #[arg(long)]
     pub non_interactive: bool,
-    /// Extra args to forward to a spawned CLI agent. Set programmatically by
-    /// `edgee launch <cli-agent>` (e.g. `copilot-cli`); never parsed from the
-    /// hidden `edgee relay` command line, whose own flags must stay reachable.
-    #[arg(skip)]
+    /// Args forwarded to a spawned CLI agent, after `--` so the relay's own flags
+    /// stay reachable (`edgee relay agy -- -c`). `edgee launch <cli-agent>` (e.g.
+    /// `copilot-cli`) sets them programmatically.
+    #[arg(last = true)]
     pub extra_args: Vec<String>,
 }
 
@@ -257,6 +278,12 @@ async fn run_with_reroute(
     let agent = canonicalize_target(&raw)
         .ok_or_else(|| anyhow::anyhow!("unknown agent '{raw}' (expected {})", TARGETS.join("|")))?
         .to_string();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if is_agy(&agent) {
+        anyhow::bail!(
+            "`edgee relay agy` runs on macOS and Linux only. Here, use `edgee launch agy`, which runs agy on your Edgee key."
+        );
+    }
     if is_cursor(&agent) {
         crate::commands::launch::cursor::restore_for_plan()?;
     }
@@ -364,6 +391,12 @@ async fn run_with_reroute(
         let ca = ensure_copilot_ca()?;
         ensure_ca_trusted(&ca.2, COPILOT_CA_CN)?;
         ca
+    } else if is_agy(&agent) {
+        // Go verifies against the platform trust store on macOS, so the CA must be
+        // in the keychain there; on Linux `SSL_CERT_DIR` scopes it to agy alone.
+        let ca = ensure_antigravity_ca()?;
+        ensure_ca_trusted(&ca.2, ANTIGRAVITY_CA_CN)?;
+        ca
     } else {
         ensure_ca()?
     };
@@ -388,14 +421,14 @@ async fn run_with_reroute(
     };
 
     // Copilot surfaces and OpenCode (which may use Copilot as its provider) need
-    // Copilot's inference host MITM'd. The GitHub API remains blind-tunnelled so
-    // Electron and other clients can validate GitHub's real certificate during
-    // authentication and entitlement discovery.
+    // Copilot's inference host MITM'd, and agy its Code Assist hosts. The GitHub
+    // API and Google OAuth remain blind-tunnelled so clients validate the real
+    // certificates during authentication and entitlement discovery.
     let handler = RelayHandler::new(
         sink,
         Arc::new(gateway.clone()),
         log_enabled,
-        intercepts_copilot_hosts(&agent),
+        extra_intercept_hosts(&agent),
     );
 
     let proxy = Proxy::builder()
@@ -561,6 +594,8 @@ async fn run_with_reroute(
             let (extras, session) =
                 crate::commands::launch::copilot_cli::prepare(&session_id, interactive).await?;
             (extras, Some(session))
+        } else if is_agy(&agent) {
+            (agy_extras(&cert_pem)?, None)
         } else {
             (AgentExtras::default(), None)
         };
@@ -688,6 +723,7 @@ fn build_gateway_target(
 /// it never gets trusted for anything but Anthropic.
 const CLAUDE_DESKTOP_CA_CN: &str = "Edgee Claude Desktop CA";
 const COPILOT_CA_CN: &str = "Edgee Copilot CA";
+const ANTIGRAVITY_CA_CN: &str = "Edgee Antigravity CA";
 
 /// The macOS System keychain — the admin-domain trust store Claude Desktop's
 /// Chromium net stack consults.
@@ -722,6 +758,48 @@ fn ensure_copilot_ca() -> Result<(String, String, PathBuf)> {
         COPILOT_CA_CN,
         &["anthropic.com", "openai.com", "chatgpt.com", "cursor.sh", "githubcopilot.com"],
     )
+}
+
+/// The CA used by `relay agy`, constrained to Google's Code Assist hosts: on macOS
+/// it is trusted in the system keychain, where it must not vouch for anything else
+/// at Google (OAuth above all) or elsewhere.
+fn ensure_antigravity_ca() -> Result<(String, String, PathBuf)> {
+    ensure_ca_named(
+        "edgee-antigravity-ca",
+        ANTIGRAVITY_CA_CN,
+        handler::CODE_ASSIST_HOSTS,
+    )
+}
+
+/// Go ignores `NODE_EXTRA_CA_CERTS`. On Linux the CA goes alone in its own
+/// `SSL_CERT_DIR` entry, which Go adds to the system roots; macOS uses the keychain.
+fn agy_extras(cert_pem: &str) -> Result<AgentExtras> {
+    let mut extras = AgentExtras::default();
+    #[cfg(target_os = "linux")]
+    {
+        let dir = crate::config::relay_ca_dir().join("antigravity-trust");
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::write(dir.join("edgee-antigravity-ca.pem"), cert_pem)
+            .with_context(|| format!("writing the Antigravity CA to {}", dir.display()))?;
+        let inherited = std::env::var_os("SSL_CERT_DIR").filter(|v| !v.is_empty());
+        extras
+            .env
+            .push(("SSL_CERT_DIR", ssl_cert_dir_with(&dir, inherited)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cert_pem;
+    Ok(extras)
+}
+
+/// `dir` first, then the inherited `SSL_CERT_DIR` or, without one, Go's Linux
+/// defaults, which setting the variable would otherwise switch off.
+#[cfg(any(target_os = "linux", test))]
+fn ssl_cert_dir_with(dir: &Path, inherited: Option<OsString>) -> OsString {
+    let mut value = dir.as_os_str().to_os_string();
+    value.push(":");
+    value.push(inherited.unwrap_or_else(|| "/etc/ssl/certs:/etc/pki/tls/certs".into()));
+    value
 }
 
 /// Load the persisted CA at `<ca dir>/<file_stem>.{pem,key}`, generating it on
@@ -1047,6 +1125,8 @@ fn untrust_ca(agent: &str) -> Result<()> {
     {
         let common_name = if uses_trusted_copilot_ca(agent) {
             COPILOT_CA_CN
+        } else if is_agy(agent) {
+            ANTIGRAVITY_CA_CN
         } else {
             CLAUDE_DESKTOP_CA_CN
         };
@@ -1724,6 +1804,34 @@ mod tests {
             assert!(!uses_trusted_copilot_ca(target));
             assert_eq!(spawn_bin_name_and_args(target), (target, &[][..]));
         }
+    }
+
+    #[test]
+    fn agy_relays_on_the_google_plan_under_the_antigravity_key() {
+        assert_eq!(canonicalize_target("agy"), Some("agy"));
+        assert_eq!(key_provider("agy"), "antigravity");
+        assert!(uses_upstream_credentials("agy"));
+        assert_eq!(extra_intercept_hosts("agy"), handler::CODE_ASSIST_HOSTS);
+        assert!(!intercepts_copilot_hosts("agy"));
+        assert!(!is_gui_editor("agy"));
+        assert!(!uses_trusted_copilot_ca("agy"));
+        assert_eq!(spawn_bin_name_and_args("agy"), ("agy", &[][..]));
+        for target in ["claude", "codex", "copilot-cli", "opencode", "cursor"] {
+            assert_ne!(extra_intercept_hosts(target), handler::CODE_ASSIST_HOSTS, "{target}");
+        }
+    }
+
+    #[test]
+    fn agy_trust_dir_goes_first_and_keeps_the_system_dirs() {
+        let dir = Path::new("/home/u/.edgee/relay-ca/antigravity-trust");
+        assert_eq!(
+            ssl_cert_dir_with(dir, None),
+            "/home/u/.edgee/relay-ca/antigravity-trust:/etc/ssl/certs:/etc/pki/tls/certs"
+        );
+        assert_eq!(
+            ssl_cert_dir_with(dir, Some("/opt/certs".into())),
+            "/home/u/.edgee/relay-ca/antigravity-trust:/opt/certs"
+        );
     }
 
     #[test]

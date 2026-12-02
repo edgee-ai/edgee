@@ -48,6 +48,14 @@ const REROUTE_MAP: &[(&str, &str)] = &[
         "/agent.v1.AgentService/RunSSE",
         "/agent.v1.AgentService/RunSSE",
     ),
+    // Antigravity CLI (agy): Code Assist's streaming generation endpoint. Like
+    // Cursor, the gateway forwards it to the original upstream (it fires on
+    // x-edgee-upstream-url), so the path maps to itself. Control-plane calls on the
+    // same host (`loadCodeAssist`, `fetchAvailableModels`, …) go straight upstream.
+    (
+        "/v1internal:streamGenerateContent",
+        "/v1internal:streamGenerateContent",
+    ),
 ];
 
 /// Gateway path for a request path, or `None` if it isn't an inference path.
@@ -88,7 +96,16 @@ const INFERENCE_HOSTS: &[&str] = &[
 ///
 /// Copilot-capable relays MITM `githubcopilot.com`; everyone else blind-tunnels it
 /// so their MCP servers reach the real host with the real certificate.
-const COPILOT_ONLY_HOSTS: &[&str] = &["githubcopilot.com"];
+pub const COPILOT_ONLY_HOSTS: &[&str] = &["githubcopilot.com"];
+
+/// Google Code Assist backends the Antigravity CLI (`agy`) calls with the user's
+/// Google account, MITM'd **only** by the `agy` relay. Listed host by host
+/// (`daily-cloudcode-pa` is not a subdomain of `cloudcode-pa`): the rest of
+/// `googleapis.com`, OAuth above all, stays blind-tunnelled.
+pub const CODE_ASSIST_HOSTS: &[&str] = &[
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+];
 
 /// True if `host` matches (exactly or as a dot-suffix subdomain) any entry in
 /// `list`. Case- and trailing-dot-insensitive.
@@ -103,17 +120,11 @@ fn is_inference_host(host: &str) -> bool {
     host_matches(host, INFERENCE_HOSTS)
 }
 
-/// True if `host` is (or is a subdomain of) a Copilot-only host — intercepted only
-/// by the Copilot relays (CLI and VS Code).
-fn is_copilot_only_host(host: &str) -> bool {
-    host_matches(host, COPILOT_ONLY_HOSTS)
-}
-
 /// Whether a CONNECT tunnel to `host` should be TLS-terminated (MITM'd). Always-on
-/// inference hosts always are; Copilot-only hosts (`githubcopilot.com`) only when
-/// `intercept_copilot_hosts` is set for a Copilot-capable relay.
-fn should_intercept_host(host: &str, intercept_copilot_hosts: bool) -> bool {
-    is_inference_host(host) || (intercept_copilot_hosts && is_copilot_only_host(host))
+/// inference hosts always are; `extra_hosts` ([`COPILOT_ONLY_HOSTS`],
+/// [`CODE_ASSIST_HOSTS`]) only for the relays that need them.
+fn should_intercept_host(host: &str, extra_hosts: &[&str]) -> bool {
+    is_inference_host(host) || host_matches(host, extra_hosts)
 }
 
 /// The Anthropic path Claude Code posts to. On its own this is ambiguous: Copilot's
@@ -237,10 +248,10 @@ pub struct RelayHandler {
     log_enabled: bool,
     /// Gateway to reroute inference requests to (with auth to inject).
     gateway: Arc<GatewayTarget>,
-    /// Whether to also MITM the Copilot-only host (`githubcopilot.com`). Set only
-    /// for Copilot-capable relays; other relays blind-tunnel it so their MCP
-    /// servers reach the real host without hitting the Edgee CA.
-    intercept_copilot_hosts: bool,
+    /// Hosts MITM'd on top of [`INFERENCE_HOSTS`] for this relay only
+    /// ([`COPILOT_ONLY_HOSTS`], [`CODE_ASSIST_HOSTS`]); every other relay
+    /// blind-tunnels them so unrelated clients see the real certificate.
+    extra_hosts: &'static [&'static str],
     /// Shared monotonic counter allocating one id per logged request.
     /// hudsucker clones the handler per request, so this `Arc` is shared while
     /// the per-request fields below stay private to each request's clone.
@@ -260,13 +271,13 @@ impl RelayHandler {
         sink: Sink,
         gateway: Arc<GatewayTarget>,
         log_enabled: bool,
-        intercept_copilot_hosts: bool,
+        extra_hosts: &'static [&'static str],
     ) -> Self {
         Self {
             sink,
             log_enabled,
             gateway,
-            intercept_copilot_hosts,
+            extra_hosts,
             counter: Arc::new(AtomicU64::new(1)),
             seq: 0,
             desc: String::new(),
@@ -282,7 +293,7 @@ impl HttpHandler for RelayHandler {
     /// tunnel everything else so unrelated HTTPS traffic is never decrypted.
     async fn should_intercept_connect(&mut self, _ctx: &HttpContext, req: &Request<Body>) -> bool {
         request_host(req)
-            .map(|h| should_intercept_host(&h, self.intercept_copilot_hosts))
+            .map(|h| should_intercept_host(&h, self.extra_hosts))
             .unwrap_or(false)
     }
 
@@ -890,20 +901,61 @@ mod tests {
         // Copilot-only, NOT always-on. GitHub auth stays blind-tunnelled.
         for h in ["api.githubcopilot.com", "api.business.githubcopilot.com"] {
             assert!(!is_inference_host(h), "{h} must not be always-on");
-            assert!(is_copilot_only_host(h), "{h} should be a Copilot-only host");
+            assert!(should_intercept_host(h, COPILOT_ONLY_HOSTS), "{h}");
+            assert!(!should_intercept_host(h, &[]), "{h}");
+            assert!(!should_intercept_host(h, CODE_ASSIST_HOSTS), "{h}");
         }
-        assert!(!is_copilot_only_host("API.GitHub.com."));
-        // Copilot-VS-Code (flag true) MITMs it; every other relay blind-tunnels
-        // them so its MCP servers reach the real host with the real certificate.
-        assert!(should_intercept_host("api.githubcopilot.com", true));
-        assert!(!should_intercept_host("api.githubcopilot.com", false));
-        assert!(!should_intercept_host("api.github.com", true));
-        assert!(!should_intercept_host("api.github.com", false));
-        // Always-on inference hosts are intercepted regardless of the flag.
-        assert!(should_intercept_host("api.anthropic.com", false));
+        assert!(!should_intercept_host("api.github.com", COPILOT_ONLY_HOSTS));
+        assert!(!should_intercept_host("API.GitHub.com.", COPILOT_ONLY_HOSTS));
+        assert!(should_intercept_host("api.anthropic.com", &[]));
         // Unrelated hosts are never intercepted.
-        assert!(!should_intercept_host("github.com", true));
-        assert!(!should_intercept_host("evilgithubcopilot.com", true));
+        assert!(!should_intercept_host("github.com", COPILOT_ONLY_HOSTS));
+        assert!(!should_intercept_host("evilgithubcopilot.com", COPILOT_ONLY_HOSTS));
+    }
+
+    #[test]
+    fn code_assist_hosts_intercepted_only_for_agy_relay() {
+        for h in ["cloudcode-pa.googleapis.com", "Daily-CloudCode-PA.googleapis.com."] {
+            assert!(!is_inference_host(h), "{h} must not be always-on");
+            assert!(should_intercept_host(h, CODE_ASSIST_HOSTS), "{h}");
+            assert!(!should_intercept_host(h, COPILOT_ONLY_HOSTS), "{h}");
+        }
+        // agy signs in and refreshes tokens against Google OAuth, which must keep
+        // Google's real certificate.
+        for h in [
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+            "play.googleapis.com",
+            "evil-cloudcode-pa.googleapis.com",
+        ] {
+            assert!(!should_intercept_host(h, CODE_ASSIST_HOSTS), "{h}");
+        }
+    }
+
+    #[test]
+    fn code_assist_generation_reroutes_with_its_upstream_url() {
+        let t = target();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1internal:streamGenerateContent?alt=sse")
+            .header("host", "daily-cloudcode-pa.googleapis.com")
+            .header("authorization", "Bearer ya29.caller")
+            .body(())
+            .unwrap();
+        let (mut parts, ()) = req.into_parts();
+        let gw_path = gateway_path_for(parts.uri.path()).unwrap();
+        apply_reroute(&mut parts, &t, gw_path);
+        assert_eq!(
+            parts.uri.path_and_query().unwrap().as_str(),
+            "/v1internal:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            parts.headers["x-edgee-upstream-url"],
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(parts.headers["authorization"], "Bearer ya29.caller");
+        assert_eq!(gateway_path_for("/v1internal:loadCodeAssist"), None);
+        assert_eq!(gateway_path_for("/v1internal:fetchAvailableModels"), None);
     }
 
     #[test]
