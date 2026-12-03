@@ -430,7 +430,8 @@ Implementation: [`src/commands/relay/mod.rs`](../src/commands/relay/mod.rs) and
 [`src/commands/relay/handler.rs`](../src/commands/relay/handler.rs)
 
 Used for GUI targets that need their existing subscription traffic preserved: `copilot-vscode`,
-`claude-desktop`, and Cursor when explicitly started with `edgee relay cursor`. `edgee relay` is
+`claude-desktop`, Cursor when explicitly started with `edgee relay cursor`, and the Antigravity
+CLI on its Google plan with `edgee relay agy`. `edgee relay` is
 itself a hidden subcommand, because transport
 is an implementation detail rather than public UX.
 
@@ -460,6 +461,7 @@ The child app is pointed at it using conventional, documented plumbing:
 | `--proxy-server=<uri>` (Cursor, Claude Desktop) | Chromium switch, surfaced by [VS Code](https://code.visualstudio.com/docs/setup/network) and [Electron](https://www.electronjs.org/docs/latest/api/command-line-switches) |
 | `NODE_EXTRA_CA_CERTS` | [Node.js CLI docs](https://nodejs.org/api/cli.html#node_extra_ca_certsfile), the supported way to add a CA to a Node process |
 | `CODEX_CA_CERTIFICATE` | Codex's own CA override |
+| `SSL_CERT_DIR` (agy, Linux) | Go's `crypto/x509`: every file in the listed directories joins the system roots |
 | `cursor.general.disableHttp2: true` | Cursor's HTTP/1.1 compatibility mode, merged into the user's `settings.json`. The relay can only MITM HTTP/1.1 |
 
 `NO_PROXY` always includes loopback, so local MCP servers and other localhost services bypass the
@@ -474,8 +476,10 @@ TLS termination is decided **per host, at CONNECT time**, before any bytes are d
 api.anthropic.com    api.openai.com    chatgpt.com    cursor.sh
 ```
 
-`githubcopilot.com` is decrypted **only under the Copilot-in-VS-Code relay**. `api.github.com` remains
-**blind-tunnelled** so Electron can validate GitHub's real certificate during authentication. Every other host is **blind-tunnelled**: the bytes pass through opaquely and the app
+`githubcopilot.com` is decrypted **only under the Copilot-in-VS-Code relay**, and
+`cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com` **only under `edgee relay agy`**.
+`api.github.com` and Google OAuth remain **blind-tunnelled** so clients validate the real certificate
+during authentication. Every other host is **blind-tunnelled**: the bytes pass through opaquely and the app
 validates the real certificate. That covers telemetry, updates, auth, extension marketplaces and the
 user's own MCP servers. This is a deliberate, tested boundary, not a best effort.
 
@@ -508,6 +512,9 @@ all in code:
   removal is denied.
 - The Copilot relay uses a separate `Edgee Copilot CA`, constrained to the known inference domains,
   and `edgee relay copilot-cli --untrust` removes it.
+- `edgee relay agy` uses a separate `Edgee Antigravity CA`, constrained to the two Code Assist
+  hosts. It is trusted in the macOS System keychain because Go uses the platform verifier there, and
+  `edgee relay agy --untrust` removes it. On Linux it reaches agy alone through `SSL_CERT_DIR`.
 
 These are nonetheless persistent system trust roots installed by a third-party tool. They are
 scoped, reversible and documented in the README, but expect them to be the single most scrutinised

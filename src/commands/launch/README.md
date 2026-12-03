@@ -104,7 +104,7 @@ Do **not** alias a reserved bare CLI name (`copilot`) to a suffixed surface.
 | `deepseek` | DeepSeek Harness (`dsh`) | `deepseek` |
 | `kimi` | Kimi Code CLI | `kimi` |
 | `kilo` | Kilo Code CLI | `kilo` |
-| `agy` | Antigravity CLI (successor of Gemini CLI) | `antigravity` |
+| `agy` | Antigravity CLI (successor of Gemini CLI); `edgee relay agy` keeps the Google plan | `antigravity` |
 
 ### Apps & editors
 
@@ -546,8 +546,8 @@ Load-bearing details:
   unset MCP preference means no MCP; a profile needing login or an org asks for one terminal
   `edgee launch agy` first), skip onboarding and print no session stats.
 - **Runs on the Edgee key, not the user's Google plan.** Google sign-in is skipped in gateway mode
-  and the two cannot be combined. Same shape as `kimi` and `kilo`. Keeping the Google plan while
-  routing through Edgee is a follow-up.
+  and the two cannot be combined. Same shape as `kimi` and `kilo`. To keep the Google plan, use
+  `edgee relay agy` (below).
 - **Admin settings outrank the environment.** A machine-level `admin_settings.json`
   (`/etc/antigravity`, `/Library/Application Support/Antigravity`, `%ProgramData%\Antigravity`)
   silently overrides the variables above, so launch refuses when its `gateway.url` differs from
@@ -567,6 +567,46 @@ Load-bearing details:
 - **No session-naming nudge.** agy's per-session `--settings` rejects unknown keys and has no
   instructions or rules key, so the model has the Edgee tools but is not told to call them.
 - Not routed: Google telemetry, the auto-updater and Sentry. Web fetch runs locally in gateway mode.
+
+### `edgee relay agy`: the user's own Google plan
+
+The relay keeps agy signed in to Google and meters the plan's traffic under the same
+`antigravity` key. agy (Go) honours `HTTPS_PROXY`; nothing in it pins certificates.
+Arguments after `--` reach agy (`edgee relay agy -- -c`).
+
+Captured on 2026-12-02 with agy 1.5.22 through mitmproxy. Everything goes to
+`daily-cloudcode-pa.googleapis.com` over HTTP/1.1 JSON with the user's `Authorization: Bearer ya29.…`:
+
+- **Inference** is `POST /v1internal:streamGenerateContent?alt=sse`. The body is the Code Assist envelope
+  `{project, requestId, model, userAgent: "antigravity", requestType: "agent"|"checkpoint", request:
+  <Gemini GenerateContentRequest + labels + sessionId>}`. The SSE response is `data: {"response":
+  <GenerateContentResponse>, "traceId", "metadata"}`, and every chunk repeats the cumulative
+  `usageMetadata`. `functionCall` carries an `id`, and `functionResponse` is sent back under
+  `role: "model"`. The command-safety classifier and title generator are calls of their own on this
+  same endpoint.
+- **The control plane** (`loadCodeAssist`, `fetchAvailableModels`, `fetchUserInfo`,
+  `retrieveUserQuotaSummary`, `listExperiments`, …) sits on the same host and goes straight upstream.
+
+Load-bearing details:
+
+- **Only `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com` are decrypted**
+  (`CODE_ASSIST_HOSTS`), host by host, because `daily-` is not a subdomain. Google OAuth,
+  `www.googleapis.com`, and telemetry stay blind-tunnelled. Only `/v1internal:streamGenerateContent`
+  is rerouted, with `x-edgee-upstream-url`. The gateway forwards it verbatim on the user's token
+  (`relay_upstream`, provider `antigravity`) and reads usage from `response.usageMetadata`.
+- **Its own CA, `Edgee Antigravity CA`, name-constrained to those two hosts.** Go reads neither
+  `NODE_EXTRA_CA_CERTS` nor `CODEX_CA_CERTIFICATE`:
+  - **Linux:** the CA is copied alone into `<relay CA dir>/antigravity-trust/`, and that directory is
+    prepended to `SSL_CERT_DIR` (else Go's defaults `/etc/ssl/certs:/etc/pki/tls/certs`). Go adds
+    every file there to the system bundle, so blind-tunnelled hosts keep their real roots. Verified
+    with agy 1.5.22: trusted with the directory, `x509: certificate signed by unknown authority`
+    without it, and direct Google TLS unaffected.
+  - **macOS:** Go uses the platform verifier, so the CA is trusted once in the System keychain,
+    like the Copilot CA. `edgee relay agy --untrust` removes it.
+  - **Windows:** refused with a pointer to `edgee launch agy`, since the relay has no trust-store
+    path there.
+- **Not compressed and no brevity.** The gateway has no Gemini `contents` adapter on the relay
+  path, so the body is forwarded untouched and the usage row records brevity off.
 
 ## `copilot-cli` — relay, not env injection: the BYOK lever costs the user their plan
 
