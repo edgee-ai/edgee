@@ -116,6 +116,7 @@ Do **not** alias a reserved bare CLI name (`copilot`) to a suffixed surface.
 | `android-studio` | GitHub Copilot in Android Studio | `copilot` | Same relay and lifecycle as IntelliJ; live-session validation pending |
 | `copilot-vscode` | GitHub Copilot in VS Code | `copilot` | Relays `code`; aliases: `vscode-copilot`, `vscode`, `code` |
 | `copilot-desktop` | GitHub Copilot app (macOS, local sessions) | `copilot` | Direct app-bundle launch; proxy env + dedicated system-trusted Copilot CA |
+| `agy-desktop` | Antigravity desktop app (macOS, Linux) | `antigravity` | Same relay as `edgee relay agy`, with the desktop-app lifecycle; keeps the Google account. See `edgee relay agy` below |
 | `copilot-xcode` | GitHub Copilot in Xcode's coding assistant (macOS, Xcode 27.3+) | `copilot` | Same transport and lifecycle as `copilot-desktop`; alias: `xcode-copilot` |
 | `copilot-cli` | GitHub Copilot CLI | `copilot` | Relays the `copilot` binary directly (TUI, no `--wait`) — deliberately not env-injected; see below |
 | `claude-desktop` | Claude Desktop (**Claude Code only**) | `claude_desktop` | Launches the Claude app bundle behind the relay; dedicated agent (own key + Claude compression flavor), **not** shared with `claude` (Claude Code). Routes `api.anthropic.com/v1/messages`; the app's own chat goes to `claude.ai` and is not covered — see below |
@@ -607,6 +608,25 @@ Load-bearing details:
     path there.
 - **Not compressed and no brevity.** The gateway has no Gemini `contents` adapter on the relay
   path, so the body is forwarded untouched and the usage row records brevity off.
+
+### `agy-desktop`: the desktop app through the same relay
+
+The Antigravity desktop app (Electron) never calls the model itself. It spawns its bundled
+`resources/bin/language_server`, the same Go Code Assist client as the CLI, with
+`{...process.env, ...loginShellEnv}`. The login shell inherits the app's environment and only
+drops shell state (`PWD`, `TERM`, …), so `HTTPS_PROXY` and `SSL_CERT_DIR` reach the language
+server and nothing in the app is patched. Verified on 2026-12-03 with Antigravity 2.37.0 on Linux:
+control-plane calls passed through, and `v1internal:streamGenerateContent` was rerouted to the
+gateway and streamed back.
+
+- **Same relay, desktop lifecycle.** Hosts, CA, key and env are shared with `relay agy`. Like
+  `copilot-desktop`, the app is spawned directly and killed before the proxy stops; an existing
+  instance takes over a second launch, which is reported instead of running unrouted.
+- **Binary.** macOS: `/Applications/Antigravity.app` or `~/Applications` (the executable name,
+  `Contents/MacOS/Antigravity`, is assumed, not verified). Linux: `antigravity` on `PATH`; the
+  tarball has no installer, so link its `antigravity` binary into `PATH`.
+- **Its own browser traffic is not routed.** Chromium may follow the proxy variables, but the relay
+  blind-tunnels everything except the two Code Assist hosts, which only the language server calls.
 
 ## `copilot-cli` — relay, not env injection: the BYOK lever costs the user their plan
 

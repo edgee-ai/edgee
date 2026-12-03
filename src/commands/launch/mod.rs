@@ -5,6 +5,7 @@
 //! a new agent.
 
 pub mod agy;
+pub mod agy_desktop;
 pub mod claude;
 pub mod claude_desktop;
 mod claude_mods;
@@ -86,6 +87,9 @@ enum Command {
     /// GitHub Copilot desktop app (macOS)
     #[command(name = "copilot-desktop")]
     CopilotDesktop(copilot_desktop::Options),
+    /// Antigravity desktop app (on your Google account)
+    #[command(name = "agy-desktop")]
+    AgyDesktop(agy_desktop::Options),
     /// GitHub Copilot in Xcode (macOS, Xcode 27.3+)
     #[command(name = "copilot-xcode", alias = "xcode-copilot")]
     CopilotXcode(copilot_xcode::Options),
@@ -133,6 +137,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         Command::Phpstorm(o) => phpstorm::run(o, reroute).await,
         Command::AndroidStudio(o) => android_studio::run(o, reroute).await,
         Command::CopilotDesktop(o) => copilot_desktop::run(o, reroute).await,
+        Command::AgyDesktop(o) => agy_desktop::run(o, reroute).await,
         Command::CopilotXcode(o) => copilot_xcode::run(o, reroute).await,
         Command::Cursor(o) => cursor::run(o).await,
         Command::CopilotVscode(o) => copilot_vscode::run(o, reroute).await,
@@ -719,6 +724,20 @@ mod tests {
         match opts.command {
             crate::commands::Command::Launch(launch) => match launch.command {
                 Command::CopilotDesktop(c) => assert_eq!(c.args, ["-p", "project", "--help"]),
+                other => panic!("wrong target: {other:?}"),
+            },
+            other => panic!("wrong command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_desktop_preserves_app_arguments() {
+        let opts = crate::Options::try_parse_from(["edgee", "launch", "agy-desktop", "-p", "x"])
+            .expect("parses");
+        assert!(opts.profile.is_none());
+        match opts.command {
+            crate::commands::Command::Launch(launch) => match launch.command {
+                Command::AgyDesktop(c) => assert_eq!(c.args, ["-p", "x"]),
                 other => panic!("wrong target: {other:?}"),
             },
             other => panic!("wrong command: {other:?}"),

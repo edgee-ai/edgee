@@ -28,7 +28,7 @@ use handler::{GatewayTarget, RelayHandler, Sink};
 /// Canonical relay targets (same public names as `edgee launch`). See
 /// `src/commands/launch/README.md` for naming rules.
 const TARGETS: &[&str] =
-    &["claude", "claude-desktop", "codex", "copilot-desktop", "copilot-xcode", "intellij", "phpstorm", "android-studio", "pi", "omp", "copilot-cli", "copilot-vscode", "cursor", "opencode", "agy"];
+    &["claude", "claude-desktop", "codex", "copilot-desktop", "copilot-xcode", "intellij", "phpstorm", "android-studio", "pi", "omp", "copilot-cli", "copilot-vscode", "cursor", "opencode", "agy", "agy-desktop"];
 
 /// Map a user-supplied agent name (including legacy aliases) to a canonical
 /// launch/relay target. Returns `None` for unknown names.
@@ -56,6 +56,9 @@ fn canonicalize_target(agent: &str) -> Option<&'static str> {
         // Antigravity CLI on the user's own Google account (Code Assist). Its
         // `edgee launch agy` sibling runs agy on the Edgee key instead.
         "agy" => Some("agy"),
+        // Antigravity desktop app: its bundled language server is the same Go
+        // client as agy, so it relays the same way.
+        "agy-desktop" => Some("agy-desktop"),
         // GitHub Copilot in VS Code — canonical name is `copilot-vscode`.
         "copilot-vscode" | "vscode-copilot" | "vscode" | "code" => Some("copilot-vscode"),
         _ => None,
@@ -127,11 +130,21 @@ fn is_agy(agent: &str) -> bool {
     agent == "agy"
 }
 
+fn is_agy_desktop(agent: &str) -> bool {
+    agent == "agy-desktop"
+}
+
+/// Either Antigravity surface: both reach Code Assist from the same Go language
+/// server, so they share hosts, CA and key.
+fn is_antigravity(agent: &str) -> bool {
+    is_agy(agent) || is_agy_desktop(agent)
+}
+
 /// Hosts this relay MITMs on top of the always-on inference hosts.
 fn extra_intercept_hosts(agent: &str) -> &'static [&'static str] {
     if intercepts_copilot_hosts(agent) {
         handler::COPILOT_ONLY_HOSTS
-    } else if is_agy(agent) {
+    } else if is_antigravity(agent) {
         handler::CODE_ASSIST_HOSTS
     } else {
         &[]
@@ -149,7 +162,7 @@ fn is_gui_editor(agent: &str) -> bool {
 /// Whether requests retain the agent's existing provider credentials and must
 /// be forwarded to their original upstream by the gateway.
 fn uses_upstream_credentials(agent: &str) -> bool {
-    is_gui_editor(agent) || is_copilot_cli(agent) || is_copilot_app(agent) || is_provider_cli(agent) || is_agy(agent)
+    is_gui_editor(agent) || is_copilot_cli(agent) || is_copilot_app(agent) || is_provider_cli(agent) || is_antigravity(agent)
 }
 
 /// Display name of the GUI editor behind a relay target, for user-facing messages.
@@ -220,9 +233,9 @@ fn key_provider(target: &str) -> &str {
         // (coding_assistant `claude_desktop`), so it maps to its own provider slot
         // rather than sharing the `claude` (Claude Code) key.
         "claude-desktop" => "claude_desktop",
-        // Both agy modes (`launch agy` on the Edgee key, `relay agy` on the
-        // Google plan) meter under the one Antigravity key.
-        "agy" => "antigravity",
+        // Every Antigravity surface (`launch agy` on the Edgee key, `relay agy` and
+        // `agy-desktop` on the Google plan) meters under the one Antigravity key.
+        "agy" | "agy-desktop" => "antigravity",
         // Future: "claude-vscode" => "claude",
         // Future: "codex-desktop" => "codex",
         other => other,
@@ -232,7 +245,7 @@ fn key_provider(target: &str) -> &str {
 setup_command! {
     #[command(flatten)]
     pub reroute: crate::commands::launch::reroute::Options,
-    /// Launch/relay target (claude|claude-desktop|codex|copilot-cli|copilot-desktop|copilot-xcode|intellij|phpstorm|android-studio|copilot-vscode|cursor|opencode|pi|omp|agy).
+    /// Launch/relay target (claude|claude-desktop|codex|copilot-cli|copilot-desktop|copilot-xcode|intellij|phpstorm|android-studio|copilot-vscode|cursor|opencode|pi|omp|agy|agy-desktop).
     /// Aliases for Copilot-in-VS-Code: vscode-copilot|vscode|code. Launched unless
     /// --no-launch. Omit to run proxy-only with the claude key.
     pub agent: Option<String>,
@@ -279,9 +292,9 @@ async fn run_with_reroute(
         .ok_or_else(|| anyhow::anyhow!("unknown agent '{raw}' (expected {})", TARGETS.join("|")))?
         .to_string();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    if is_agy(&agent) {
+    if is_antigravity(&agent) {
         anyhow::bail!(
-            "`edgee relay agy` runs on macOS and Linux only. Here, use `edgee launch agy`, which runs agy on your Edgee key."
+            "`edgee relay {agent}` runs on macOS and Linux only. Here, use `edgee launch agy`, which runs agy on your Edgee key."
         );
     }
     if is_cursor(&agent) {
@@ -391,7 +404,7 @@ async fn run_with_reroute(
         let ca = ensure_copilot_ca()?;
         ensure_ca_trusted(&ca.2, COPILOT_CA_CN)?;
         ca
-    } else if is_agy(&agent) {
+    } else if is_antigravity(&agent) {
         // Go verifies against the platform trust store on macOS, so the CA must be
         // in the keychain there; on Linux `SSL_CERT_DIR` scopes it to agy alone.
         let ca = ensure_antigravity_ca()?;
@@ -506,7 +519,7 @@ async fn run_with_reroute(
             // Ctrl-C during the session — stop everything.
             None => task.abort(),
         }
-    } else if is_claude_desktop(&agent) || is_copilot_app(&agent) {
+    } else if is_claude_desktop(&agent) || is_copilot_app(&agent) || is_agy_desktop(&agent) {
         // Desktop apps must close before their proxy stops (they
         // cannot recover once the proxy dies), so — unlike the TUI agents below —
         // we race its exit against Ctrl-C and kill it explicitly.
@@ -518,12 +531,22 @@ async fn run_with_reroute(
             println!("Usage is grouped under Copilot. Other coding assistant providers are not routed.");
             println!("Edgee plugin delivery is not supported: Xcode chooses the Copilot CLI's arguments.");
             println!("Keep this command running. Ctrl-C closes Xcode and stops its connection.");
+        } else if is_agy_desktop(&agent) {
+            println!("Launching Antigravity through Edgee. Quit any existing Antigravity window first.");
+            println!("It keeps your Google account; usage is grouped under Antigravity.");
+            println!("Keep this command running. Ctrl-C closes the app and stops its connection.");
         } else {
             println!("Launching GitHub Copilot app through Edgee. Quit any existing Copilot app first.");
             println!("Local sessions use your Copilot subscription; remote sessions are not routed.");
             println!("Usage is grouped under Copilot. Edgee plugin delivery is not yet supported for this app.");
             println!("Keep this command running. Ctrl-C closes the app and stops its connection.");
         }
+        let mut extras = if is_agy_desktop(&agent) {
+            agy_extras(&cert_pem)?
+        } else {
+            AgentExtras::default()
+        };
+        extras.args.extend(opts.extra_args.iter().map(OsString::from));
         let mut agent_child = spawn_agent(
             &agent,
             port,
@@ -531,7 +554,7 @@ async fn run_with_reroute(
             &key_pem,
             &session_id,
             &org_slug,
-            &AgentExtras::passthrough(&opts.extra_args),
+            &extras,
         )?;
         let task = tokio::spawn(async move {
             let _ = proxy.start().await;
@@ -1125,7 +1148,7 @@ fn untrust_ca(agent: &str) -> Result<()> {
     {
         let common_name = if uses_trusted_copilot_ca(agent) {
             COPILOT_CA_CN
-        } else if is_agy(agent) {
+        } else if is_antigravity(agent) {
             ANTIGRAVITY_CA_CN
         } else {
             CLAUDE_DESKTOP_CA_CN
@@ -1332,9 +1355,11 @@ fn spawn_agent(
         let mut c = tokio::process::Command::new(bin);
         c.args(&extras.args).stdin(std::process::Stdio::null());
         c
-    } else if is_copilot_app(agent) {
+    } else if is_copilot_app(agent) || is_agy_desktop(agent) {
         let bin = if is_copilot_xcode(agent) {
             crate::commands::launch::copilot_xcode::binary()?
+        } else if is_agy_desktop(agent) {
+            crate::commands::launch::agy_desktop::binary()?
         } else {
             crate::commands::launch::copilot_desktop::binary()?
         };
@@ -1819,6 +1844,19 @@ mod tests {
         for target in ["claude", "codex", "copilot-cli", "opencode", "cursor"] {
             assert_ne!(extra_intercept_hosts(target), handler::CODE_ASSIST_HOSTS, "{target}");
         }
+    }
+
+    #[test]
+    fn agy_desktop_relays_like_agy_but_runs_as_a_desktop_app() {
+        assert_eq!(canonicalize_target("agy-desktop"), Some("agy-desktop"));
+        assert_eq!(key_provider("agy-desktop"), "antigravity");
+        assert!(uses_upstream_credentials("agy-desktop"));
+        assert_eq!(extra_intercept_hosts("agy-desktop"), handler::CODE_ASSIST_HOSTS);
+        assert!(is_antigravity("agy-desktop"));
+        // The desktop lifecycle (kill the app before the proxy), not the TUI one.
+        assert!(!is_agy("agy-desktop"));
+        assert!(!is_gui_editor("agy-desktop"));
+        assert!(!uses_trusted_copilot_ca("agy-desktop"));
     }
 
     #[test]
