@@ -281,6 +281,7 @@ fn coding_agent_label(value: &str) -> String {
         "pi" => "Pi",
         "kimi" => "Kimi Code",
         "kilo" => "Kilo Code",
+        "antigravity" => "Antigravity",
         "deepseek" => "DeepSeek Harness",
         other => other,
     }

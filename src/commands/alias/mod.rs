@@ -42,9 +42,10 @@ const OMP_ALIAS: AliasSpec = AliasSpec::new("omp", "edgee launch omp --");
 const DEEPSEEK_ALIAS: AliasSpec = AliasSpec::new("dsh", "edgee launch deepseek --");
 const KIMI_ALIAS: AliasSpec = AliasSpec::new("kimi", "edgee launch kimi --");
 const KILO_ALIAS: AliasSpec = AliasSpec::new("kilo", "edgee launch kilo --");
+const AGY_ALIAS: AliasSpec = AliasSpec::new("agy", "edgee launch agy --");
 const COPILOT_CLI_ALIAS: AliasSpec = AliasSpec::new("copilot", "edgee launch copilot-cli --");
 
-const ALL_ALIASES: [AliasSpec; 11] = [
+const ALL_ALIASES: [AliasSpec; 12] = [
     CLAUDE_ALIAS,
     CODEBUDDY_ALIAS,
     CODEX_ALIAS,
@@ -55,6 +56,7 @@ const ALL_ALIASES: [AliasSpec; 11] = [
     DEEPSEEK_ALIAS,
     KIMI_ALIAS,
     KILO_ALIAS,
+    AGY_ALIAS,
     COPILOT_CLI_ALIAS,
 ];
 
@@ -77,6 +79,8 @@ pub enum Agent {
     Deepseek,
     Kimi,
     Kilo,
+    /// Antigravity CLI shim (installed as `agy`)
+    Agy,
     /// GitHub Copilot CLI shim (installed as `copilot`)
     #[value(name = "copilot-cli")]
     CopilotCli,
@@ -122,6 +126,7 @@ impl Agent {
             Self::Deepseek => std::slice::from_ref(&DEEPSEEK_ALIAS),
             Self::Kimi => std::slice::from_ref(&KIMI_ALIAS),
             Self::Kilo => std::slice::from_ref(&KILO_ALIAS),
+            Self::Agy => std::slice::from_ref(&AGY_ALIAS),
             Self::CopilotCli => std::slice::from_ref(&COPILOT_CLI_ALIAS),
             Self::Cursor
             | Self::CopilotVscode

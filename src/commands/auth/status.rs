@@ -46,6 +46,7 @@ const PROVIDERS: &[(&str, &str)] = &[
     ("deepseek", "DeepSeek Harness"),
     ("kimi", "Kimi Code"),
     ("kilo", "Kilo Code"),
+    ("antigravity", "Antigravity"),
 ];
 
 pub async fn run(opts: Options) -> Result<()> {
