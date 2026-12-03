@@ -430,8 +430,8 @@ Implementation: [`src/commands/relay/mod.rs`](../src/commands/relay/mod.rs) and
 [`src/commands/relay/handler.rs`](../src/commands/relay/handler.rs)
 
 Used for GUI targets that need their existing subscription traffic preserved: `copilot-vscode`,
-`claude-desktop`, Cursor when explicitly started with `edgee relay cursor`, and the Antigravity
-CLI on its Google plan with `edgee relay agy`. `edgee relay` is
+`claude-desktop`, Cursor when explicitly started with `edgee relay cursor`, and Antigravity on its
+Google plan (`edgee relay agy`, `edgee launch agy-desktop`). `edgee relay` is
 itself a hidden subcommand, because transport
 is an implementation detail rather than public UX.
 
@@ -477,7 +477,7 @@ api.anthropic.com    api.openai.com    chatgpt.com    cursor.sh
 ```
 
 `githubcopilot.com` is decrypted **only under the Copilot-in-VS-Code relay**, and
-`cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com` **only under `edgee relay agy`**.
+`cloudcode-pa.googleapis.com` / `daily-cloudcode-pa.googleapis.com` **only under the Antigravity relays** (`agy`, `agy-desktop`).
 `api.github.com` and Google OAuth remain **blind-tunnelled** so clients validate the real certificate
 during authentication. Every other host is **blind-tunnelled**: the bytes pass through opaquely and the app
 validates the real certificate. That covers telemetry, updates, auth, extension marketplaces and the
