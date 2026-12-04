@@ -70,6 +70,31 @@ cache hit (as space permits). Its `[+]` button, or
 `/edgee panel`, brings the pane back. The choice is remembered: subsequent
 sessions restore the last minimized or expanded state.
 
+## Session metadata
+
+The mod fills in the session page itself, through the same Edgee MCP server, so
+`edgee launch claude` no longer asks the model to (no system prompt, and the
+metadata tools are not allowed for it). Everything is derived from what the
+session does (`hooks/session-metadata.ts`, helpers in `hooks/metadata.ts`):
+
+| Field | Tool | Where it comes from |
+|---|---|---|
+| Repository | `setSessionGitRepo` | the session's `origin` remote, credentials stripped; once per conversation |
+| Name | `setSessionName` | the title Claude Code generated, or the `/rename` one, read from the transcript |
+| Commits | `addSessionCommit` | a Bash `git commit` that printed `[branch sha]`, checked with `git rev-parse` in the session's repository; sent as the full SHA |
+| Pull requests | `addSessionPullRequest` | a Bash `gh pr create`, `edit`, `ready` or `reopen` (or `glab mr create`, `update`) that printed the PR URL |
+
+Names are looked for when a turn starts and ends, and before each model request
+until the first is accepted. A call the API refuses (the session is not in the
+usage store yet) stays queued and is retried at the next turn. The API drops a
+commit it receives before the session has a repo, so commits wait for it. A
+`/clear` starts a new conversation, which gets its own repo and name.
+
+Limits: a commit made by a script, an MCP tool or another checkout than the
+session's is not seen, and a PR opened some other way than the commands above
+is not either. Without the mod (Claude Code older than 2.1.287,
+`EDGEE_MODS_DISABLED`) launch keeps the system prompt that asks the model.
+
 ## Shipping
 
 `edgee launch claude` bundles this mod: the CLI compiles these files into its

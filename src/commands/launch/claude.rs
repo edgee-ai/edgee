@@ -167,17 +167,26 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let use_mcp = wants_mcp && !mcp_disabled;
     if use_mcp {
         let mcp_config_path = write_mcp_config(&creds, &session_id)?;
-        let session_url = super::mcp::session_url(&creds, &session_id)?;
-        let system_prompt =
-            super::mcp::session_instructions(&session_id, repo_origin.as_deref(), &session_url);
-        let system_prompt_path = write_system_prompt_file(&system_prompt)?;
 
         // The bundled mods drive the Edgee MCP server, so they ride along with
         // it: no MCP, no mods.
         let mod_dirs = super::claude_mods::prepare(claude_binary.as_ref());
+        // The `edgee` mod reports the session's name, repo, commits and pull
+        // requests itself; the model is only asked to when the mod is not loaded.
+        let system_prompt_path = if mod_dirs.is_empty() {
+            let session_url = super::mcp::session_url(&creds, &session_id)?;
+            let system_prompt = super::mcp::session_instructions(
+                &session_id,
+                repo_origin.as_deref(),
+                &session_url,
+            );
+            Some(write_system_prompt_file(&system_prompt)?)
+        } else {
+            None
+        };
         cmd.args(mcp_injection_args(
             &mcp_config_path,
-            &system_prompt_path,
+            system_prompt_path.as_deref(),
             !mod_dirs.is_empty(),
         ));
         for dir in &mod_dirs {
@@ -239,27 +248,34 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 /// prompt through a file sidesteps that entirely, since the path itself is a
 /// single line.
 ///
-/// `with_mod_tools` also allows the Edgee MCP tools the bundled mods call
-/// (see `claude_mods`), when they are loaded.
+/// With the bundled mods loaded (`with_mods`, see `claude_mods`) the model is
+/// not asked to set session metadata: the mod does it, so there is no system
+/// prompt and only the reroute tools the mod's pane calls are allowed. Without
+/// them, `system_prompt_path` carries the instructions and the metadata tools
+/// are allowed for the model to call.
 fn mcp_injection_args(
     config_path: &Path,
-    system_prompt_path: &Path,
-    with_mod_tools: bool,
+    system_prompt_path: Option<&Path>,
+    with_mods: bool,
 ) -> Vec<OsString> {
     // Built as OsString rather than formatted: paths need not be UTF-8.
     let mut mcp_config = OsString::from("--mcp-config=");
     mcp_config.push(config_path);
+    let mut args = vec![mcp_config];
 
-    let mut system_prompt_file = OsString::from("--append-system-prompt-file=");
-    system_prompt_file.push(system_prompt_path);
-
-    let mut allowed_tools = format!("--allowedTools={EDGEE_ALLOWED_TOOLS}");
-    if with_mod_tools {
-        allowed_tools.push(',');
-        allowed_tools.push_str(super::claude_mods::EDGEE_MOD_TOOLS);
+    if let Some(path) = system_prompt_path {
+        let mut system_prompt_file = OsString::from("--append-system-prompt-file=");
+        system_prompt_file.push(path);
+        args.push(system_prompt_file);
     }
 
-    vec![mcp_config, system_prompt_file, OsString::from(allowed_tools)]
+    let allowed_tools = if with_mods {
+        super::claude_mods::EDGEE_MOD_TOOLS
+    } else {
+        EDGEE_ALLOWED_TOOLS
+    };
+    args.push(OsString::from(format!("--allowedTools={allowed_tools}")));
+    args
 }
 
 /// `--settings=<file>` adding the org's models to Claude Code's `/model`
@@ -438,41 +454,68 @@ mod tests {
     // and `--transport` errors on the root parser). `=` stops the swallowing.
     #[test]
     fn variadic_injected_flags_use_equals_form() {
-        let injected = mcp_injection_args(
-            Path::new("/tmp/mcp.json"),
-            Path::new("/tmp/system-prompt.txt"),
-            true,
-        );
+        for (prompt, with_mods) in [
+            (Some(Path::new("/tmp/system-prompt.txt")), false),
+            (None, true),
+        ] {
+            let injected = mcp_injection_args(Path::new("/tmp/mcp.json"), prompt, with_mods);
 
-        assert!(injected.contains(&OsString::from("--mcp-config=/tmp/mcp.json")));
-        assert!(injected.contains(&OsString::from(
-            "--append-system-prompt-file=/tmp/system-prompt.txt"
-        )));
-        assert!(injected.iter().any(|a| a.to_string_lossy()
-            == format!(
-                "--allowedTools={EDGEE_ALLOWED_TOOLS},{}",
-                super::super::claude_mods::EDGEE_MOD_TOOLS
-            )));
-        assert!(
-            !injected.iter().any(|a| a == "--mcp-config"
-                || a == "--allowedTools"
-                || a == "--append-system-prompt-file"),
-            "variadic flags must not be passed as a space-separated pair: {injected:?}"
-        );
+            assert!(injected.contains(&OsString::from("--mcp-config=/tmp/mcp.json")));
+            assert_eq!(
+                injected.contains(&OsString::from(
+                    "--append-system-prompt-file=/tmp/system-prompt.txt"
+                )),
+                prompt.is_some()
+            );
+            assert!(
+                injected
+                    .iter()
+                    .any(|a| a.to_string_lossy().starts_with("--allowedTools=")),
+                "{injected:?}"
+            );
+            assert!(
+                !injected.iter().any(|a| a == "--mcp-config"
+                    || a == "--allowedTools"
+                    || a == "--append-system-prompt-file"),
+                "variadic flags must not be passed as a space-separated pair: {injected:?}"
+            );
+        }
     }
 
-    // The reroute tools are allowed only when the mod that calls them is loaded.
+    fn injected(system_prompt: Option<&Path>, with_mods: bool) -> Vec<String> {
+        mcp_injection_args(Path::new("/m"), system_prompt, with_mods)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    // With the mod loaded it reports the session metadata, so the model gets
+    // neither the instructions nor a grant for the tools that set it.
     #[test]
-    fn mod_tools_are_allowed_only_with_the_mods() {
-        let allowed = |with_mods| {
-            mcp_injection_args(Path::new("/m"), Path::new("/p"), with_mods)
-                .into_iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .find(|a| a.starts_with("--allowedTools="))
-                .unwrap()
-        };
-        assert_eq!(allowed(false), format!("--allowedTools={EDGEE_ALLOWED_TOOLS}"));
-        assert!(allowed(true).ends_with(",mcp__edgee__clearSessionReroute"));
+    fn mods_replace_the_session_metadata_nudge() {
+        let with_mods = injected(None, true);
+        assert!(!with_mods
+            .iter()
+            .any(|a| a.starts_with("--append-system-prompt-file")));
+        let allowed = with_mods
+            .iter()
+            .find(|a| a.starts_with("--allowedTools="))
+            .unwrap();
+        assert_eq!(
+            allowed,
+            &format!("--allowedTools={}", super::super::claude_mods::EDGEE_MOD_TOOLS)
+        );
+        for tool in ["setSessionName", "addSessionPullRequest", "addSessionCommit", "setSessionGitRepo"] {
+            assert!(!allowed.contains(tool), "{tool} must not be allowed with the mod");
+        }
+    }
+
+    // Without the mod (old Claude Code, EDGEE_MODS_DISABLED) the nudge is unchanged.
+    #[test]
+    fn without_mods_the_session_metadata_nudge_is_kept() {
+        let without_mods = injected(Some(Path::new("/p")), false);
+        assert!(without_mods.contains(&"--append-system-prompt-file=/p".to_string()));
+        assert!(without_mods.contains(&format!("--allowedTools={EDGEE_ALLOWED_TOOLS}")));
     }
 
     fn model(json: &str) -> crate::api::GatewayModel {
@@ -573,8 +616,8 @@ mod tests {
     fn no_injected_arg_contains_a_newline() {
         let injected = mcp_injection_args(
             Path::new("/tmp/mcp.json"),
-            Path::new("/tmp/system-prompt.txt"),
-            true,
+            Some(Path::new("/tmp/system-prompt.txt")),
+            false,
         );
 
         for arg in &injected {
