@@ -406,9 +406,16 @@ async fn gateway_mode_env(
     Ok(gateway_env(gateway_url, api_key, headers, &models, wire))
 }
 
+enum Client {
+    Cli,
+    Acp,
+    Desktop,
+}
+
 pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()> {
     let wire = Wire::from_override(std::env::var(WIRE_ENV_OVERRIDE).ok().as_deref());
-    match std::process::Command::new(util::resolve_binary("agy"))
+    let binary = util::resolve_binary("agy");
+    match std::process::Command::new(&binary)
         .arg("--version")
         .output()
     {
@@ -419,7 +426,27 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         Err(e) => anyhow::bail!("Cannot run `agy --version`: {e}"),
     }
 
-    let acp = is_acp(&opts.args);
+    let client = if is_acp(&opts.args) { Client::Acp } else { Client::Cli };
+    launch_gateway(binary.into(), opts.args, client, wire, reroute).await
+}
+
+pub(super) async fn launch_desktop(
+    binary: PathBuf,
+    args: Vec<String>,
+    reroute: &super::reroute::Reroute,
+) -> Result<()> {
+    let wire = Wire::from_override(std::env::var(WIRE_ENV_OVERRIDE).ok().as_deref());
+    launch_gateway(binary, args, Client::Desktop, wire, reroute).await
+}
+
+async fn launch_gateway(
+    binary: PathBuf,
+    args: Vec<String>,
+    client: Client,
+    wire: Wire,
+    reroute: &super::reroute::Reroute,
+) -> Result<()> {
+    let acp = matches!(client, Client::Acp);
     let mut creds = crate::config::read()?;
 
     if acp {
@@ -451,7 +478,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // `ensure_mcp_preference` may prompt and persist, so `creds` is re-read.
     let org = super::fetch_active_org(&creds).await;
     let gateway_url = super::gateway_base_url_with_org(org.as_ref());
-    let mcp_disabled = super::mcp_injection_disabled_with_org(org.as_ref());
+    let mcp_disabled = matches!(client, Client::Desktop) || super::mcp_injection_disabled_with_org(org.as_ref());
 
     // Admin settings outrank the environment, so refuse before any side effect.
     if let Some(path) = admin_settings_path() {
@@ -478,13 +505,15 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // Step 4: agy has no model discovery in gateway mode, so hand it the list.
     let launch_env = gateway_mode_env(&creds, &gateway_url, &api_key, &session_id, wire).await?;
 
-    let mut cmd = std::process::Command::new(util::resolve_binary("agy"));
-    for (name, value) in launch_env {
-        cmd.env(name, value);
-    }
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(args).envs(launch_env);
     cmd.env("EDGEE_SESSION_ID", &session_id);
     cmd.env("EDGEE_ORG_SLUG", creds.org_slug.as_deref().unwrap_or_default());
     cmd.env("EDGEE_CONSOLE_API_URL", crate::config::console_api_base_url());
+
+    if matches!(client, Client::Desktop) {
+        return super::agy_desktop::run_app(cmd, &creds, &session_id).await;
+    }
 
     // Step 5: register Edgee's MCP tools for the run.
     let mut mcp_config: Option<PathBuf> = None;
@@ -504,7 +533,6 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         }
     }
 
-    cmd.args(&opts.args);
     let status = cmd.status();
 
     // Drop the token from disk before reporting anything. Best effort: the next

@@ -597,7 +597,8 @@ async fn run_with_reroute(
             eprintln!(
                 "{}",
                 style(format!(
-                    "App exited immediately; an existing instance may already be running. Quit the app completely, then rerun `edgee launch {agent}`."
+                    "App exited immediately; an existing instance may already be running. Quit the app completely, then rerun `edgee {} {agent}`.",
+                    if is_agy_desktop(&agent) { "relay" } else { "launch" }
                 )).yellow()
             );
             std::process::exit(1);

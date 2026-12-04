@@ -87,7 +87,7 @@ enum Command {
     /// GitHub Copilot desktop app (macOS)
     #[command(name = "copilot-desktop")]
     CopilotDesktop(copilot_desktop::Options),
-    /// Antigravity desktop app (on your Google account)
+    /// Antigravity desktop app (on your Edgee key)
     #[command(name = "agy-desktop")]
     AgyDesktop(agy_desktop::Options),
     /// GitHub Copilot in Xcode (macOS, Xcode 27.3+)

@@ -151,9 +151,10 @@ edgee launch kimi
 # Kilo Code
 edgee launch kilo
 
-# Antigravity CLI (agy)
+# Antigravity
 edgee launch agy
-edgee launch agy-desktop      # Antigravity desktop app, on your Google account (macOS, Linux)
+edgee launch agy-desktop      # Desktop app with Edgee models (macOS, Linux)
+edgee relay agy-desktop       # Desktop app with your Google plan instead
 
 # Cursor (desktop app)
 edgee launch cursor
@@ -474,7 +475,7 @@ back your own command if `--wrap` had merged the two.
 | Kimi Code (CLI) | `edgee launch kimi` | ✅ Supported |
 | Kilo Code (CLI) | `edgee launch kilo` | ✅ Supported |
 | Antigravity (`agy` CLI) | `edgee launch agy` | Experimental; runs on the Edgee key, not a Google account |
-| Antigravity desktop app | `edgee launch agy-desktop` | Experimental; keeps your Google account (macOS, Linux) |
+| Antigravity desktop app | `edgee launch agy-desktop` | Experimental; uses the Edgee key (Antigravity 2.15+ on macOS and Linux) |
 | Cursor (app) | `edgee launch cursor` | ✅ Supported |
 | GitHub Copilot in VS Code | `edgee launch copilot-vscode` | ✅ Supported |
 | GitHub Copilot in IntelliJ IDEA | `edgee launch intellij` | Experimental; live validation pending |

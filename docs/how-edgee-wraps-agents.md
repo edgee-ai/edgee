@@ -431,8 +431,9 @@ Implementation: [`src/commands/relay/mod.rs`](../src/commands/relay/mod.rs) and
 
 Used for GUI targets that need their existing subscription traffic preserved: `copilot-vscode`,
 `claude-desktop`, Cursor when explicitly started with `edgee relay cursor`, and Antigravity on its
-Google plan (`edgee relay agy`, `edgee launch agy-desktop`). `edgee relay` is
-itself a hidden subcommand, because transport
+Google plan (`edgee relay agy`, `edgee relay agy-desktop`). The corresponding `launch` commands
+instead seed the model picker from Edgee and authenticate with the Edgee key. `edgee relay`
+is itself a hidden subcommand, because transport
 is an implementation detail rather than public UX.
 
 **This is the part of the product that deserves the most scrutiny.** It is a compatibility bridge,

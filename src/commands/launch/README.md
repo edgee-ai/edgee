@@ -116,7 +116,7 @@ Do **not** alias a reserved bare CLI name (`copilot`) to a suffixed surface.
 | `android-studio` | GitHub Copilot in Android Studio | `copilot` | Same relay and lifecycle as IntelliJ; live-session validation pending |
 | `copilot-vscode` | GitHub Copilot in VS Code | `copilot` | Relays `code`; aliases: `vscode-copilot`, `vscode`, `code` |
 | `copilot-desktop` | GitHub Copilot app (macOS, local sessions) | `copilot` | Direct app-bundle launch; proxy env + dedicated system-trusted Copilot CA |
-| `agy-desktop` | Antigravity desktop app (macOS, Linux) | `antigravity` | Same relay as `edgee relay agy`, with the desktop-app lifecycle; keeps the Google account. See `edgee relay agy` below |
+| `agy-desktop` | Antigravity desktop app (macOS, Linux) | `antigravity` | Uses the same Edgee key and gateway model list as `launch agy`; `edgee relay agy-desktop` keeps the Google plan |
 | `copilot-xcode` | GitHub Copilot in Xcode's coding assistant (macOS, Xcode 27.3+) | `copilot` | Same transport and lifecycle as `copilot-desktop`; alias: `xcode-copilot` |
 | `copilot-cli` | GitHub Copilot CLI | `copilot` | Relays the `copilot` binary directly (TUI, no `--wait`) — deliberately not env-injected; see below |
 | `claude-desktop` | Claude Desktop (**Claude Code only**) | `claude_desktop` | Launches the Claude app bundle behind the relay; dedicated agent (own key + Claude compression flavor), **not** shared with `claude` (Claude Code). Routes `api.anthropic.com/v1/messages`; the app's own chat goes to `claude.ai` and is not covered — see below |
@@ -609,7 +609,15 @@ Load-bearing details:
 - **Not compressed and no brevity.** The gateway has no Gemini `contents` adapter on the relay
   path, so the body is forwarded untouched and the usage row records brevity off.
 
-### `agy-desktop`: the desktop app through the same relay
+### `agy-desktop`: Edgee models in the desktop app
+
+`edgee launch agy-desktop` starts Antigravity 2.15+ in [enterprise gateway mode](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
+It fetches the same model list as `edgee launch agy` and passes it, the gateway URL, the
+Antigravity key and session headers in the child environment. It does not modify desktop
+settings or start a proxy. Quit the app completely before switching modes: an existing
+process keeps the environment it started with.
+
+### `edgee relay agy-desktop`: the desktop app on the Google plan
 
 The Antigravity desktop app (Electron) never calls the model itself. It spawns its bundled
 `resources/bin/language_server`, the same Go Code Assist client as the CLI, with
