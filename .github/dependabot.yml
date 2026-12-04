@@ -6,3 +6,6 @@ updates:
       interval: "weekly"
     # Disable routine version bumps; security updates remain enabled separately in GitHub.
     open-pull-requests-limit: 0
+    # Wait before proposing freshly published versions (hijacked-release protection).
+    cooldown:
+      default-days: 7
