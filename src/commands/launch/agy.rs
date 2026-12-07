@@ -157,6 +157,24 @@ fn pick_default_model(override_value: Option<&str>, available: &[String]) -> Str
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
+/// The model list agy gets, default first (see [`model_list`]).
+///
+/// A list the org curated (`manual`) is taken as is: no [`DEFAULT_MODEL`]
+/// injection, and the default is the override when the list has it, else the
+/// admin's first model. An empty curated list falls back to the automatic rules.
+fn launch_models(override_value: Option<&str>, served: &[String], manual: bool) -> Vec<String> {
+    let default = if manual && !served.is_empty() {
+        override_value
+            .map(str::trim)
+            .filter(|m| served.iter().any(|s| s == m))
+            .unwrap_or(&served[0])
+            .to_string()
+    } else {
+        pick_default_model(override_value, served)
+    };
+    model_list(&default, served)
+}
+
 /// Default first, then the rest of the gateway's models without duplicates.
 fn model_list(default: &str, available: &[String]) -> Vec<String> {
     let mut models = vec![default.to_string()];
@@ -385,13 +403,15 @@ async fn gateway_mode_env(
     wire: Wire,
 ) -> Result<Vec<(&'static str, String)>> {
     // agy has no model discovery in gateway mode, so hand it the list.
+    // `agent=antigravity` returns the org's curated list when it has one.
     let (served, catalog) = tokio::join!(
-        util::fetch_gateway_models(gateway_url, api_key),
+        util::fetch_gateway_models_for(gateway_url, api_key, "antigravity"),
         util::fetch_model_catalog(creds),
     );
-    let served = util::without_app_subscription_models(served, &catalog);
-    let default_model = pick_default_model(std::env::var(MODEL_ENV_OVERRIDE).ok().as_deref(), &served);
-    let models = wire_models(wire, &model_list(&default_model, &served));
+    let manual = served.manual;
+    let served = util::without_app_subscription_models(served.ids, &catalog);
+    let override_value = std::env::var(MODEL_ENV_OVERRIDE).ok();
+    let models = wire_models(wire, &launch_models(override_value.as_deref(), &served, manual));
 
     let repo_origin = crate::git::detect_origin();
     let debug_headers = util::resolve_debug_log_keypair()?.map(|keypair| keypair.header_values());
@@ -593,6 +613,33 @@ mod tests {
         let listed = strings(&["google/gemini-3.5-flash", "google/gemini-3.1-pro-preview"]);
         assert_eq!(pick_default_model(None, &listed), "google/gemini-3.1-pro-preview");
         assert_eq!(pick_default_model(None, &strings(&["a/b", "c/d"])), "a/b");
+    }
+
+    #[test]
+    fn a_curated_list_keeps_its_order_and_defaults_to_its_first_model() {
+        let served = strings(&["anthropic/claude-sonnet-5-5", "google/gemini-3.5-flash", "x/y:prov"]);
+        // No DEFAULT_MODEL injected, no google/ preference: the admin's first wins.
+        assert_eq!(launch_models(None, &served, true), served);
+        assert_eq!(launch_models(Some("  "), &served, true), served);
+        // An override outside the curated list is ignored.
+        assert_eq!(launch_models(Some("a/b"), &served, true), served);
+        // One inside it becomes the default.
+        assert_eq!(
+            launch_models(Some("x/y:prov"), &served, true),
+            ["x/y:prov", "anthropic/claude-sonnet-5-5", "google/gemini-3.5-flash"]
+        );
+    }
+
+    #[test]
+    fn an_automatic_list_keeps_the_default_model_rules() {
+        let served = strings(&["anthropic/claude-sonnet-5-5", "google/gemini-3.5-flash"]);
+        assert_eq!(
+            launch_models(None, &served, false),
+            ["google/gemini-3.5-flash", "anthropic/claude-sonnet-5-5"]
+        );
+        assert_eq!(launch_models(Some("a/b"), &served, false)[0], "a/b");
+        // An empty curated list (all filtered out) falls back to the same rules.
+        assert_eq!(launch_models(None, &[], true), [DEFAULT_MODEL]);
     }
 
     #[test]
