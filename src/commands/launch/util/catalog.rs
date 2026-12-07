@@ -82,12 +82,16 @@ pub struct GatewayModels {
     pub ids: Vec<String>,
     /// The org curated this list: show exactly `ids`, in order, first = default.
     pub manual: bool,
+    /// The gateway answered. An empty answered listing means the key can use no
+    /// model (BYOK only without a covering credential), not "unknown".
+    pub fetched: bool,
 }
 
 impl From<GatewayModelList> for GatewayModels {
     fn from(list: GatewayModelList) -> Self {
         Self {
             manual: list.edgee_selection.as_deref() == Some("manual"),
+            fetched: true,
             ids: list.data.into_iter().map(|m| m.id).collect(),
         }
     }
@@ -208,7 +212,10 @@ mod tests {
         assert!(!list.manual);
         assert_eq!(list.ids, ids(&["a/a"]));
         assert!(!listing(r#"{"edgee_selection":"auto","data":[]}"#).manual);
-        assert_eq!(GatewayModels::default(), listing("{}"));
+        // An answered empty listing differs from a failed fetch (the default).
+        let empty = listing("{}");
+        assert!(empty.fetched && empty.ids.is_empty() && !empty.manual);
+        assert!(!GatewayModels::default().fetched);
     }
 
     #[test]

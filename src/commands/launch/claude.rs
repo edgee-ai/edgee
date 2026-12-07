@@ -326,7 +326,8 @@ const MIN_PICKER_WINDOW: u64 = 100_000;
 const ONE_M_WINDOW: u64 = 1_000_000;
 
 /// One `/model` row per org-enabled model, narrowed to the key's gateway
-/// listing (`served`; empty = fetch failed, no narrowing). Claude Code assumes
+/// listing (`served`; not fetched = no narrowing, fetched but empty = nothing).
+/// Embedding and image-only models are left out. Claude Code assumes
 /// 200K for unknown ids, so 1M+ windows get `[1m]` and sub-200K windows an
 /// earlier `autoCompactWindow`.
 ///
@@ -345,14 +346,16 @@ fn model_picker_settings(
     if served.manual {
         return curated_model_picker_settings(available, &served.ids, no_claude);
     }
-    let served = &served.ids;
+    let (fetched, served) = (served.fetched, &served.ids);
     let mut options = Vec::new();
     let mut model_settings = serde_json::Map::new();
     let mut models: Vec<_> = available
         .iter()
-        .filter(|m| m.active && !m.providers.is_empty() && !m.app_subscription_only())
+        .filter(|m| {
+            m.active && !m.providers.is_empty() && !m.app_subscription_only() && m.produces_text()
+        })
         .filter_map(|m| Some((m.catalog_id()?, m)))
-        .filter(|(id, _)| served.is_empty() || served.contains(id))
+        .filter(|(id, _)| !fetched || served.contains(id))
         .collect();
     models.sort_by(|a, b| a.0.cmp(&b.0));
     for (id, m) in models {
@@ -593,6 +596,7 @@ mod tests {
         util::GatewayModels {
             ids: ids.iter().map(|s| s.to_string()).collect(),
             manual,
+            fetched: true,
         }
     }
 
@@ -689,7 +693,7 @@ mod tests {
             model(r#"{"model_id":"composer-2","author_id":"cursor","active":true,"providers":{"cursor":{"context_max_size":256000}}}"#),
             model(r#"{"model_id":"old","author_id":"acme","active":false,"providers":{"acme":{"context_max_size":256000}}}"#),
         ];
-        let settings = model_picker_settings(&available, &auto(&[]), false).unwrap();
+        let settings = model_picker_settings(&available, &util::GatewayModels::default(), false).unwrap();
         assert_eq!(
             picker_models(&settings),
             ["claude-opus-5-5", "moonshotai/kimi-k3"]
@@ -698,6 +702,24 @@ mod tests {
         assert_eq!(row["label"], "Kimi K3");
         assert_eq!(row["description"], "Via Edgee · 256K context");
         assert!(settings.get("modelSettings").is_none());
+    }
+
+    #[test]
+    fn an_empty_answered_listing_adds_nothing() {
+        // BYOK only with no covering credential: the gateway serves nothing, so the
+        // picker must not fall back to the whole catalog.
+        assert!(model_picker_settings(&curated_catalog(), &auto(&[]), false).is_none());
+    }
+
+    #[test]
+    fn non_text_models_are_left_out() {
+        let available = [
+            model(r#"{"model_id":"kimi-k3","author_id":"moonshotai","active":true,"providers":{"moonshotai":{"context_max_size":256000}}}"#),
+            model(r#"{"model_id":"text-embedding-3-large","author_id":"openai","active":true,"output_modalities":["embedding"],"providers":{"openai":{"context_max_size":256000}}}"#),
+        ];
+        let settings =
+            model_picker_settings(&available, &util::GatewayModels::default(), true).unwrap();
+        assert_eq!(picker_models(&settings), ["moonshotai/kimi-k3"]);
     }
 
     #[test]
@@ -717,14 +739,14 @@ mod tests {
             model(r#"{"model_id":"small","author_id":"x","active":true,"providers":{"x":{"context_max_size":128000}}}"#),
             model(r#"{"model_id":"tiny","author_id":"x","active":true,"providers":{"x":{"context_max_size":32000}}}"#),
         ];
-        let settings = model_picker_settings(&available, &auto(&[]), false).unwrap();
+        let settings = model_picker_settings(&available, &util::GatewayModels::default(), false).unwrap();
         assert_eq!(picker_models(&settings), ["x/big[1m]", "x/small"]);
         assert_eq!(settings["modelSettings"]["x/small"]["autoCompactWindow"], 128000);
     }
 
     #[test]
     fn model_picker_is_omitted_when_nothing_to_add() {
-        assert!(model_picker_settings(&[], &auto(&[]), false).is_none());
+        assert!(model_picker_settings(&[], &util::GatewayModels::default(), false).is_none());
     }
 
     #[test]
@@ -733,7 +755,7 @@ mod tests {
             model(r#"{"model_id":"claude-opus-5-5","author_id":"anthropic","active":true,"providers":{"anthropic":{"context_max_size":200000}}}"#),
             model(r#"{"model_id":"kimi-k3","author_id":"moonshotai","display_name":"Kimi K3","active":true,"providers":{"moonshotai":{"context_max_size":256000}}}"#),
         ];
-        let settings = model_picker_settings(&available, &auto(&[]), true).unwrap();
+        let settings = model_picker_settings(&available, &util::GatewayModels::default(), true).unwrap();
         assert_eq!(
             picker_models(&settings),
             ["anthropic/claude-opus-5-5", "moonshotai/kimi-k3"]
@@ -741,7 +763,7 @@ mod tests {
         assert_eq!(settings["modelPicker"]["replaceBuiltInOptions"], true);
         assert_eq!(settings["model"], "anthropic/claude-opus-5-5");
 
-        let with_login = model_picker_settings(&available, &auto(&[]), false).unwrap();
+        let with_login = model_picker_settings(&available, &util::GatewayModels::default(), false).unwrap();
         assert!(with_login["modelPicker"].get("replaceBuiltInOptions").is_none());
         assert!(with_login.get("model").is_none());
     }
