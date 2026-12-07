@@ -798,7 +798,7 @@ fn ensure_antigravity_ca() -> Result<(String, String, PathBuf)> {
 /// Go ignores `NODE_EXTRA_CA_CERTS`. On Linux the CA goes alone in its own
 /// `SSL_CERT_DIR` entry, which Go adds to the system roots; macOS uses the keychain.
 fn agy_extras(cert_pem: &str) -> Result<AgentExtras> {
-    let mut extras = AgentExtras::default();
+    let extras = AgentExtras::default();
     #[cfg(target_os = "linux")]
     {
         let dir = crate::config::relay_ca_dir().join("antigravity-trust");
