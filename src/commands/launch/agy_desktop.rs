@@ -1,15 +1,9 @@
-//! `edgee launch agy-desktop`: the Antigravity desktop app on the user's Google plan.
-//!
-//! The app's model calls come from its bundled `language_server`, the same Go
-//! Code Assist client as the `agy` CLI. Electron spawns it with its own environment
-//! merged with the login shell's, which keeps `HTTPS_PROXY` and `SSL_CERT_DIR`, so the
-//! `relay agy` wiring reaches it unchanged and nothing in the app is patched.
-//! Verified with Antigravity 2.37.0 on Linux: control-plane calls passed through, and
-//! `v1internal:streamGenerateContent` was rerouted to the gateway and streamed back.
+//! Launch Antigravity in enterprise gateway mode; `edgee relay agy-desktop`
+//! remains the separate path for a Google-plan session.
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 #[derive(Debug, clap::Parser)]
 #[command(disable_help_flag = true)]
@@ -46,7 +40,34 @@ pub(crate) fn binary() -> Result<PathBuf> {
 }
 
 pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()> {
-    // Resolve before login so unsupported platforms and missing installs fail early.
-    binary()?;
-    crate::commands::relay::run_for_agent_with_args("agy-desktop", &opts.args, reroute).await
+    super::agy::launch_desktop(binary()?, opts.args, reroute).await
+}
+
+pub(super) async fn run_app(
+    cmd: std::process::Command,
+    creds: &crate::config::Profile,
+    session_id: &str,
+) -> Result<()> {
+    eprintln!("Launching Antigravity with Edgee models on your Edgee key. For your Google plan, use `edgee relay agy-desktop`.");
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+        .context("Starting Antigravity; check that the desktop app is installed")?;
+    let started = std::time::Instant::now();
+    let status = tokio::select! {
+        status = child.wait() => status.context("Waiting for Antigravity")?,
+        _ = tokio::signal::ctrl_c() => {
+            child.kill().await.context("Closing Antigravity")?;
+            std::process::exit(130);
+        }
+    };
+    anyhow::ensure!(
+        !status.success() || started.elapsed() >= std::time::Duration::from_millis(1500),
+        "Antigravity exited immediately. Quit any existing instance completely, then rerun `edgee launch agy-desktop`."
+    );
+    super::print_session_stats(creds, session_id, "Antigravity desktop").await;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
 }
