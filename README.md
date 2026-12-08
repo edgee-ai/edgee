@@ -432,6 +432,12 @@ Members → **Claude: Edgee only** / **Codex: Edgee only**). When set, the env v
 wins either way for both agents: `EDGEE_SKIP_AGENT_LOGIN=0` restores the normal
 login for a flagged member.
 
+When Claude Code runs on your own subscription, each launch reports which Claude
+plan the login is on (for example Max 5x, or a Team seat tier) to your org's
+plan-usage page. The CLI reads Claude Code's stored login, asks Anthropic for the
+plan, and sends only the plan fields: never the token, your name or your email.
+Set `EDGEE_NO_CLAUDE_PLAN=1` to turn this off.
+
 ---
 
 ## GitHub Copilot CLI statusline

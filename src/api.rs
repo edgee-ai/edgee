@@ -1322,6 +1322,28 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Reports the caller's own Claude subscription, read from Anthropic's OAuth
+    /// profile at launch, for the console's plan-usage page.
+    pub async fn report_claude_plan(
+        &self,
+        org_id: &str,
+        plan: &crate::commands::launch::claude_plan::ClaudePlan,
+    ) -> Result<()> {
+        let url = crate::config::url_with_path(
+            &self.base_url,
+            &["v1", "organizations", org_id, "claude-plan"],
+        )?;
+        let resp = self
+            .http
+            .post(url)
+            .json(plan)
+            .send()
+            .await
+            .context("Failed to report Claude plan")?;
+        check_status(&resp, "report Claude plan")?;
+        Ok(())
+    }
+
     /// Reads live native-session savings without closing the session. Uses the
     /// summary endpoint rather than the full session detail's raw usage queries.
     pub async fn get_session_savings(
