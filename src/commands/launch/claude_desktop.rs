@@ -14,7 +14,7 @@
 //!
 //! Widening this is not a host-list edit. The CA is a *persistent, machine-wide*
 //! trust root, constrained to `anthropic.com` precisely so a leak could vouch for
-//! nothing else (see `relay::ensure_claude_desktop_ca`). Covering chat means trusting
+//! nothing else (see `relay::ca_spec`). Covering chat means trusting
 //! it for `claude.ai` too — the domain hosting the user's entire Claude web session.
 //! That is a security decision, not a config change.
 //!

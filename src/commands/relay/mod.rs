@@ -25,6 +25,8 @@ use hudsucker::Proxy;
 
 use handler::{GatewayTarget, RelayHandler, Sink};
 
+use crate::commands::launch::preview;
+
 /// Canonical relay targets (same public names as `edgee launch`). See
 /// `src/commands/launch/README.md` for naming rules.
 const TARGETS: &[&str] =
@@ -297,7 +299,7 @@ async fn run_with_reroute(
             "`edgee relay {agent}` runs on macOS and Linux only. Here, use `edgee launch agy`, which runs agy on your Edgee key."
         );
     }
-    if is_cursor(&agent) {
+    if is_cursor(&agent) && !preview::enabled() {
         crate::commands::launch::cursor::restore_for_plan()?;
     }
     // The Edgee provider key backing the gateway reroute. GUI editors (VS Code
@@ -393,26 +395,15 @@ async fn run_with_reroute(
         gateway.codex_api_key = creds.provider_api_key("codex").map(str::to_string);
     }
 
-    // Native Copilot clients and GUI front-ends use dedicated, name-constrained
-    // CAs because their TLS stacks do not consistently trust NODE_EXTRA_CA_CERTS.
-    // Other relays use the shared process-only CA.
-    let (cert_pem, key_pem, cert_path) = if is_claude_desktop(&agent) {
-        let ca = ensure_claude_desktop_ca()?;
-        ensure_ca_trusted(&ca.2, CLAUDE_DESKTOP_CA_CN)?;
-        ca
-    } else if uses_trusted_copilot_ca(&agent) {
-        let ca = ensure_copilot_ca()?;
-        ensure_ca_trusted(&ca.2, COPILOT_CA_CN)?;
-        ca
-    } else if is_antigravity(&agent) {
-        // Go verifies against the platform trust store on macOS, so the CA must be
-        // in the keychain there; on Linux `SSL_CERT_DIR` scopes it to agy alone.
-        let ca = ensure_antigravity_ca()?;
-        ensure_ca_trusted(&ca.2, ANTIGRAVITY_CA_CN)?;
-        ca
-    } else {
-        ensure_ca()?
-    };
+    if preview::enabled() {
+        return preview_relay(&agent, &opts.extra_args, &gateway, &session_id, &org_slug).await;
+    }
+
+    let spec = ca_spec(&agent);
+    let (cert_pem, key_pem, cert_path) = ensure_ca_named(spec.file_stem, spec.common_name, spec.permitted_dns)?;
+    if spec.system_trust {
+        ensure_ca_trusted(&cert_path, spec.common_name)?;
+    }
     let ca = build_ca(&cert_pem, &key_pem)?;
     let listener = bind_listener(&agent, opts.port).await?;
     let addr = listener.local_addr().context("reading relay listen address")?;
@@ -754,45 +745,166 @@ const ANTIGRAVITY_CA_CN: &str = "Edgee Antigravity CA";
 #[cfg(target_os = "macos")]
 const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 
-/// The shared, unconstrained relay CA (used by targets that rely only on
-/// per-process `NODE_EXTRA_CA_CERTS`, never installed in a system trust store).
-fn ensure_ca() -> Result<(String, String, PathBuf)> {
-    ensure_ca_named("edgee-ca", "Edgee CA", &[])
+/// Which relay CA an agent uses, and whether it must be trusted system-wide.
+struct CaSpec {
+    file_stem: &'static str,
+    common_name: &'static str,
+    permitted_dns: &'static [&'static str],
+    /// Trusted in the OS store (macOS keychain), not only per process.
+    system_trust: bool,
 }
 
-/// The dedicated CA for `claude-desktop`. Because this one gets **trusted in the
-/// macOS system keychain** (Chromium reads only the OS store), it's name-constrained
-/// to `anthropic.com` — Claude Desktop's only MITM'd host — so that even while
-/// trusted (or if its key leaked) it can't vouch for any other domain. Chromium
-/// enforces X.509 name constraints on locally-trusted roots.
-fn ensure_claude_desktop_ca() -> Result<(String, String, PathBuf)> {
-    ensure_ca_named(
-        "edgee-claude-desktop-ca",
-        CLAUDE_DESKTOP_CA_CN,
-        &["anthropic.com"],
-    )
+/// Native Copilot clients and GUI front-ends use dedicated, name-constrained
+/// CAs because their TLS stacks do not consistently trust NODE_EXTRA_CA_CERTS.
+/// Every CA trusted in the OS store is name-constrained, so even while trusted
+/// (or if its key leaked) it cannot vouch for any other domain:
+///
+/// - `claude-desktop`: Chromium reads only the OS store, so its CA is trusted in
+///   the macOS system keychain and constrained to `anthropic.com`, its only
+///   MITM'd host. Chromium enforces X.509 name constraints on local roots.
+/// - Copilot CLI, its desktop wrappers and Copilot in VS Code: constrained to the
+///   inference provider domains the relay can intercept.
+/// - Antigravity: constrained to Google's Code Assist hosts, so it never vouches
+///   for anything else at Google (OAuth above all). Its Go client verifies against
+///   the platform store on macOS, hence the keychain; on Linux `SSL_CERT_DIR`
+///   scopes it to agy alone.
+/// - Everything else: the shared, unconstrained CA, trusted only per process
+///   through `NODE_EXTRA_CA_CERTS`, never installed in a system store.
+fn ca_spec(agent: &str) -> CaSpec {
+    if is_claude_desktop(agent) {
+        CaSpec {
+            file_stem: "edgee-claude-desktop-ca",
+            common_name: CLAUDE_DESKTOP_CA_CN,
+            permitted_dns: &["anthropic.com"],
+            system_trust: true,
+        }
+    } else if uses_trusted_copilot_ca(agent) {
+        CaSpec {
+            file_stem: "edgee-copilot-ca",
+            common_name: COPILOT_CA_CN,
+            permitted_dns: COPILOT_CA_DNS,
+            system_trust: true,
+        }
+    } else if is_antigravity(agent) {
+        CaSpec {
+            file_stem: "edgee-antigravity-ca",
+            common_name: ANTIGRAVITY_CA_CN,
+            permitted_dns: handler::CODE_ASSIST_HOSTS,
+            system_trust: true,
+        }
+    } else {
+        CaSpec {
+            file_stem: "edgee-ca",
+            common_name: "Edgee CA",
+            permitted_dns: &[],
+            system_trust: false,
+        }
+    }
 }
 
-/// The CA used by Copilot CLI, its desktop wrapper, and Copilot in VS Code. It is
-/// constrained to the inference provider domains that the relay can intercept,
-/// so trusting it cannot vouch for arbitrary Internet hosts.
-fn ensure_copilot_ca() -> Result<(String, String, PathBuf)> {
-    ensure_ca_named(
-        "edgee-copilot-ca",
-        COPILOT_CA_CN,
-        &["anthropic.com", "openai.com", "chatgpt.com", "cursor.sh", "githubcopilot.com"],
-    )
-}
+const COPILOT_CA_DNS: &[&str] = &[
+    "anthropic.com",
+    "openai.com",
+    "chatgpt.com",
+    "cursor.sh",
+    "githubcopilot.com",
+];
 
-/// The CA used by `relay agy`, constrained to Google's Code Assist hosts: on macOS
-/// it is trusted in the system keychain, where it must not vouch for anything else
-/// at Google (OAuth above all) or elsewhere.
-fn ensure_antigravity_ca() -> Result<(String, String, PathBuf)> {
-    ensure_ca_named(
-        "edgee-antigravity-ca",
-        ANTIGRAVITY_CA_CN,
-        handler::CODE_ASSIST_HOSTS,
-    )
+/// `edgee launch --print-config` for a relayed target: prints the command the
+/// relay would spawn and how it reroutes traffic, without generating or
+/// trusting a CA, binding a port or starting the proxy.
+async fn preview_relay(
+    agent: &str,
+    extra_args: &[String],
+    gateway: &GatewayTarget,
+    session_id: &str,
+    org_slug: &str,
+) -> Result<()> {
+    let spec = ca_spec(agent);
+    let dir = crate::config::relay_ca_dir();
+    let cert_path = dir.join(format!("{}.pem", spec.file_stem));
+    let key_path = dir.join(format!("{}.key", spec.file_stem));
+    let (cert_pem, key_pem) = match (
+        std::fs::read_to_string(&cert_path),
+        std::fs::read_to_string(&key_path),
+    ) {
+        (Ok(cert), Ok(key)) => (cert, key),
+        _ => {
+            preview::note(format!(
+                "The launch first creates the relay CA \"{}\" at {}.",
+                spec.common_name,
+                cert_path.display()
+            ));
+            generate_ca(spec.common_name, spec.permitted_dns)?
+        }
+    };
+
+    let mut hosts: Vec<&str> = handler::INFERENCE_HOSTS.to_vec();
+    hosts.extend(extra_intercept_hosts(agent));
+    preview::note(format!(
+        "Transport: a local relay proxy on 127.0.0.1:{} decrypts HTTPS to {} and blind-tunnels every other host.",
+        preview::RELAY_PORT,
+        hosts.join(", ")
+    ));
+    let gateway_url = format!("{}://{}{}", gateway.scheme, gateway.authority, gateway.base_path);
+    let mut headers = format!("x-edgee-api-key: {}, x-edgee-session-id: {session_id}", gateway.api_key);
+    if let Some(repo) = &gateway.repo {
+        headers.push_str(&format!(", x-edgee-repo: {repo}"));
+    }
+    if gateway.debug_log_headers.is_some() {
+        headers.push_str(", x-edgee-debug-pubkey, x-edgee-debug-salt");
+    }
+    if gateway.passthrough_to_upstream {
+        headers.push_str(", x-edgee-upstream-url: <original URL>");
+    }
+    preview::note(format!(
+        "Inference requests on those hosts are sent to {gateway_url} with headers {headers}."
+    ));
+    if let Some(key) = &gateway.claude_api_key {
+        preview::note(format!("Claude Code requests (/v1/messages) use the Claude key {key} instead."));
+    }
+    if let Some(key) = &gateway.codex_api_key {
+        preview::note(format!("ChatGPT subscription requests use the Codex key {key} instead."));
+    }
+    // Trust in the OS store is a macOS step; elsewhere it is per process only.
+    #[cfg(target_os = "macos")]
+    if spec.system_trust {
+        let trusted = ca_is_trusted(&cert_path, spec.common_name);
+        let state = if trusted {
+            "already trusted"
+        } else {
+            "trusted at launch (one-time, admin password required)"
+        };
+        preview::note(format!(
+            "The CA \"{}\" is trusted in the system keychain: {state}.",
+            spec.common_name
+        ));
+    }
+
+    // Same order as the real launch: the target's flags, then the user's.
+    let extras = if is_gui_editor(agent) {
+        AgentExtras::passthrough(extra_args)
+    } else {
+        let mut extras = if is_copilot_cli(agent) {
+            crate::commands::launch::copilot_cli::prepare(session_id, false).await?.0
+        } else if is_agy(agent) || is_agy_desktop(agent) {
+            agy_extras(&cert_pem)?
+        } else {
+            AgentExtras::default()
+        };
+        extras.args.extend(extra_args.iter().map(OsString::from));
+        extras
+    };
+    let cmd = build_agent_command(
+        agent,
+        preview::RELAY_PORT,
+        &cert_path,
+        &key_pem,
+        session_id,
+        org_slug,
+        &extras,
+    )?;
+    preview::emit_tokio(&cmd)
 }
 
 /// Go ignores `NODE_EXTRA_CA_CERTS`. On Linux the CA goes alone in its own
@@ -803,9 +915,11 @@ fn agy_extras(cert_pem: &str) -> Result<AgentExtras> {
     #[cfg(target_os = "linux")]
     {
         let dir = crate::config::relay_ca_dir().join("antigravity-trust");
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("creating {}", dir.display()))?;
-        std::fs::write(dir.join("edgee-antigravity-ca.pem"), cert_pem)
+        if !preview::enabled() {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+        }
+        preview::write_file(dir.join("edgee-antigravity-ca.pem"), cert_pem)
             .with_context(|| format!("writing the Antigravity CA to {}", dir.display()))?;
         let inherited = std::env::var_os("SSL_CERT_DIR").filter(|v| !v.is_empty());
         extras
@@ -1335,6 +1449,34 @@ fn spawn_agent(
     org_slug: &str,
     extras: &AgentExtras,
 ) -> Result<tokio::process::Child> {
+    let mut cmd = build_agent_command(
+        agent,
+        port,
+        ca_path,
+        ca_key_pem,
+        session_id,
+        org_slug,
+        extras,
+    )?;
+    cmd.spawn().with_context(|| {
+        // A GUI editor most often fails here because its CLI isn't on PATH.
+        match macos_cli_path_hint(agent) {
+            Some(hint) => format!("failed to launch '{agent}'. {}", hint.join(" ")),
+            None => format!("failed to launch '{agent}'"),
+        }
+    })
+}
+
+/// The agent's command, wired through the proxy on `port`, ready to spawn.
+fn build_agent_command(
+    agent: &str,
+    port: u16,
+    ca_path: &Path,
+    ca_key_pem: &str,
+    session_id: &str,
+    org_slug: &str,
+    extras: &AgentExtras,
+) -> Result<tokio::process::Command> {
     let proxy_url = format!("http://127.0.0.1:{port}");
 
     // Claude Desktop is a GUI Electron app with no CLI shim, so we spawn the app
@@ -1419,7 +1561,11 @@ fn spawn_agent(
         // transport downgrades to HTTP/1.1 and the relay can see it.
         if is_cursor(agent) {
             c.arg(format!("--proxy-server={proxy_url}"));
-            ensure_cursor_http1();
+            if preview::enabled() {
+                preview::note("Cursor's settings get \"cursor.general.disableHttp2\": true at launch, so the relay can read its traffic.");
+            } else {
+                ensure_cursor_http1();
+            }
         }
         c
     };
@@ -1455,14 +1601,7 @@ fn spawn_agent(
     cmd.env("EDGEE_ORG_SLUG", org_slug);
     cmd.env("EDGEE_PROFILE", crate::config::active_profile_name());
     cmd.envs(extras.env.iter().map(|(k, v)| (k, v)));
-
-    cmd.spawn().with_context(|| {
-        // A GUI editor most often fails here because its CLI isn't on PATH.
-        match macos_cli_path_hint(agent) {
-            Some(hint) => format!("failed to launch '{agent}'. {}", hint.join(" ")),
-            None => format!("failed to launch '{agent}'"),
-        }
-    })
+    Ok(cmd)
 }
 
 /// Spawn the agent and wait for it to exit. Used by the GUI-editor and TUI paths,

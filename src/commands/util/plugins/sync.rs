@@ -80,6 +80,12 @@ impl SyncReport {
 /// Never returns `Err` to the launch path — every failure degrades to delivering
 /// less, never to blocking the agent.
 pub async fn sync_for_target(creds: &Credentials, target: Target) -> SyncReport {
+    if crate::commands::launch::preview::enabled() {
+        crate::commands::launch::preview::note(
+            "The organization's plugins are synced at launch and added to the command; not shown here.",
+        );
+        return SyncReport::default();
+    }
     if config::plugins_disabled_env_override().unwrap_or(false) {
         return SyncReport::default();
     }

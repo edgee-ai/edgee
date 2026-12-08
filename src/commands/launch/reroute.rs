@@ -165,6 +165,14 @@ impl Reroute {
     }
 
     pub async fn create_session_for_keys(&self, creds: &Credentials, provider: &str, providers: &[&str]) -> Result<String> {
+        if super::preview::enabled() {
+            super::preview::note(if self.is_active() {
+                "The launch registers a new session with the reroute set by --reroute; <session-id> stands for it."
+            } else {
+                "The launch generates a fresh session id; <session-id> stands for it."
+            });
+            return Ok(super::preview::SESSION_ID.to_string());
+        }
         if !self.is_active() {
             let session_id = uuid::Uuid::new_v4().to_string();
             super::util::report_cli_session(creds, &session_id, provider).await;

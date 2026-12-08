@@ -7,6 +7,8 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::commands::launch::preview;
+
 #[derive(Debug, clap::Parser)]
 pub struct Options {
     /// Authenticate with a code from any browser, without a localhost callback.
@@ -176,6 +178,9 @@ async fn perform_login_noninteractive_with_device(org_pref: Option<&str>, device
 }
 
 pub async fn perform_login() -> Result<String> {
+    if preview::enabled() {
+        anyhow::bail!("Not logged in. Run `edgee auth login` first, then print the config again.");
+    }
     perform_login_with_device(false).await
 }
 
@@ -252,6 +257,9 @@ pub async fn ensure_org_selected() -> Result<()> {
     if creds.org_id.as_deref().filter(|s| !s.is_empty()).is_some() {
         return Ok(());
     }
+    if preview::enabled() {
+        anyhow::bail!("No organization selected. Run `edgee auth login` first, then print the config again.");
+    }
 
     let user_token = creds.user_token.as_deref().filter(|t| !t.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Not authenticated. Run `edgee auth login` first."))?
@@ -298,6 +306,10 @@ pub async fn ensure_mcp_preference() -> Result<()> {
     if creds.enable_mcp.is_some() {
         return Ok(());
     }
+    if preview::enabled() {
+        preview::note("The Edgee MCP integration is not set up yet: the first launch asks whether to turn it on. Shown here as off.");
+        return Ok(());
+    }
 
     println!();
     println!("  {}", style("Edgee MCP Integration").bold());
@@ -334,6 +346,9 @@ pub async fn ensure_mcp_preference() -> Result<()> {
 /// Best-effort: any API/IO error is reported but never blocks launching the
 /// coding agent.
 pub async fn ensure_onboarded(provider: &str) -> Result<()> {
+    if preview::enabled() {
+        return Ok(());
+    }
     let creds = crate::config::read()?;
 
     // Bail out quietly if the prerequisites aren't in place — onboarding is a
@@ -416,6 +431,9 @@ pub struct ProviderKeyStatus {
 /// to catch that: re-login in a terminal, warn without one (see
 /// [`expired_login_action`]).
 pub async fn ensure_valid_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
+    if preview::enabled() {
+        return preview_provider_key(provider).await;
+    }
     let err = match check_provider_key(provider).await {
         Err(err) if crate::api::is_auth_expired(&err) => err,
         other => return other,
@@ -584,7 +602,43 @@ async fn check_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
 /// Gets-or-creates the provider key and returns the full key item, so callers
 /// can read the key's current server-side compression settings.
 /// Ensures the key exists and persists it into the active profile as a side effect.
+/// Read-only stand-in for [`ensure_valid_provider_key`] under
+/// `edgee launch --print-config`: uses the cached key as is, never mints one.
+async fn preview_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
+    coding_assistant_name(provider)?;
+    let creds = crate::config::read()?;
+    if !creds.provider_configured(provider) {
+        anyhow::bail!(
+            "No {} key yet. Launch it through Edgee once to create the key, then print the config again.",
+            agent_label(provider)
+        );
+    }
+    let compression = match (
+        creds.user_token.as_deref().filter(|t| !t.is_empty()),
+        creds.org_id.as_deref().filter(|o| !o.is_empty()),
+        creds.provider(provider).and_then(|p| p.api_key_id.as_deref()),
+    ) {
+        (Some(token), Some(org_id), Some(key_id)) => crate::api::ApiClient::new(token)?
+            .get_key_by_id(org_id, key_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|key| key.compression),
+        _ => None,
+    };
+    Ok(ProviderKeyStatus {
+        created: false,
+        compression,
+    })
+}
+
 pub async fn fetch_provider_key(provider: &str) -> Result<crate::api::ApiKeyItem> {
+    if preview::enabled() {
+        anyhow::bail!(
+            "No {} key yet. Launch it through Edgee once to create the key, then print the config again.",
+            agent_label(provider)
+        );
+    }
     let mut creds = crate::config::read()?;
 
     let user_token = creds.user_token.as_deref().filter(|t| !t.is_empty())

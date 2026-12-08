@@ -21,7 +21,9 @@ pub struct Options {
 const EDGEE_ALLOWED_TOOLS: &str = "mcp__edgee__setSessionName,mcp__edgee__addSessionPullRequest,mcp__edgee__addSessionCommit,mcp__edgee__setSessionGitRepo";
 
 pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()> {
-    crate::commands::claude_settings::remove_legacy_statusline();
+    if !super::preview::enabled() {
+        crate::commands::claude_settings::remove_legacy_statusline();
+    }
     if opts.relay {
         return crate::commands::relay::run_for_agent("claude", reroute).await;
     }
@@ -219,6 +221,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     plugins::report_launch(&plugins);
 
     cmd.args(&opts.args);
+
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
 
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -533,7 +539,7 @@ fn write_settings_file(settings: &serde_json::Value) -> Result<std::path::PathBu
     let dir = crate::config::config_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("claude-settings.json");
-    std::fs::write(&path, serde_json::to_string_pretty(settings)?)?;
+    super::preview::write_file(&path, serde_json::to_string_pretty(settings)?)?;
     Ok(path)
 }
 
@@ -548,7 +554,7 @@ fn write_mcp_config(creds: &crate::config::Credentials, launch_id: &str) -> Resu
     let dir = crate::config::config_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("mcp.json");
-    std::fs::write(&path, serde_json::to_string_pretty(&mcp_config)?)?;
+    super::preview::write_file(&path, serde_json::to_string_pretty(&mcp_config)?)?;
     Ok(path)
 }
 
@@ -559,7 +565,7 @@ fn write_system_prompt_file(system_prompt: &str) -> Result<std::path::PathBuf> {
     let dir = crate::config::config_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("system-prompt.txt");
-    std::fs::write(&path, system_prompt)?;
+    super::preview::write_file(&path, system_prompt)?;
     Ok(path)
 }
 

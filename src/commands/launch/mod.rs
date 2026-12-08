@@ -16,6 +16,7 @@ pub mod codex;
 mod codex_catalog;
 mod codex_config;
 mod preflight;
+pub(crate) mod preview;
 pub mod codex_desktop;
 pub mod copilot_cli;
 pub mod copilot_desktop;
@@ -104,6 +105,14 @@ enum Command {
 
 #[derive(Debug, clap::Parser)]
 pub struct Options {
+    /// Print the config this launch would inject into the agent (command, args,
+    /// env, generated files), then exit without starting it or changing anything.
+    /// Goes before the target: `edgee launch --print-config claude`.
+    #[arg(long)]
+    print_config: bool,
+    /// With --print-config: print API keys and tokens in full instead of masked.
+    #[arg(long, requires = "print_config")]
+    show_secrets: bool,
     #[command(flatten)]
     reroute: reroute::Options,
     #[command(subcommand)]
@@ -115,6 +124,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         anyhow::bail!("Direct Cursor launch has no per-launch session ID. Use `edgee relay --passthrough cursor` or turn on Pass-through mode for the organization.");
     }
     preflight::check(&opts.command)?;
+    if opts.print_config {
+        preview::enable(target_name(&opts.command), opts.show_secrets);
+    }
     if opts.reroute.target.is_some() && matches!(opts.command, Command::Cursor(_)) {
         anyhow::bail!(
             "Cursor launch does not attach a session ID. Choose another launch target to use --reroute."
@@ -144,6 +156,34 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         Command::CopilotVscode(o) => copilot_vscode::run(o, reroute).await,
         Command::ClaudeDesktop(o) => claude_desktop::run(o, reroute).await,
         Command::CodexDesktop(o) => codex_desktop::run(o, reroute).await,
+    }
+}
+
+/// The public `edgee launch` name of a target, as the user types it.
+fn target_name(command: &Command) -> &'static str {
+    match command {
+        Command::Claude(_) => "claude",
+        Command::Codex(_) => "codex",
+        Command::OpenCode(_) => "opencode",
+        Command::CodeBuddy(_) => "codebuddy",
+        Command::Crush(_) => "crush",
+        Command::Pi(_) => "pi",
+        Command::Omp(_) => "omp",
+        Command::Deepseek(_) => "deepseek",
+        Command::Kimi(_) => "kimi",
+        Command::Kilo(_) => "kilo",
+        Command::Agy(_) => "agy",
+        Command::CopilotCli(_) => "copilot-cli",
+        Command::Cursor(_) => "cursor",
+        Command::CopilotVscode(_) => "copilot-vscode",
+        Command::Intellij(_) => "intellij",
+        Command::Phpstorm(_) => "phpstorm",
+        Command::AndroidStudio(_) => "android-studio",
+        Command::CopilotDesktop(_) => "copilot-desktop",
+        Command::AgyDesktop(_) => "agy-desktop",
+        Command::CopilotXcode(_) => "copilot-xcode",
+        Command::ClaudeDesktop(_) => "claude-desktop",
+        Command::CodexDesktop(_) => "codex-desktop",
     }
 }
 
