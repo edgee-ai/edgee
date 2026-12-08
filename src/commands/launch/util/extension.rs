@@ -8,7 +8,7 @@
 //!   file or directory paths only (no `npm:` specs like Pi), so the CLI
 //!   downloads the pinned release from the registry, verifies its integrity
 //!   hash, and unpacks it under `~/.edgee/extensions/`. Nothing is written to
-//!   the agent's own directories. Under `--print-config` nothing is fetched:
+//!   the agent's own directories. Under `edgee print-config` nothing is fetched:
 //!   the cache path is returned with a note.
 
 use std::io::Read;

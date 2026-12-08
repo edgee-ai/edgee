@@ -175,7 +175,7 @@ pub async fn run(_opts: Options, reroute: &super::reroute::Reroute) -> Result<()
     }
 }
 
-/// `--print-config`: show the patched `config.toml` and the app command, touching
+/// `edgee print-config`: show the patched `config.toml` and the app command, touching
 /// neither the config, its backup, nor the app.
 fn preview(binary: &Path, config_path: &Path, backup: &Path, block: &ProviderBlock) -> Result<()> {
     if backup.exists() {

@@ -603,7 +603,7 @@ async fn check_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
 /// can read the key's current server-side compression settings.
 /// Ensures the key exists and persists it into the active profile as a side effect.
 /// Read-only stand-in for [`ensure_valid_provider_key`] under
-/// `edgee launch --print-config`: uses the cached key as is, never mints one.
+/// `edgee print-config`: uses the cached key as is, never mints one.
 async fn preview_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
     coding_assistant_name(provider)?;
     let creds = crate::config::read()?;

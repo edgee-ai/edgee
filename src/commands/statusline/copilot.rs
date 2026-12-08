@@ -100,7 +100,7 @@ pub fn ensure_on_launch() {
     }
 }
 
-/// `--print-config`: what [`sync`] would do, with nothing written.
+/// `edgee print-config`: what [`sync`] would do, with nothing written.
 fn preview_note() -> String {
     let path = settings_path();
     match load(&path) {

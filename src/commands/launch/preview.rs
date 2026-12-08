@@ -1,4 +1,4 @@
-//! `edgee launch --print-config <target>`: print the config a launch would inject
+//! `edgee print-config <harness>`: print the config `edgee launch` would inject
 //! into the agent (program, args, env, generated files, relay wiring), then exit
 //! without starting it.
 //!

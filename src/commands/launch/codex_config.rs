@@ -102,7 +102,7 @@ pub(super) fn ensure_fallback(path: &Path) -> Result<()> {
             "{} gains a [model_providers.{PROVIDER_ID}] fallback so saved Edgee threads still open in bare Codex.",
             path.display()
         ));
-        // Under `--print-config` this records the full resulting file instead.
+        // Under `edgee print-config` this records the full resulting file instead.
         super::preview::write_file(path, updated)
             .with_context(|| format!("Update {}; check its permissions", path.display()))?;
     }

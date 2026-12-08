@@ -288,7 +288,7 @@ pub fn read_file() -> Result<CredentialsFile> {
 
 /// Write the full credentials file atomically.
 ///
-/// A no-op under `edgee launch --print-config`, which must leave no trace.
+/// A no-op under `edgee print-config`, which must leave no trace.
 pub fn write_file(file: &CredentialsFile) -> Result<()> {
     if crate::commands::launch::preview::enabled() {
         return Ok(());

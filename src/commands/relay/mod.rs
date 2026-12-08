@@ -810,7 +810,7 @@ const COPILOT_CA_DNS: &[&str] = &[
     "githubcopilot.com",
 ];
 
-/// `edgee launch --print-config` for a relayed target: prints the command the
+/// `edgee print-config` for a relayed target: prints the command the
 /// relay would spawn and how it reroutes traffic, without generating or
 /// trusting a CA, binding a port or starting the proxy.
 async fn preview_relay(

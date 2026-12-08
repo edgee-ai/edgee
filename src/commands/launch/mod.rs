@@ -17,6 +17,7 @@ mod codex_catalog;
 mod codex_config;
 mod preflight;
 pub(crate) mod preview;
+pub(crate) use preflight::check as preflight_check;
 pub mod codex_desktop;
 pub mod copilot_cli;
 pub mod copilot_desktop;
@@ -42,7 +43,7 @@ use console::style;
 use super::util::session_log;
 
 #[derive(Debug, clap::Subcommand)]
-enum Command {
+pub(crate) enum Command {
     /// Claude Code CLI
     #[command(next_help_heading = "CLI agents")]
     Claude(claude::Options),
@@ -105,14 +106,6 @@ enum Command {
 
 #[derive(Debug, clap::Parser)]
 pub struct Options {
-    /// Print the config this launch would inject into the agent (command, args,
-    /// env, generated files), then exit without starting it or changing anything.
-    /// Goes before the target: `edgee launch --print-config claude`.
-    #[arg(long)]
-    print_config: bool,
-    /// With --print-config: also copy the printout to the clipboard.
-    #[arg(long, requires = "print_config")]
-    copy: bool,
     #[command(flatten)]
     reroute: reroute::Options,
     #[command(subcommand)]
@@ -124,16 +117,19 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         anyhow::bail!("Direct Cursor launch has no per-launch session ID. Use `edgee relay --passthrough cursor` or turn on Pass-through mode for the organization.");
     }
     preflight::check(&opts.command)?;
-    if opts.print_config {
-        preview::enable(target_name(&opts.command), opts.copy);
-    }
     if opts.reroute.target.is_some() && matches!(opts.command, Command::Cursor(_)) {
         anyhow::bail!(
             "Cursor launch does not attach a session ID. Choose another launch target to use --reroute."
         );
     }
     let reroute = &opts.reroute.resolve().await?;
-    match opts.command {
+    dispatch(opts.command, reroute).await
+}
+
+/// Runs one launch target. `edgee print-config` comes through here too, with
+/// preview mode on, so its printout follows the exact launch code path.
+pub(crate) async fn dispatch(command: Command, reroute: &reroute::Reroute) -> anyhow::Result<()> {
+    match command {
         Command::Claude(o) => claude::run(o, reroute).await,
         Command::CodeBuddy(o) => codebuddy::run(o, reroute).await,
         Command::Codex(o) => codex::run(o, reroute).await,
@@ -160,7 +156,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
 }
 
 /// The public `edgee launch` name of a target, as the user types it.
-fn target_name(command: &Command) -> &'static str {
+pub(crate) fn target_name(command: &Command) -> &'static str {
     match command {
         Command::Claude(_) => "claude",
         Command::Codex(_) => "codex",
@@ -852,26 +848,6 @@ mod tests {
                 other => panic!("wrong command: {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn print_config_flags_go_before_the_target() {
-        let opts = crate::Options::try_parse_from([
-            "edgee", "launch", "--print-config", "--copy", "claude", "--copy",
-        ])
-        .expect("parses");
-        let crate::commands::Command::Launch(launch) = opts.command else {
-            panic!("wrong command")
-        };
-        assert!(launch.print_config && launch.copy);
-        match launch.command {
-            Command::Claude(c) => assert_eq!(c.args, ["--copy"], "after the target, it is claude's"),
-            other => panic!("wrong target: {other:?}"),
-        }
-        assert!(
-            crate::Options::try_parse_from(["edgee", "launch", "--copy", "claude"]).is_err(),
-            "--copy needs --print-config"
-        );
     }
 
     #[test]

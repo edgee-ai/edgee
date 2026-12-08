@@ -773,7 +773,7 @@ and placed before the user's args. Verified against Copilot CLI 1.0.90:
 6. If relay: accept only the canonical name from launch; put legacy spellings in
    `relay::canonicalize_target` as aliases, not as new public targets. Never
    alias a reserved bare CLI name to an app surface.
-7. Support `edgee launch --print-config <target>` (see below): route every
+7. Support `edgee print-config <target>` (see below): route every
    file the launch writes through `preview::write_file`, skip edits to the
    agent's own config in preview, and call `preview::emit(&cmd)` (or
    `emit_tokio`) right before spawning. Relay targets get this for free.
@@ -784,10 +784,10 @@ and placed before the user's args. Verified against Copilot CLI 1.0.90:
      **only if the host app is already installed**
    Register new app targets in `commands/alias/desktop.rs` (`AppSpec` + detection).
 
-## `--print-config`: what a launch injects, without launching
+## `edgee print-config`: what a launch injects, without launching
 
-`edgee launch --print-config <target>` (flag before the target, so it never
-shadows an agent flag) runs the target's setup and prints the command, the env
+`edgee print-config <target>` takes the same targets and agent args as
+`edgee launch`, runs the target's launch code with preview mode on and prints the command, the env
 it sets or removes, every file it would write and notes on the rest, then exits
 without starting anything. It is a local debugging aid: keys and tokens print
 in full, as the agent receives them. `--copy` also puts the printout on the

@@ -11,6 +11,8 @@ setup_commands! {
     Auth(auth),
     /// Launch an AI tool routed through Edgee
     Launch(launch),
+    /// Print what Edgee injects into a harness, without launching it
+    PrintConfig(print_config),
     /// Show and install the plugins your organization has assigned to you
     Plugins(plugins),
     /// Configure compression settings for a coding-agent key

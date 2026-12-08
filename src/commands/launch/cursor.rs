@@ -109,7 +109,7 @@ fn cursor_command() -> Command {
     Command::new(util::resolve_binary("cursor"))
 }
 
-/// `--print-config`: what [`configure_provider`] would write, read from the
+/// `edgee print-config`: what [`configure_provider`] would write, read from the
 /// current database without changing it, then the command that opens Cursor.
 fn preview_provider(
     db_path: &Path,
