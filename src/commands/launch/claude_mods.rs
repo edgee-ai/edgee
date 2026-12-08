@@ -25,6 +25,8 @@ struct Mod {
 
 /// `/edgee`: pick the model serving the session through the session
 /// reroute tools of the Edgee MCP server, and a pane of the session's requests.
+/// It also reports the session's name, repo, commits and pull requests, so
+/// launch no longer asks the model to (see `claude::launch`).
 /// Needs the Edgee MCP server and `EDGEE_SESSION_ID`.
 const EDGEE_MOD: Mod = Mod {
     name: "edgee",
@@ -40,6 +42,14 @@ const EDGEE_MOD: Mod = Mod {
         (
             "hooks/edgee.ts",
             include_str!("../../../mods/edgee/hooks/edgee.ts"),
+        ),
+        (
+            "hooks/session-metadata.ts",
+            include_str!("../../../mods/edgee/hooks/session-metadata.ts"),
+        ),
+        (
+            "hooks/metadata.ts",
+            include_str!("../../../mods/edgee/hooks/metadata.ts"),
         ),
         (
             "types/index.d.ts",

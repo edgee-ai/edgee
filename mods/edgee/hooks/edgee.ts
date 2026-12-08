@@ -8,9 +8,12 @@
 //   /edgee off                route normally again
 //   /edgee panel              open and focus the side pane: a model selector, each API request and the model that served it
 //   /edgee minimize           fold the pane into one line above the prompt (its [–] and Esc do too; the line's [+] unfolds it)
+//
+// It also reports the session's name, repo, commits and pull requests (session-metadata.ts).
 
 import type { EngineInterface, On, RenderElement, TextProps, BoxProps, TurnStepInput, TurnStepResult } from "claude-code";
 import type { EdgeeModelTotals, EdgeePicker, EdgeeRequest, EdgeeReroute, EdgeeSavings } from "../types/index.d.ts";
+import { onTurnComplete, onTurnStep, registerSessionMetadata } from "./session-metadata";
 
 type $ = EngineInterface;
 type Elements = ReturnType<$["ui"]["resolve"]>;
@@ -52,6 +55,8 @@ const SAVINGS_DELAYS_MS = [3_000, 15_000, 60_000];
 const MINIMIZED_KEY = "minimized";
 
 export function register(on: On) {
+  registerSessionMetadata(on);
+
   on("session.start", async ($, e, next) => {
     const result = await next(e);
     await $.command.register({
@@ -65,6 +70,7 @@ export function register(on: On) {
 
   on("turn.complete", async ($, e, next) => {
     const result = await next(e);
+    onTurnComplete($, e.agentId);
     if (!e.agentId) {
       await current($); // drop the reroute once expired, so the pane and band redraw
       // The models are served per session key, known once a request went through.
@@ -78,6 +84,7 @@ export function register(on: On) {
 
   // One step is one API request: record what Claude Code asked for and what answered.
   on("turn.step", async function* ($, e, next) {
+    await onTurnStep($);
     const startedAt = await $.clock.now();
     const result = yield* next(e);
     await record($, e, result, startedAt);
