@@ -108,6 +108,9 @@ pub async fn run(_opts: Options, reroute: &super::reroute::Reroute) -> Result<()
 
     // A leftover backup means a previous run died before reverting. Undo it first, or
     // we'd snapshot our own patched config and "restore" to it forever.
+    if super::preview::enabled() {
+        return preview(&binary, &config_path, &backup, &block);
+    }
     if backup.exists() {
         restore_config(&config_path, &backup)?;
         eprintln!(
@@ -170,6 +173,28 @@ pub async fn run(_opts: Options, reroute: &super::reroute::Reroute) -> Result<()
             Ok(())
         }
     }
+}
+
+/// `--print-config`: show the patched `config.toml` and the app command, touching
+/// neither the config, its backup, nor the app.
+fn preview(binary: &Path, config_path: &Path, backup: &Path, block: &ProviderBlock) -> Result<()> {
+    if backup.exists() {
+        super::preview::note(format!(
+            "{} is left over from an interrupted run; the launch restores it before patching.",
+            backup.display()
+        ));
+    }
+    let (_, patched) = patched_config(config_path, block)?;
+    super::preview::write_file(config_path, patched)?;
+    super::preview::note(format!(
+        "The launch backs up {} to {} and reverts the patch when the app quits.",
+        config_path.display(),
+        backup.display()
+    ));
+    super::preview::note(
+        "Only the app's Codex tab goes through Edgee; its ChatGPT tab still talks to OpenAI directly.",
+    );
+    super::preview::emit_tokio(&app_command(binary))
 }
 
 /// Exit this fast means the app never started — it hit the single-instance lock.
@@ -344,6 +369,18 @@ fn apply_provider_block(config_path: &Path, backup: &Path, block: &ProviderBlock
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    let (existing, patched) = patched_config(config_path, block)?;
+
+    std::fs::write(backup, &existing)
+        .with_context(|| format!("writing config backup {}", backup.display()))?;
+
+    std::fs::write(config_path, patched)
+        .with_context(|| format!("patching {}", config_path.display()))?;
+    Ok(())
+}
+
+/// The config as it stands and with `block` patched in. Reads only.
+fn patched_config(config_path: &Path, block: &ProviderBlock) -> Result<(String, String)> {
     // A missing config is fine: an empty base is a valid starting point.
     let existing = match std::fs::read_to_string(config_path) {
         Ok(text) => text,
@@ -353,13 +390,7 @@ fn apply_provider_block(config_path: &Path, backup: &Path, block: &ProviderBlock
         }
     };
     let patched = patch_config_text(&existing, block)?;
-
-    std::fs::write(backup, &existing)
-        .with_context(|| format!("writing config backup {}", backup.display()))?;
-
-    std::fs::write(config_path, patched)
-        .with_context(|| format!("patching {}", config_path.display()))?;
-    Ok(())
+    Ok((existing, patched))
 }
 
 /// Strip our block from the config as it stands **now**, rather than rolling back to
@@ -449,6 +480,12 @@ fn home_dir() -> Option<PathBuf> {
 /// single-instance handoff. Detached — own process group and no inherited stdio — so
 /// it survives this command returning and the terminal closing.
 fn spawn_app(binary: &Path) -> Result<tokio::process::Child> {
+    app_command(binary)
+        .spawn()
+        .with_context(|| format!("failed to launch {}", binary.display()))
+}
+
+fn app_command(binary: &Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(binary);
     // Electron logs a firehose to stdout, and a GUI app needs no stdin.
     cmd.stdout(std::process::Stdio::null())
@@ -464,8 +501,7 @@ fn spawn_app(binary: &Path) -> Result<tokio::process::Child> {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     cmd.kill_on_drop(false);
-    cmd.spawn()
-        .with_context(|| format!("failed to launch {}", binary.display()))
+    cmd
 }
 
 /// Resolve the ChatGPT desktop app executable.

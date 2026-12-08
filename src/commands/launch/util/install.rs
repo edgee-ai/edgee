@@ -17,6 +17,13 @@ pub async fn ensure_kimi_first_run_installed() {
         return;
     }
 
+    if crate::commands::launch::preview::enabled() {
+        crate::commands::launch::preview::note(
+            "First launch on this machine: sets `status_line.command = \"edgee statusline\"` in Kimi Code's tui.toml unless one is already set (`edgee statusline kimi install`). Not done here.",
+        );
+        return;
+    }
+
     let opts = install::Options { implicit: true };
     if let Err(e) = install::run(opts).await {
         eprintln!(

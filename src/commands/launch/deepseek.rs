@@ -148,16 +148,41 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         headers["x-edgee-debug-salt"] = json!(debug.salt);
     }
 
-    // NamedTempFile restricts permissions and stays alive until the harness exits.
-    let mut patch = tempfile::Builder::new().prefix("edgee-deepseek-").suffix(".yml").tempfile()
-        .context("Could not create DeepSeek overlay. Check your temporary directory permissions.")?;
-    patch.write_all(serde_yaml::to_string(&build_patch(&gateway_url, model, headers, &models, &catalog))?.as_bytes())?;
-    patch.flush()?;
+    let overlay = serde_yaml::to_string(&build_patch(
+        &gateway_url,
+        model,
+        headers,
+        &models,
+        &catalog,
+    ))?;
     let mut cmd = Command::new(util::resolve_binary("dsh"));
     cmd.env("EDGEE_API_KEY", api_key)
         .env("EDGEE_SESSION_ID", &session_id)
-        .env("EDGEE_ORG_SLUG", creds.org_slug.as_deref().unwrap_or_default())
-        .args(launch_args(&opts.args, patch.path()));
+        .env(
+            "EDGEE_ORG_SLUG",
+            creds.org_slug.as_deref().unwrap_or_default(),
+        );
+    if super::preview::enabled() {
+        // The real overlay gets a random temp name; show a representative one.
+        let path = std::env::temp_dir().join("edgee-deepseek-XXXXXX.yml");
+        super::preview::write_file(&path, &overlay)?;
+        super::preview::note(
+            "The overlay is a private temp file (random name), deleted when dsh exits.",
+        );
+        cmd.args(launch_args(&opts.args, &path));
+        super::preview::emit(&cmd);
+    }
+    // NamedTempFile restricts permissions and stays alive until the harness exits.
+    let mut patch = tempfile::Builder::new()
+        .prefix("edgee-deepseek-")
+        .suffix(".yml")
+        .tempfile()
+        .context(
+            "Could not create DeepSeek overlay. Check your temporary directory permissions.",
+        )?;
+    patch.write_all(overlay.as_bytes())?;
+    patch.flush()?;
+    cmd.args(launch_args(&opts.args, patch.path()));
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!("DeepSeek Harness is not installed. Install it with `npm install -g @deepseek-ai/dsh`.")

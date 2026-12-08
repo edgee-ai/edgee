@@ -273,8 +273,11 @@ fn admin_settings_path() -> Option<PathBuf> {
     } else if cfg!(target_os = "linux") {
         Some(PathBuf::from("/etc/antigravity/admin_settings.json"))
     } else {
-        std::env::var_os("ProgramData")
-            .map(|dir| PathBuf::from(dir).join("Antigravity").join("admin_settings.json"))
+        std::env::var_os("ProgramData").map(|dir| {
+            PathBuf::from(dir)
+                .join("Antigravity")
+                .join("admin_settings.json")
+        })
     }
 }
 
@@ -377,12 +380,16 @@ fn set_edgee_server(path: &Path, change: ServerChange<'_>) -> Result<bool> {
         }
     }
 
+    let content = format!("{}\n", serde_json::to_string_pretty(&root)?);
+    if super::preview::enabled() {
+        super::preview::write_file(path, content)?;
+        return Ok(true);
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create {}", dir.display()))?;
     }
-    write_private(path, &format!("{}\n", serde_json::to_string_pretty(&root)?))
-        .with_context(|| format!("Failed to write {}", path.display()))?;
+    write_private(path, &content).with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(true)
 }
 
@@ -553,6 +560,10 @@ async fn launch_gateway(
         let token = creds.user_token.as_deref().unwrap_or("");
         let entry = edgee_mcp_entry(&crate::config::mcp_base_url(), token, &session_id);
         if set_edgee_server(&path, ServerChange::Set(entry))? {
+            super::preview::note(format!(
+                "{} is written owner-only (0600) for the run; on exit the `{MCP_SERVER_NAME}` entry is removed again (the file is deleted if nothing else is left).",
+                path.display()
+            ));
             mcp_config = Some(path);
         } else {
             eprintln!(
@@ -561,6 +572,10 @@ async fn launch_gateway(
                 path.display()
             );
         }
+    }
+
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
     }
 
     let status = cmd.status();
@@ -690,8 +705,18 @@ mod tests {
 
     #[test]
     fn genai_env_leaves_the_wire_to_agy_and_trims_the_url() {
-        let env = gateway_env("https://api.edgee.ai/", "key", "h: v".into(), &strings(&["a/b", "c/d"]), Wire::Genai);
-        let get = |name: &str| env.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
+        let env = gateway_env(
+            "https://api.edgee.ai/",
+            "key",
+            "h: v".into(),
+            &strings(&["a/b", "c/d"]),
+            Wire::Genai,
+        );
+        let get = |name: &str| {
+            env.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.as_str())
+        };
         assert_eq!(get("AGY_LLM_GATEWAY_URL"), Some("https://api.edgee.ai"));
         assert_eq!(get("AGY_LLM_GATEWAY_API_KEY"), Some("key"));
         assert_eq!(get("AGY_LLM_GATEWAY_WIRE_PROTOCOL"), None);

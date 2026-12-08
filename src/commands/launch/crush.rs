@@ -340,7 +340,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // Crush reads `crush.json` from the directory named by CRUSH_GLOBAL_CONFIG,
     // so we write into a per-session temp directory and point the variable at it.
     let config_dir = std::env::temp_dir().join(format!("edgee-crush-config-{}", session_id));
-    std::fs::create_dir_all(&config_dir)?;
+    if !super::preview::enabled() {
+        std::fs::create_dir_all(&config_dir)?;
+    }
 
     let use_mcp = creds.enable_mcp.unwrap_or(false) && !mcp_disabled;
     if use_mcp {
@@ -363,13 +365,13 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         let text =
             super::mcp::session_instructions(&session_id, repo_origin.as_deref(), &session_url);
         let instructions_path = config_dir.join("CRUSH.md");
-        std::fs::write(&instructions_path, &text)?;
+        super::preview::write_file(&instructions_path, &text)?;
         push_context_path(&mut config, &instructions_path.to_string_lossy());
     }
 
     let config_path = config_dir.join("crush.json");
     let config_content = serde_json::to_string_pretty(&config)?;
-    std::fs::write(&config_path, &config_content)?;
+    super::preview::write_file(&config_path, &config_content)?;
 
     // Step 5: launch crush with the correct env vars
     let mut cmd = std::process::Command::new(util::resolve_binary("crush"));
@@ -380,6 +382,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         creds.org_slug.as_deref().unwrap_or_default(),
     );
     cmd.args(&opts.args);
+
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
 
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

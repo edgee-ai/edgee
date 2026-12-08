@@ -38,7 +38,7 @@ use colored::Colorize;
 use serde_json::Value;
 
 use super::util;
-use super::util::extension::{CONTEXT_ENV, CONTRACT_VERSION, DebugHeaders, LaunchContext};
+use super::util::extension::{DebugHeaders, LaunchContext, CONTEXT_ENV, CONTRACT_VERSION};
 use crate::commands::util::plugins;
 
 /// npm release of `pi-edgee` that implements [`CONTRACT_VERSION`]. A CLI
@@ -332,7 +332,8 @@ fn cleanup_legacy_providers(path: &Path) -> Result<LegacyCleanup> {
     }
 
     let backup = backup_path(path);
-    if !backup.exists() {
+    // A preview records the rewrite below but must not leave a backup behind.
+    if !backup.exists() && !super::preview::enabled() {
         std::fs::copy(path, &backup)
             .with_context(|| format!("Failed to back up {}", path.display()))?;
     }
@@ -348,7 +349,7 @@ fn cleanup_legacy_providers(path: &Path) -> Result<LegacyCleanup> {
         )));
     }
     let rendered = serde_json::to_string_pretty(&root)?;
-    std::fs::write(path, format!("{rendered}\n"))
+    super::preview::write_file(path, format!("{rendered}\n"))
         .with_context(|| format!("Failed to write {}", path.display()))?;
 
     Ok(LegacyCleanup::Removed {
@@ -360,6 +361,14 @@ fn cleanup_legacy_providers(path: &Path) -> Result<LegacyCleanup> {
 fn report_cleanup(outcome: &LegacyCleanup) {
     match outcome {
         LegacyCleanup::Nothing => {}
+        LegacyCleanup::Removed { providers, backup } if super::preview::enabled() => {
+            super::preview::note(format!(
+                "Removes the old `{}` provider block(s) from models.json, backing it up to {} \
+                 first if no backup exists yet.",
+                providers.join("`, `"),
+                backup.display()
+            ))
+        }
         LegacyCleanup::Removed { providers, backup } => eprintln!(
             "{}",
             format!(
@@ -473,6 +482,16 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     }
     cmd.args(&opts.args);
     plugins::report_launch(&plugin_report);
+
+    if super::preview::enabled() {
+        if let Some(spec) = &plan.inject {
+            super::preview::note(format!(
+                "Pi itself fetches `{spec}` on start and caches it under its agent dir \
+                 (tmp/extensions); settings.json is not changed."
+            ));
+        }
+        super::preview::emit(&cmd);
+    }
 
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

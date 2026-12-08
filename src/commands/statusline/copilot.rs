@@ -15,6 +15,8 @@ use anyhow::{Context, Result};
 use console::style;
 use serde_json::{json, Map, Value};
 
+use crate::commands::launch::preview;
+
 /// `EDGEE_BIN` is the `edgee` that launched the session, so the statusline never
 /// depends on which `edgee` (if any, or which version) is first on Copilot's
 /// `PATH`. Copilot and `/bin/sh` both expand `${VAR:-default}`.
@@ -80,6 +82,10 @@ pub fn ensure_on_launch() {
     if opt_out_marker().is_file() {
         return;
     }
+    if preview::enabled() {
+        preview::note(preview_note());
+        return;
+    }
     match sync(false) {
         Ok((_, Outcome::Changed)) => println!(
             "  {} Edgee statusline set up for Copilot CLI {}",
@@ -90,6 +96,33 @@ pub fn ensure_on_launch() {
         Err(e) => eprintln!(
             "  {} edgee: skipped the Copilot CLI statusline setup: {e:#}",
             style("⚠").yellow()
+        ),
+    }
+}
+
+/// `--print-config`: what [`sync`] would do, with nothing written.
+fn preview_note() -> String {
+    let path = settings_path();
+    match load(&path) {
+        Ok(mut settings) => outcome_note(&path, apply(&mut settings, false), &settings),
+        Err(e) => format!("The Copilot CLI statusline setup would be skipped: {e:#}"),
+    }
+}
+
+fn outcome_note(path: &Path, outcome: Outcome, settings: &Map<String, Value>) -> String {
+    match outcome {
+        Outcome::Changed => format!(
+            "Sets Edgee as Copilot CLI's statusLine in {}: {}",
+            path.display(),
+            settings
+                .get("statusLine")
+                .map(Value::to_string)
+                .unwrap_or_default()
+        ),
+        Outcome::Unchanged => format!("Edgee's statusLine is already set in {}.", path.display()),
+        Outcome::Foreign(_) => format!(
+            "{} has a statusLine of your own: Edgee leaves it untouched.",
+            path.display()
         ),
     }
 }
@@ -376,6 +409,16 @@ mod tests {
         assert!(load(&path).unwrap().is_empty());
         fs::write(&path, "[1, 2]").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn outcome_note_shows_the_statusline_to_be_set() {
+        let mut s = Map::new();
+        let outcome = apply(&mut s, false);
+        let note = outcome_note(Path::new("/h/.copilot/settings.json"), outcome, &s);
+        assert!(note
+            .starts_with("Sets Edgee as Copilot CLI's statusLine in /h/.copilot/settings.json: "));
+        assert!(note.contains("statusline"), "{note}");
     }
 
     #[test]

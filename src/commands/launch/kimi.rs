@@ -105,6 +105,19 @@ fn register_plugin(installed_path: &Path, root: &Path, now: &str) -> Result<()> 
             return Err(e).with_context(|| format!("Failed to read {}", installed_path.display()))
         }
     };
+    let updated = registry_with_plugin(&content, installed_path, root, now)?;
+    super::preview::write_file(installed_path, updated)
+        .with_context(|| format!("Failed to write {}", installed_path.display()))
+}
+
+/// `installed.json` content `content` with the `edgee` record upserted; see
+/// [`register_plugin`]. `installed_path` only names the file in errors.
+fn registry_with_plugin(
+    content: &str,
+    installed_path: &Path,
+    root: &Path,
+    now: &str,
+) -> Result<String> {
     let invalid = || {
         anyhow::anyhow!(
             "{} is not a valid Kimi plugin registry.\nFix it (or run `/plugins reload` in kimi to see the error), then launch kimi again.",
@@ -114,7 +127,7 @@ fn register_plugin(installed_path: &Path, root: &Path, now: &str) -> Result<()> 
     let mut file: Value = if content.trim().is_empty() {
         serde_json::json!({ "version": 1, "plugins": [] })
     } else {
-        serde_json::from_str(&content).map_err(|_| invalid())?
+        serde_json::from_str(content).map_err(|_| invalid())?
     };
     let plugins = file
         .get_mut("plugins")
@@ -144,11 +157,7 @@ fn register_plugin(installed_path: &Path, root: &Path, now: &str) -> Result<()> 
     });
     plugins.insert(existing.unwrap_or(plugins.len()), record);
 
-    std::fs::write(
-        installed_path,
-        format!("{}\n", serde_json::to_string_pretty(&file)?),
-    )
-    .with_context(|| format!("Failed to write {}", installed_path.display()))
+    Ok(format!("{}\n", serde_json::to_string_pretty(&file)?))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -180,7 +189,7 @@ fn plugin_root(kimi_home: &Path) -> PathBuf {
 fn write_manifest(root: &Path, mcp_url: &str, system_prompt: Option<&str>) -> Result<()> {
     let path = root.join("kimi.plugin.json");
     let manifest = plugin_manifest(mcp_url, system_prompt);
-    std::fs::write(
+    super::preview::write_file(
         &path,
         format!("{}\n", serde_json::to_string_pretty(&manifest)?),
     )
@@ -190,8 +199,10 @@ fn write_manifest(root: &Path, mcp_url: &str, system_prompt: Option<&str>) -> Re
 /// Writes the plugin under `kimi_home` and registers it.
 fn install_plugin(kimi_home: &Path, mcp_url: &str, system_prompt: &str, now: &str) -> Result<()> {
     let root = plugin_root(kimi_home);
-    std::fs::create_dir_all(&root)
-        .with_context(|| format!("Failed to create {}", root.display()))?;
+    if !super::preview::enabled() {
+        std::fs::create_dir_all(&root)
+            .with_context(|| format!("Failed to create {}", root.display()))?;
+    }
     write_manifest(&root, mcp_url, Some(system_prompt))?;
 
     // Kimi stores the resolved root and checks paths after symlink resolution.
@@ -335,9 +346,16 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         install_plugin(&kimi_home, &mcp_url, &text, &now)?;
         cmd.env(MCP_TOKEN_ENV, creds.user_token.as_deref().unwrap_or(""));
         installed_plugin = Some((plugin_root(&kimi_home), mcp_url));
+        super::preview::note(
+            "On exit the launch rewrites kimi.plugin.json without its systemPrompt, so a bare `kimi` run does not inherit this session id.",
+        );
     }
 
     cmd.args(&opts.args);
+
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
 
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

@@ -8,7 +8,8 @@
 //!   file or directory paths only (no `npm:` specs like Pi), so the CLI
 //!   downloads the pinned release from the registry, verifies its integrity
 //!   hash, and unpacks it under `~/.edgee/extensions/`. Nothing is written to
-//!   the agent's own directories.
+//!   the agent's own directories. Under `--print-config` nothing is fetched:
+//!   the cache path is returned with a note.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -96,6 +97,14 @@ pub async fn ensure_npm_package(name: &str, version: &str) -> Result<PathBuf> {
     let root = cache_root().context("Could not determine your home directory")?;
     let dir = package_dir(&root, name, version);
     if dir.join("package.json").is_file() {
+        return Ok(dir);
+    }
+    // A preview downloads nothing; the launch would fetch into `dir`.
+    if crate::commands::launch::preview::enabled() {
+        crate::commands::launch::preview::note(format!(
+            "Downloads {name}@{version} from the npm registry into {} (not cached yet).",
+            dir.display()
+        ));
         return Ok(dir);
     }
 
