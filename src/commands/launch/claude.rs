@@ -123,9 +123,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     }
 
     // Step 4b: list the org's models in Claude Code's `/model` picker.
-    // Best-effort: on any failure the picker keeps its built-in rows.
+    // Best-effort unless the org's curated list has no usable rows.
     if let Some(arg) =
-        model_picker_settings_arg(&opts.args, &creds, &gateway_url, api_key, skip_login).await
+        model_picker_settings_arg(&opts.args, &creds, &gateway_url, api_key, skip_login).await?
     {
         cmd.arg(arg);
     }
@@ -275,38 +275,62 @@ async fn model_picker_settings_arg(
     gateway_url: &str,
     api_key: &str,
     skip_login: bool,
-) -> Option<OsString> {
+) -> Result<Option<OsString>> {
     if user_passes_settings(user_args) {
-        return None;
+        return Ok(None);
     }
-    let token = creds.user_token.as_deref().filter(|t| !t.is_empty())?;
-    let org_id = creds.org_id.as_deref().filter(|o| !o.is_empty())?;
-    let client = crate::api::ApiClient::new(token).ok()?;
-    // Capped well below the clients' own timeouts: this runs before Claude
-    // starts, and a slow catalog must not hold up the launch.
-    let (available, served) = tokio::time::timeout(
-        MODEL_PICKER_FETCH_TIMEOUT,
-        async {
-            tokio::join!(
-                client.list_available_models(org_id),
-                util::fetch_gateway_models_for(gateway_url, api_key, "claude"),
-            )
-        },
-    )
-    .await
-    .ok()?;
+    let Some(token) = creds.user_token.as_deref().filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(org_id) = creds.org_id.as_deref().filter(|o| !o.is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(client) = crate::api::ApiClient::new(token) else {
+        return Ok(None);
+    };
+    // Time out independently so a slow catalog cannot discard a known manual listing.
+    let (available, served) = tokio::join!(
+        tokio::time::timeout(
+            MODEL_PICKER_FETCH_TIMEOUT,
+            client.list_available_models(org_id)
+        ),
+        tokio::time::timeout(
+            MODEL_PICKER_FETCH_TIMEOUT,
+            util::fetch_gateway_models_for(gateway_url, api_key, "claude"),
+        ),
+    );
+    let Ok(served) = served else {
+        return Ok(None);
+    };
     // A curated list stands on its own: without the catalog its rows only lose
     // their display names and windows.
     let available = match available {
-        Ok(available) => available,
-        Err(_) if served.manual => Vec::new(),
-        Err(_) => return None,
+        Ok(Ok(available)) => available,
+        _ if served.manual => Vec::new(),
+        _ => return Ok(None),
     };
-    let settings = model_picker_settings(&available, &served, skip_login)?;
-    let path = write_settings_file(&settings).ok()?;
+    picker_arg_for_listing(&available, &served, skip_login)
+}
+
+fn picker_arg_for_listing(
+    available: &[crate::api::GatewayModel],
+    served: &util::GatewayModels,
+    skip_login: bool,
+) -> Result<Option<OsString>> {
+    let Some(settings) = model_picker_settings(available, served, skip_login) else {
+        if served.manual {
+            anyhow::bail!(
+                "No usable models in your organization's curated Claude Code list. Ask an organization admin to add a compatible model this key can use or switch the list to automatic."
+            );
+        }
+        return Ok(None);
+    };
+    let Ok(path) = write_settings_file(&settings) else {
+        return Ok(None);
+    };
     let mut arg = OsString::from("--settings=");
     arg.push(path);
-    Some(arg)
+    Ok(Some(arg))
 }
 
 const MODEL_PICKER_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -332,9 +356,7 @@ const ONE_M_WINDOW: u64 = 1_000_000;
 /// earlier `autoCompactWindow`.
 ///
 /// `no_claude` (no Claude login, so no subscription behind Claude Code's
-/// built-in rows) hides those rows, lists Claude models by their Edgee catalog
-/// id, and makes the first row the default so the session doesn't start on a
-/// built-in one.
+/// built-in rows) hides those rows and makes the first catalog row the default.
 ///
 /// A list the org curated (`served.manual`) is shown as is: see
 /// [`curated_model_picker_settings`].
@@ -344,7 +366,7 @@ fn model_picker_settings(
     no_claude: bool,
 ) -> Option<serde_json::Value> {
     if served.manual {
-        return curated_model_picker_settings(available, &served.ids, no_claude);
+        return curated_model_picker_settings(available, &served.ids);
     }
     let (fetched, served) = (served.fetched, &served.ids);
     let mut options = Vec::new();
@@ -363,20 +385,12 @@ fn model_picker_settings(
         if window.is_some_and(|w| w < MIN_PICKER_WINDOW) {
             continue;
         }
-        // Claude models go by their bare id: the Claude plan upstream rejects
-        // `anthropic/…`, and Claude Code recognizes the bare id natively. With no
-        // Claude login there is no plan, so they keep the Edgee catalog id.
-        let base = if m.author_id == "anthropic" && !no_claude {
-            m.model_id.clone()
-        } else {
-            id.clone()
-        };
         let label = if m.display_name.is_empty() {
             id.clone()
         } else {
             m.display_name.clone()
         };
-        options.push(picker_option(base, label, window, &mut model_settings));
+        options.push(picker_option(id, label, window, &mut model_settings));
     }
     picker_settings(options, model_settings, no_claude)
 }
@@ -386,15 +400,11 @@ fn model_picker_settings(
 /// first one as the session default and Claude Code's built-in rows hidden.
 ///
 /// Display name and context window come from the console catalog. A
-/// provider-pinned id (`author/model:provider`) joins on its bare
-/// `author/model` and keeps the pinned id as its model, so requests stay on that
-/// route; only an unpinned Claude model takes its bare id, and only with a
-/// Claude login (see [`model_picker_settings`]). An id the catalog doesn't know
-/// still gets a row: the admin chose it.
+/// provider-pinned id (`author/model:provider`) joins on its bare `author/model`
+/// for metadata only. Always send the gateway's id, including any provider pin.
 fn curated_model_picker_settings(
     available: &[crate::api::GatewayModel],
     served: &[String],
-    no_claude: bool,
 ) -> Option<serde_json::Value> {
     let catalog: std::collections::HashMap<String, &crate::api::GatewayModel> = available
         .iter()
@@ -425,10 +435,6 @@ fn curated_model_picker_settings(
         if window.is_some_and(|w| w < MIN_PICKER_WINDOW) {
             continue;
         }
-        let base = match id.strip_prefix("anthropic/") {
-            Some(bare) if !id.contains(':') && !no_claude => bare.to_string(),
-            _ => id.clone(),
-        };
         let name = entry
             .map(|m| m.display_name.as_str())
             .filter(|n| !n.is_empty());
@@ -437,7 +443,7 @@ fn curated_model_picker_settings(
             (Some(name), None) => name.to_string(),
             (None, _) => id.clone(),
         };
-        let option = picker_option(base, label, window, &mut model_settings);
+        let option = picker_option(id.clone(), label, window, &mut model_settings);
         if !options.iter().any(|o: &serde_json::Value| o["model"] == option["model"]) {
             options.push(option);
         }
@@ -623,7 +629,7 @@ mod tests {
         let settings = model_picker_settings(&curated_catalog(), &served, false).unwrap();
         assert_eq!(
             picker_models(&settings),
-            ["zai/glm-5", "moonshotai/kimi-k3", "claude-opus-5-5[1m]"]
+            ["zai/glm-5", "moonshotai/kimi-k3", "anthropic/claude-opus-5-5[1m]"]
         );
         assert_eq!(settings["modelSettings"]["zai/glm-5"]["autoCompactWindow"], 128000);
         assert_eq!(settings["modelPicker"]["options"][1]["label"], "Kimi K3");
@@ -665,11 +671,11 @@ mod tests {
 
     #[test]
     fn curated_picker_lists_unknown_ids_and_drops_small_windows() {
-        let served = manual(&["acme/new-model", "x/tiny", "moonshotai/kimi-k3"]);
+        let served = manual(&["anthropic/internal-review", "x/tiny", "moonshotai/kimi-k3"]);
         let settings = model_picker_settings(&curated_catalog(), &served, false).unwrap();
-        assert_eq!(picker_models(&settings), ["acme/new-model", "moonshotai/kimi-k3"]);
+        assert_eq!(picker_models(&settings), ["anthropic/internal-review", "moonshotai/kimi-k3"]);
         let unknown = &settings["modelPicker"]["options"][0];
-        assert_eq!(unknown["label"], "acme/new-model");
+        assert_eq!(unknown["label"], "anthropic/internal-review");
         assert_eq!(unknown["description"], "Via Edgee");
         assert!(model_picker_settings(&curated_catalog(), &manual(&[]), false).is_none());
     }
@@ -686,6 +692,20 @@ mod tests {
     }
 
     #[test]
+    fn empty_curated_picker_blocks_launch_regardless_of_login() {
+        let catalog = curated_catalog();
+        for skip_login in [false, true] {
+            for served in [manual(&[]), manual(&["x/tiny"])] {
+                let err = picker_arg_for_listing(&catalog, &served, skip_login).unwrap_err();
+                assert!(err.to_string().contains("curated Claude Code list"));
+            }
+            assert!(picker_arg_for_listing(&catalog, &auto(&[]), skip_login)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
     fn model_picker_lists_org_models_except_inactive_and_app_only() {
         let available = [
             model(r#"{"model_id":"claude-opus-5-5","author_id":"anthropic","active":true,"providers":{"anthropic":{"context_max_size":200000}}}"#),
@@ -696,7 +716,7 @@ mod tests {
         let settings = model_picker_settings(&available, &util::GatewayModels::default(), false).unwrap();
         assert_eq!(
             picker_models(&settings),
-            ["claude-opus-5-5", "moonshotai/kimi-k3"]
+            ["anthropic/claude-opus-5-5", "moonshotai/kimi-k3"]
         );
         let row = &settings["modelPicker"]["options"][1];
         assert_eq!(row["label"], "Kimi K3");

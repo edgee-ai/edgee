@@ -269,13 +269,15 @@ Launch adds the org's models to Claude Code's `/model` picker through a per-laun
 `--settings=<file>` carrying `modelPicker` (skipped when the user passes `--settings`). The ids
 come from the gateway's `GET /v1/models?agent=claude`, metadata (display name, context window)
 from the console catalog.
+Deploy the gateway's canonical-ID translation before updating the CLI: older gateways
+forward a qualified Anthropic ID unchanged to the user's subscription.
 
 - **Automatic list** (no `edgee_selection` in the response, or an older gateway that ignores
   `?agent=`): one row per org-enabled catalog model the key's listing serves, alphabetical. 1M+
   windows get `[1m]`, sub-200K windows an `autoCompactWindow`, sub-100K models are left out.
-  Claude models use their bare id with a Claude login (the plan upstream rejects
-  `anthropic/…`); without one, Claude Code's built-in rows are replaced and the first row is the
-  default.
+  Without a Claude login, Claude Code's built-in rows are replaced and the first row is the
+  default. With or without a login, picker rows send the gateway's canonical `author/model`
+  ID; only the gateway translates it to an Anthropic-native ID for subscription requests.
 - **Curated list** (org setting `claude_models`; the response carries
   `"edgee_selection": "manual"`): rows are exactly the served ids, in the admin's order, with
   `replaceBuiltInOptions: true` and the first row as `model` (the default), login or not. A
@@ -283,6 +285,9 @@ from the console catalog.
   (and that provider's own window when declared) but stays pinned as the row's model, never
   shortened to a bare Claude id. An id the catalog doesn't know still gets a row (label = id,
   "Via Edgee"). The curated list stands even if the catalog fetch fails.
+  If the gateway returns an empty curated list, or Claude Code cannot use any of its
+  models, launch stops rather than falling back to built-in rows. Ask an organization
+  admin to add a compatible model the key can use or switch the list to automatic.
 
 ## `opencode` — Edgee provider or existing subscription
 
@@ -566,6 +571,8 @@ Load-bearing details:
   `author/model:provider`). That list is passed as served (still minus app-subscription-only
   models, then through the same bare-id mapping): no `google/gemini-3.1-pro-preview` injection,
   and the default is `EDGEE_AGY_MODEL` when the list contains it, else the admin's first model.
+  If no usable curated models remain, launch stops even when `EDGEE_AGY_MODEL` is set.
+  Ask an organization admin to add a model the key can use or switch the list to automatic.
   Without the field (automatic list, or a gateway that ignores `?agent=`) the rules above apply.
 - **`EDGEE_AGY_WIRE=openai` is the escape hatch.** It restores the old OpenAI wire
   (`POST /v1/chat/completions`, prefixed ids). Any other value means `genai`.
