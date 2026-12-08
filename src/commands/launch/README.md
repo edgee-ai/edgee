@@ -789,8 +789,9 @@ and placed before the user's args. Verified against Copilot CLI 1.0.90:
 `edgee launch --print-config <target>` (flag before the target, so it never
 shadows an agent flag) runs the target's setup and prints the command, the env
 it sets or removes, every file it would write and notes on the rest, then exits
-without starting anything. Edgee keys and the user token are masked unless
-`--show-secrets` is given; `--copy` also puts the printout on the clipboard. Lives in [`preview.rs`](preview.rs).
+without starting anything. It is a local debugging aid: keys and tokens print
+in full, as the agent receives them. `--copy` also puts the printout on the
+clipboard. Lives in [`preview.rs`](preview.rs).
 
 The preview must leave no trace. Shared code already enforces it: credentials
 are never written, login/org/MCP prompts and key creation bail or are skipped,

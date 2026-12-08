@@ -13,8 +13,8 @@
 //!   for the printout instead;
 //! - relay targets bind no port, start no proxy and trust no CA.
 //!
-//! Secrets known to the active profile (user token, agent keys) are masked in
-//! everything printed unless `--show-secrets` is given.
+//! It is a local debugging aid, so keys and tokens print in full, exactly as the
+//! agent receives them.
 
 use std::ffi::OsStr;
 use std::io::Write as _;
@@ -32,7 +32,6 @@ pub const SESSION_ID: &str = "00000000-0000-0000-0000-000000000000";
 pub const RELAY_PORT: u16 = 65535;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static SHOW_SECRETS: AtomicBool = AtomicBool::new(false);
 static COPY: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
     target: String::new(),
@@ -51,9 +50,8 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 /// Turns preview mode on for the rest of the process.
-pub fn enable(target: &str, show_secrets: bool, copy: bool) {
+pub fn enable(target: &str, copy: bool) {
     state().target = target.to_string();
-    SHOW_SECRETS.store(show_secrets, Ordering::Relaxed);
     COPY.store(copy, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Relaxed);
 }
@@ -95,7 +93,7 @@ pub fn emit_tokio(cmd: &tokio::process::Command) -> ! {
 /// Prints the command a launch would spawn, with its env and recorded files and
 /// notes, then exits with status 0.
 pub fn emit(cmd: &std::process::Command) -> ! {
-    let scrub = Scrubber::new(SHOW_SECRETS.load(Ordering::Relaxed));
+    let scrub = Scrubber::new();
     let state = state();
     let mut out = String::new();
     render(&mut out, &state, cmd, &scrub);
@@ -238,36 +236,22 @@ fn quote(arg: &str) -> String {
     }
 }
 
-/// Replaces secrets and preview stand-ins in printed text.
+/// Replaces the preview's stand-in values with readable placeholders.
 struct Scrubber {
     replacements: Vec<(String, String)>,
 }
 
 impl Scrubber {
-    fn new(show_secrets: bool) -> Self {
-        let mut replacements = vec![
-            (SESSION_ID.to_string(), "<session-id>".to_string()),
-            (
-                format!("127.0.0.1:{RELAY_PORT}"),
-                "127.0.0.1:<port>".to_string(),
-            ),
-        ];
-        if !show_secrets {
-            if let Ok(creds) = crate::config::read() {
-                let keys = crate::commands::settings::PROVIDERS
-                    .iter()
-                    .filter_map(|p| creds.provider_api_key(p));
-                for secret in creds.user_token.as_deref().into_iter().chain(keys) {
-                    if !secret.is_empty() {
-                        replacements.push((secret.to_string(), mask(secret)));
-                    }
-                }
-            }
+    fn new() -> Self {
+        Self {
+            replacements: vec![
+                (SESSION_ID.to_string(), "<session-id>".to_string()),
+                (
+                    format!("127.0.0.1:{RELAY_PORT}"),
+                    "127.0.0.1:<port>".to_string(),
+                ),
+            ],
         }
-        // Longest first, so a secret containing another is masked whole.
-        replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
-        replacements.dedup_by(|a, b| a.0 == b.0);
-        Self { replacements }
     }
 
     fn text(&self, text: &str) -> String {
@@ -281,26 +265,9 @@ impl Scrubber {
     }
 }
 
-/// Keeps enough of a secret to tell keys apart: `sk-edgee…wxyz`.
-fn mask(secret: &str) -> String {
-    let chars: Vec<char> = secret.chars().collect();
-    if chars.len() <= 16 {
-        return "<redacted>".to_string();
-    }
-    let head: String = chars[..8].iter().collect();
-    let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}…{tail}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mask_keeps_head_and_tail_of_long_secrets_only() {
-        assert_eq!(mask("fake-key-0123456789abcdef"), "fake-key…cdef");
-        assert_eq!(mask("short"), "<redacted>");
-    }
 
     #[test]
     fn quote_leaves_plain_args_and_wraps_the_rest() {
@@ -311,16 +278,13 @@ mod tests {
     }
 
     #[test]
-    fn scrubber_replaces_stand_ins_and_longest_secret_first() {
-        let scrub = Scrubber {
-            replacements: vec![
-                ("fake-key-000000000000aaaa".into(), "fake-key…aaaa".into()),
-                (SESSION_ID.into(), "<session-id>".into()),
-            ],
-        };
+    fn scrubber_shows_placeholders_and_leaves_keys_alone() {
+        let scrub = Scrubber::new();
         assert_eq!(
-            scrub.text(&format!("x-edgee-api-key: fake-key-000000000000aaaa\nx-edgee-session-id: {SESSION_ID}")),
-            "x-edgee-api-key: fake-key…aaaa\nx-edgee-session-id: <session-id>"
+            scrub.text(&format!(
+                "x-edgee-api-key: fake-key-0123\nx-edgee-session-id: {SESSION_ID}\nhttp://127.0.0.1:{RELAY_PORT}"
+            )),
+            "x-edgee-api-key: fake-key-0123\nx-edgee-session-id: <session-id>\nhttp://127.0.0.1:<port>"
         );
     }
 

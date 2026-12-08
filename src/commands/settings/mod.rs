@@ -21,7 +21,7 @@ mod headless;
 /// bare `copilot` for a future Copilot CLI, see `commands/launch/README.md`.
 /// Both map to the same provider key here via `copilot`, which is why this
 /// list uses the bare form.
-pub(crate) const PROVIDERS: &[&str] = &[
+const PROVIDERS: &[&str] = &[
     "claude",
     "claude_desktop",
     "codebuddy",

@@ -110,9 +110,6 @@ pub struct Options {
     /// Goes before the target: `edgee launch --print-config claude`.
     #[arg(long)]
     print_config: bool,
-    /// With --print-config: print API keys and tokens in full instead of masked.
-    #[arg(long, requires = "print_config")]
-    show_secrets: bool,
     /// With --print-config: also copy the printout to the clipboard.
     #[arg(long, requires = "print_config")]
     copy: bool,
@@ -128,7 +125,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     }
     preflight::check(&opts.command)?;
     if opts.print_config {
-        preview::enable(target_name(&opts.command), opts.show_secrets, opts.copy);
+        preview::enable(target_name(&opts.command), opts.copy);
     }
     if opts.reroute.target.is_some() && matches!(opts.command, Command::Cursor(_)) {
         anyhow::bail!(
@@ -860,23 +857,21 @@ mod tests {
     #[test]
     fn print_config_flags_go_before_the_target() {
         let opts = crate::Options::try_parse_from([
-            "edgee", "launch", "--print-config", "--copy", "--show-secrets", "claude", "--copy",
+            "edgee", "launch", "--print-config", "--copy", "claude", "--copy",
         ])
         .expect("parses");
         let crate::commands::Command::Launch(launch) = opts.command else {
             panic!("wrong command")
         };
-        assert!(launch.print_config && launch.copy && launch.show_secrets);
+        assert!(launch.print_config && launch.copy);
         match launch.command {
             Command::Claude(c) => assert_eq!(c.args, ["--copy"], "after the target, it is claude's"),
             other => panic!("wrong target: {other:?}"),
         }
-        for flag in ["--copy", "--show-secrets"] {
-            assert!(
-                crate::Options::try_parse_from(["edgee", "launch", flag, "claude"]).is_err(),
-                "{flag} needs --print-config"
-            );
-        }
+        assert!(
+            crate::Options::try_parse_from(["edgee", "launch", "--copy", "claude"]).is_err(),
+            "--copy needs --print-config"
+        );
     }
 
     #[test]
