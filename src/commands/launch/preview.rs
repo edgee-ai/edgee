@@ -33,6 +33,7 @@ pub const RELAY_PORT: u16 = 65535;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SHOW_SECRETS: AtomicBool = AtomicBool::new(false);
+static COPY: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
     target: String::new(),
     files: Vec::new(),
@@ -50,9 +51,10 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 /// Turns preview mode on for the rest of the process.
-pub fn enable(target: &str, show_secrets: bool) {
+pub fn enable(target: &str, show_secrets: bool, copy: bool) {
     state().target = target.to_string();
     SHOW_SECRETS.store(show_secrets, Ordering::Relaxed);
+    COPY.store(copy, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Relaxed);
 }
 
@@ -100,7 +102,60 @@ pub fn emit(cmd: &std::process::Command) -> ! {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(out.as_bytes());
     let _ = stdout.flush();
+    drop(stdout);
+    if COPY.load(Ordering::Relaxed) {
+        match copy_to_clipboard(&console::strip_ansi_codes(&out)) {
+            Ok(tool) => eprintln!("{}", style(format!("Copied to the clipboard ({tool}).")).dim()),
+            Err(error) => {
+                eprintln!("{} {error:#}", style("error:").red().bold());
+                std::process::exit(1)
+            }
+        }
+    }
     std::process::exit(0)
+}
+
+/// Clipboard commands to try, in order, for this platform.
+fn clipboard_tools() -> &'static [(&'static str, &'static [&'static str])] {
+    if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[("clip", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    }
+}
+
+/// Pipes `text` into the first clipboard tool that runs. Returns its name.
+fn copy_to_clipboard(text: &str) -> anyhow::Result<&'static str> {
+    use std::process::{Command, Stdio};
+
+    for (tool, args) in clipboard_tools() {
+        let Ok(mut child) = Command::new(tool)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        if child.wait()?.success() {
+            return Ok(tool);
+        }
+    }
+    let names: Vec<&str> = clipboard_tools().iter().map(|(tool, _)| *tool).collect();
+    anyhow::bail!(
+        "Could not copy to the clipboard: none of {} worked. Install one, or pipe the output instead.",
+        names.join(", ")
+    )
 }
 
 fn render(out: &mut String, state: &State, cmd: &std::process::Command, scrub: &Scrubber) {

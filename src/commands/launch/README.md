@@ -790,7 +790,7 @@ and placed before the user's args. Verified against Copilot CLI 1.0.90:
 shadows an agent flag) runs the target's setup and prints the command, the env
 it sets or removes, every file it would write and notes on the rest, then exits
 without starting anything. Edgee keys and the user token are masked unless
-`--show-secrets` is given. Lives in [`preview.rs`](preview.rs).
+`--show-secrets` is given; `--copy` also puts the printout on the clipboard. Lives in [`preview.rs`](preview.rs).
 
 The preview must leave no trace. Shared code already enforces it: credentials
 are never written, login/org/MCP prompts and key creation bail or are skipped,

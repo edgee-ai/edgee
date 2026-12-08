@@ -113,6 +113,9 @@ pub struct Options {
     /// With --print-config: print API keys and tokens in full instead of masked.
     #[arg(long, requires = "print_config")]
     show_secrets: bool,
+    /// With --print-config: also copy the printout to the clipboard.
+    #[arg(long, requires = "print_config")]
+    copy: bool,
     #[command(flatten)]
     reroute: reroute::Options,
     #[command(subcommand)]
@@ -125,7 +128,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     }
     preflight::check(&opts.command)?;
     if opts.print_config {
-        preview::enable(target_name(&opts.command), opts.show_secrets);
+        preview::enable(target_name(&opts.command), opts.show_secrets, opts.copy);
     }
     if opts.reroute.target.is_some() && matches!(opts.command, Command::Cursor(_)) {
         anyhow::bail!(
@@ -851,6 +854,28 @@ mod tests {
                 },
                 other => panic!("wrong command: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn print_config_flags_go_before_the_target() {
+        let opts = crate::Options::try_parse_from([
+            "edgee", "launch", "--print-config", "--copy", "--show-secrets", "claude", "--copy",
+        ])
+        .expect("parses");
+        let crate::commands::Command::Launch(launch) = opts.command else {
+            panic!("wrong command")
+        };
+        assert!(launch.print_config && launch.copy && launch.show_secrets);
+        match launch.command {
+            Command::Claude(c) => assert_eq!(c.args, ["--copy"], "after the target, it is claude's"),
+            other => panic!("wrong target: {other:?}"),
+        }
+        for flag in ["--copy", "--show-secrets"] {
+            assert!(
+                crate::Options::try_parse_from(["edgee", "launch", flag, "claude"]).is_err(),
+                "{flag} needs --print-config"
+            );
         }
     }
 
