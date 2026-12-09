@@ -122,6 +122,17 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         cmd.env("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL", "1");
     }
 
+    // Report which Claude subscription the login is on, for the plan-usage page. Only a plan
+    // connection with the user's own login has one. Background and best-effort.
+    if !skip_login && claude.connection.as_deref() == Some("plan") {
+        if let (Some(user_token), Some(org_id)) = (
+            creds.user_token.as_deref().filter(|t| !t.is_empty()),
+            creds.org_id.as_deref().filter(|id| !id.is_empty()),
+        ) {
+            super::claude_plan::spawn_report(user_token.to_owned(), org_id.to_owned());
+        }
+    }
+
     // Step 4b: list the org's models in Claude Code's `/model` picker.
     // Best-effort unless the org's curated list has no usable rows.
     if let Some(arg) =
