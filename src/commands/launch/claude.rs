@@ -127,7 +127,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // Report which Claude subscription the login is on, for the plan-usage page. Only a plan
     // connection with the user's own login has one. Background and best-effort.
     if !skip_login && claude.connection.as_deref() == Some("plan") {
-        if let (Some(user_token), Some(org_id)) = (
+        if super::preview::enabled() {
+            super::preview::note("Reports the Claude plan of this login to Edgee, in the background.");
+        } else if let (Some(user_token), Some(org_id)) = (
             creds.user_token.as_deref().filter(|t| !t.is_empty()),
             creds.org_id.as_deref().filter(|id| !id.is_empty()),
         ) {
