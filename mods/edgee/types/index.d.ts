@@ -24,9 +24,19 @@ export type EdgeeModelTotals = { requests: number; input: number; cached: number
 // Nano-USD from session analytics; null is unavailable, never an assumed zero.
 export type EdgeeSavings = { compression: number | null; rerouting: number | null; remaining: number | null; stale?: boolean };
 
+// What the session page already has, so each value is sent once; `pending` waits for a call that failed.
+export type EdgeeMetadata = {
+  native: string | null; // the conversation these belong to: a /clear starts a new one
+  repo: string | null;
+  title: string | null;
+  pending: { tool: "addSessionCommit" | "addSessionPullRequest"; value: string }[];
+  sent: string[];
+};
+
 declare module "claude-code" {
   interface PluginState {
     "edgee": {
+      metadata: EdgeeMetadata;
       reroute: EdgeeReroute | null;
       requests: EdgeeRequest[];
       models: Record<string, EdgeeModelTotals>;
