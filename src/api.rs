@@ -1322,8 +1322,8 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Reports the caller's own Claude subscription, read from Anthropic's OAuth
-    /// profile at launch, for the console's plan-usage page.
+    /// Reports the caller's own Claude subscription, read from Claude Code's config at
+    /// launch, for the console's plan-usage page.
     pub async fn report_claude_plan(
         &self,
         org_id: &str,

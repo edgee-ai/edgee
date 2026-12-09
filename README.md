@@ -434,9 +434,10 @@ login for a flagged member.
 
 When Claude Code runs on your own subscription, each launch reports which Claude
 plan the login is on (for example Max 5x, or a Team seat tier) to your org's
-plan-usage page. The CLI reads Claude Code's stored login, asks Anthropic for the
-plan, and sends only the plan fields: never the token, your name or your email.
-Set `EDGEE_NO_CLAUDE_PLAN=1` to turn this off.
+plan-usage page. The CLI reads the `oauthAccount` block Claude Code keeps in
+`~/.claude.json` (plan, rate-limit tier, seat, and the account's name and email)
+and sends it to your Edgee organization. It never reads or sends a token, and makes
+no request to Anthropic. Set `EDGEE_NO_CLAUDE_PLAN=1` to turn this off.
 
 ---
 
