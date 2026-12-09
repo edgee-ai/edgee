@@ -134,9 +134,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     }
 
     // Step 4b: list the org's models in Claude Code's `/model` picker.
-    // Best-effort: on any failure the picker keeps its built-in rows.
+    // Best-effort unless the org's curated list has no usable rows.
     if let Some(arg) =
-        model_picker_settings_arg(&opts.args, &creds, &gateway_url, api_key, skip_login).await
+        model_picker_settings_arg(&opts.args, &creds, &gateway_url, api_key, skip_login).await?
     {
         cmd.arg(arg);
     }
@@ -302,31 +302,62 @@ async fn model_picker_settings_arg(
     gateway_url: &str,
     api_key: &str,
     skip_login: bool,
-) -> Option<OsString> {
+) -> Result<Option<OsString>> {
     if user_passes_settings(user_args) {
-        return None;
+        return Ok(None);
     }
-    let token = creds.user_token.as_deref().filter(|t| !t.is_empty())?;
-    let org_id = creds.org_id.as_deref().filter(|o| !o.is_empty())?;
-    let client = crate::api::ApiClient::new(token).ok()?;
-    // Capped well below the clients' own timeouts: this runs before Claude
-    // starts, and a slow catalog must not hold up the launch.
-    let (available, served) = tokio::time::timeout(
-        MODEL_PICKER_FETCH_TIMEOUT,
-        async {
-            tokio::join!(
-                client.list_available_models(org_id),
-                util::fetch_gateway_models(gateway_url, api_key),
-            )
-        },
-    )
-    .await
-    .ok()?;
-    let settings = model_picker_settings(&available.ok()?, &served, skip_login)?;
-    let path = write_settings_file(&settings).ok()?;
+    let Some(token) = creds.user_token.as_deref().filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(org_id) = creds.org_id.as_deref().filter(|o| !o.is_empty()) else {
+        return Ok(None);
+    };
+    let Ok(client) = crate::api::ApiClient::new(token) else {
+        return Ok(None);
+    };
+    // Time out independently so a slow catalog cannot discard a known manual listing.
+    let (available, served) = tokio::join!(
+        tokio::time::timeout(
+            MODEL_PICKER_FETCH_TIMEOUT,
+            client.list_available_models(org_id)
+        ),
+        tokio::time::timeout(
+            MODEL_PICKER_FETCH_TIMEOUT,
+            util::fetch_gateway_models_for(gateway_url, api_key, "claude"),
+        ),
+    );
+    let Ok(served) = served else {
+        return Ok(None);
+    };
+    // A curated list stands on its own: without the catalog its rows only lose
+    // their display names and windows.
+    let available = match available {
+        Ok(Ok(available)) => available,
+        _ if served.manual => Vec::new(),
+        _ => return Ok(None),
+    };
+    picker_arg_for_listing(&available, &served, skip_login)
+}
+
+fn picker_arg_for_listing(
+    available: &[crate::api::GatewayModel],
+    served: &util::GatewayModels,
+    skip_login: bool,
+) -> Result<Option<OsString>> {
+    let Some(settings) = model_picker_settings(available, served, skip_login) else {
+        if served.manual {
+            anyhow::bail!(
+                "No usable models in your organization's curated Claude Code list. Ask an organization admin to add a compatible model this key can use or switch the list to automatic."
+            );
+        }
+        return Ok(None);
+    };
+    let Ok(path) = write_settings_file(&settings) else {
+        return Ok(None);
+    };
     let mut arg = OsString::from("--settings=");
     arg.push(path);
-    Some(arg)
+    Ok(Some(arg))
 }
 
 const MODEL_PICKER_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -346,26 +377,34 @@ const MIN_PICKER_WINDOW: u64 = 100_000;
 const ONE_M_WINDOW: u64 = 1_000_000;
 
 /// One `/model` row per org-enabled model, narrowed to the key's gateway
-/// listing (`served`; empty = fetch failed, no narrowing). Claude Code assumes
+/// listing (`served`; not fetched = no narrowing, fetched but empty = nothing).
+/// Embedding and image-only models are left out. Claude Code assumes
 /// 200K for unknown ids, so 1M+ windows get `[1m]` and sub-200K windows an
 /// earlier `autoCompactWindow`.
 ///
 /// `no_claude` (no Claude login, so no subscription behind Claude Code's
-/// built-in rows) hides those rows, lists Claude models by their Edgee catalog
-/// id, and makes the first row the default so the session doesn't start on a
-/// built-in one.
+/// built-in rows) hides those rows and makes the first catalog row the default.
+///
+/// A list the org curated (`served.manual`) is shown as is: see
+/// [`curated_model_picker_settings`].
 fn model_picker_settings(
     available: &[crate::api::GatewayModel],
-    served: &[String],
+    served: &util::GatewayModels,
     no_claude: bool,
 ) -> Option<serde_json::Value> {
+    if served.manual {
+        return curated_model_picker_settings(available, &served.ids);
+    }
+    let (fetched, served) = (served.fetched, &served.ids);
     let mut options = Vec::new();
     let mut model_settings = serde_json::Map::new();
     let mut models: Vec<_> = available
         .iter()
-        .filter(|m| m.active && !m.providers.is_empty() && !m.app_subscription_only())
+        .filter(|m| {
+            m.active && !m.providers.is_empty() && !m.app_subscription_only() && m.produces_text()
+        })
         .filter_map(|m| Some((m.catalog_id()?, m)))
-        .filter(|(id, _)| served.is_empty() || served.contains(id))
+        .filter(|(id, _)| !fetched || served.contains(id))
         .collect();
     models.sort_by(|a, b| a.0.cmp(&b.0));
     for (id, m) in models {
@@ -373,43 +412,114 @@ fn model_picker_settings(
         if window.is_some_and(|w| w < MIN_PICKER_WINDOW) {
             continue;
         }
-        // Claude models go by their bare id: the Claude plan upstream rejects
-        // `anthropic/…`, and Claude Code recognizes the bare id natively. With no
-        // Claude login there is no plan, so they keep the Edgee catalog id.
-        let base = if m.author_id == "anthropic" && !no_claude {
-            m.model_id.clone()
-        } else {
-            id.clone()
-        };
-        let model = match window {
-            Some(w) if w >= ONE_M_WINDOW => format!("{base}[1m]"),
-            Some(w) if w < CLAUDE_ASSUMED_WINDOW => {
-                model_settings.insert(base.clone(), serde_json::json!({ "autoCompactWindow": w }));
-                base
-            }
-            _ => base,
-        };
         let label = if m.display_name.is_empty() {
             id.clone()
         } else {
             m.display_name.clone()
         };
-        let description = match window {
-            Some(w) => format!("Via Edgee · {}K context", w / 1000),
-            None => "Via Edgee".to_string(),
-        };
-        options.push(serde_json::json!({
-            "model": model,
-            "label": label,
-            "description": description,
-        }));
+        options.push(picker_option(id, label, window, &mut model_settings));
     }
+    picker_settings(options, model_settings, no_claude)
+}
+
+/// `/model` rows for a list the org curated for Claude Code: exactly the served
+/// ids (already access-filtered by the gateway), in the admin's order, with the
+/// first one as the session default and Claude Code's built-in rows hidden.
+///
+/// Display name and context window come from the console catalog. A
+/// provider-pinned id (`author/model:provider`) joins on its bare `author/model`
+/// for metadata only. Always send the gateway's id, including any provider pin.
+fn curated_model_picker_settings(
+    available: &[crate::api::GatewayModel],
+    served: &[String],
+) -> Option<serde_json::Value> {
+    let catalog: std::collections::HashMap<String, &crate::api::GatewayModel> = available
+        .iter()
+        .filter_map(|m| Some((m.catalog_id()?, m)))
+        .collect();
+    let mut options = Vec::new();
+    let mut model_settings = serde_json::Map::new();
+    for id in served {
+        let (entry, provider) = match catalog.get(id) {
+            Some(m) => (Some(*m), None),
+            None => match id.rsplit_once(':') {
+                Some((bare, provider)) => (catalog.get(bare).copied(), Some(provider)),
+                None => (None, None),
+            },
+        };
+        // Relay-only models exist for usage pricing; Claude Code can't reach them.
+        if entry.is_some_and(|m| m.app_subscription_only()) {
+            continue;
+        }
+        // A pinned route's own window when it declares one, else the model's.
+        let window = entry.and_then(|m| {
+            provider
+                .and_then(|p| m.providers.get(p))
+                .map(|p| p.context_max_size)
+                .filter(|w| *w > 0)
+                .or_else(|| m.context_limit())
+        });
+        if window.is_some_and(|w| w < MIN_PICKER_WINDOW) {
+            continue;
+        }
+        let name = entry
+            .map(|m| m.display_name.as_str())
+            .filter(|n| !n.is_empty());
+        let label = match (name, provider) {
+            (Some(name), Some(provider)) => format!("{name} ({provider})"),
+            (Some(name), None) => name.to_string(),
+            (None, _) => id.clone(),
+        };
+        let option = picker_option(id.clone(), label, window, &mut model_settings);
+        if !options.iter().any(|o: &serde_json::Value| o["model"] == option["model"]) {
+            options.push(option);
+        }
+    }
+    picker_settings(options, model_settings, true)
+}
+
+/// One `/model` row. Claude Code assumes [`CLAUDE_ASSUMED_WINDOW`] for an
+/// unknown id, so a 1M+ window gets `[1m]` and a smaller one an earlier
+/// `autoCompactWindow` (recorded in `model_settings`).
+fn picker_option(
+    base: String,
+    label: String,
+    window: Option<u64>,
+    model_settings: &mut serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let model = match window {
+        Some(w) if w >= ONE_M_WINDOW => format!("{base}[1m]"),
+        Some(w) if w < CLAUDE_ASSUMED_WINDOW => {
+            model_settings.insert(base.clone(), serde_json::json!({ "autoCompactWindow": w }));
+            base
+        }
+        _ => base,
+    };
+    let description = match window {
+        Some(w) => format!("Via Edgee · {}K context", w / 1000),
+        None => "Via Edgee".to_string(),
+    };
+    serde_json::json!({
+        "model": model,
+        "label": label,
+        "description": description,
+    })
+}
+
+/// The settings document for `options`, or `None` when there are none.
+/// `replace_built_in` hides Claude Code's own rows and makes the first option
+/// the session default.
+fn picker_settings(
+    options: Vec<serde_json::Value>,
+    model_settings: serde_json::Map<String, serde_json::Value>,
+    replace_built_in: bool,
+) -> Option<serde_json::Value> {
     if options.is_empty() {
         return None;
     }
     let default_model = options[0]["model"].clone();
     let mut settings = serde_json::json!({ "modelPicker": { "options": options } });
-    if no_claude {
+    if replace_built_in {
         settings["modelPicker"]["replaceBuiltInOptions"] = serde_json::Value::Bool(true);
         settings["model"] = default_model;
     }
@@ -542,6 +652,113 @@ mod tests {
             .collect()
     }
 
+    fn listing(ids: &[&str], manual: bool) -> util::GatewayModels {
+        util::GatewayModels {
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            manual,
+            fetched: true,
+        }
+    }
+
+    fn auto(ids: &[&str]) -> util::GatewayModels {
+        listing(ids, false)
+    }
+
+    fn manual(ids: &[&str]) -> util::GatewayModels {
+        listing(ids, true)
+    }
+
+    fn curated_catalog() -> [crate::api::GatewayModel; 4] {
+        [
+            model(r#"{"model_id":"claude-opus-5-5","author_id":"anthropic","display_name":"Opus 5.5","active":true,"providers":{"anthropic":{"context_max_size":1000000},"bedrock":{"context_max_size":200000}}}"#),
+            model(r#"{"model_id":"kimi-k3","author_id":"moonshotai","display_name":"Kimi K3","active":true,"providers":{"moonshotai":{"context_max_size":256000}}}"#),
+            model(r#"{"model_id":"glm-5","author_id":"zai","display_name":"GLM 5","active":true,"providers":{"zai":{"context_max_size":128000}}}"#),
+            model(r#"{"model_id":"tiny","author_id":"x","active":true,"providers":{"x":{"context_max_size":32000}}}"#),
+        ]
+    }
+
+    #[test]
+    fn curated_picker_keeps_the_admin_order() {
+        let served = manual(&["zai/glm-5", "moonshotai/kimi-k3", "anthropic/claude-opus-5-5"]);
+        let settings = model_picker_settings(&curated_catalog(), &served, false).unwrap();
+        assert_eq!(
+            picker_models(&settings),
+            ["zai/glm-5", "moonshotai/kimi-k3", "anthropic/claude-opus-5-5[1m]"]
+        );
+        assert_eq!(settings["modelSettings"]["zai/glm-5"]["autoCompactWindow"], 128000);
+        assert_eq!(settings["modelPicker"]["options"][1]["label"], "Kimi K3");
+    }
+
+    #[test]
+    fn curated_picker_replaces_built_in_rows_and_defaults_to_the_first() {
+        // Even with a Claude login: the admin's list is exactly what's shown.
+        let served = manual(&["moonshotai/kimi-k3", "anthropic/claude-opus-5-5"]);
+        for no_claude in [false, true] {
+            let settings = model_picker_settings(&curated_catalog(), &served, no_claude).unwrap();
+            assert_eq!(settings["modelPicker"]["replaceBuiltInOptions"], true);
+            assert_eq!(settings["model"], "moonshotai/kimi-k3");
+        }
+        let no_login = model_picker_settings(&curated_catalog(), &served, true).unwrap();
+        assert_eq!(
+            picker_models(&no_login),
+            ["moonshotai/kimi-k3", "anthropic/claude-opus-5-5[1m]"]
+        );
+    }
+
+    #[test]
+    fn curated_picker_keeps_provider_pinned_ids() {
+        let served = manual(&["anthropic/claude-opus-5-5:bedrock", "moonshotai/kimi-k3:groq"]);
+        let settings = model_picker_settings(&curated_catalog(), &served, false).unwrap();
+        // Never stripped to the bare Claude id: that would leave the pinned route.
+        assert_eq!(
+            picker_models(&settings),
+            ["anthropic/claude-opus-5-5:bedrock", "moonshotai/kimi-k3:groq"]
+        );
+        let rows = &settings["modelPicker"]["options"];
+        // The pinned provider's own window (200K on bedrock, not 1M).
+        assert_eq!(rows[0]["label"], "Opus 5.5 (bedrock)");
+        assert_eq!(rows[0]["description"], "Via Edgee · 200K context");
+        // No window for that provider → the model's.
+        assert_eq!(rows[1]["description"], "Via Edgee · 256K context");
+        assert_eq!(settings["model"], "anthropic/claude-opus-5-5:bedrock");
+    }
+
+    #[test]
+    fn curated_picker_lists_unknown_ids_and_drops_small_windows() {
+        let served = manual(&["anthropic/internal-review", "x/tiny", "moonshotai/kimi-k3"]);
+        let settings = model_picker_settings(&curated_catalog(), &served, false).unwrap();
+        assert_eq!(picker_models(&settings), ["anthropic/internal-review", "moonshotai/kimi-k3"]);
+        let unknown = &settings["modelPicker"]["options"][0];
+        assert_eq!(unknown["label"], "anthropic/internal-review");
+        assert_eq!(unknown["description"], "Via Edgee");
+        assert!(model_picker_settings(&curated_catalog(), &manual(&[]), false).is_none());
+    }
+
+    #[test]
+    fn an_automatic_listing_keeps_the_catalog_picker() {
+        // Not manual → alphabetical catalog rows narrowed to the listing, built-in
+        // rows kept with a Claude login; the listing's order is ignored.
+        let served = auto(&["zai/glm-5", "moonshotai/kimi-k3", "acme/new-model"]);
+        let settings = model_picker_settings(&curated_catalog(), &served, false).unwrap();
+        assert_eq!(picker_models(&settings), ["moonshotai/kimi-k3", "zai/glm-5"]);
+        assert!(settings["modelPicker"].get("replaceBuiltInOptions").is_none());
+        assert!(settings.get("model").is_none());
+    }
+
+    #[test]
+    fn empty_curated_picker_blocks_launch_regardless_of_login() {
+        let catalog = curated_catalog();
+        for skip_login in [false, true] {
+            for served in [manual(&[]), manual(&["x/tiny"])] {
+                let err = picker_arg_for_listing(&catalog, &served, skip_login).unwrap_err();
+                assert!(err.to_string().contains("curated Claude Code list"));
+            }
+            assert!(picker_arg_for_listing(&catalog, &auto(&[]), skip_login)
+                .unwrap()
+                .is_none());
+        }
+    }
+
     #[test]
     fn model_picker_lists_org_models_except_inactive_and_app_only() {
         let available = [
@@ -550,10 +767,10 @@ mod tests {
             model(r#"{"model_id":"composer-2","author_id":"cursor","active":true,"providers":{"cursor":{"context_max_size":256000}}}"#),
             model(r#"{"model_id":"old","author_id":"acme","active":false,"providers":{"acme":{"context_max_size":256000}}}"#),
         ];
-        let settings = model_picker_settings(&available, &[], false).unwrap();
+        let settings = model_picker_settings(&available, &util::GatewayModels::default(), false).unwrap();
         assert_eq!(
             picker_models(&settings),
-            ["claude-opus-5-5", "moonshotai/kimi-k3"]
+            ["anthropic/claude-opus-5-5", "moonshotai/kimi-k3"]
         );
         let row = &settings["modelPicker"]["options"][1];
         assert_eq!(row["label"], "Kimi K3");
@@ -562,12 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_answered_listing_adds_nothing() {
+        // BYOK only with no covering credential: the gateway serves nothing, so the
+        // picker must not fall back to the whole catalog.
+        assert!(model_picker_settings(&curated_catalog(), &auto(&[]), false).is_none());
+    }
+
+    #[test]
+    fn non_text_models_are_left_out() {
+        let available = [
+            model(r#"{"model_id":"kimi-k3","author_id":"moonshotai","active":true,"providers":{"moonshotai":{"context_max_size":256000}}}"#),
+            model(r#"{"model_id":"text-embedding-3-large","author_id":"openai","active":true,"output_modalities":["embedding"],"providers":{"openai":{"context_max_size":256000}}}"#),
+        ];
+        let settings =
+            model_picker_settings(&available, &util::GatewayModels::default(), true).unwrap();
+        assert_eq!(picker_models(&settings), ["moonshotai/kimi-k3"]);
+    }
+
+    #[test]
     fn model_picker_is_narrowed_to_the_key_listing() {
         let available = [
             model(r#"{"model_id":"a","author_id":"x","active":true,"providers":{"x":{}}}"#),
             model(r#"{"model_id":"b","author_id":"x","active":true,"providers":{"x":{}}}"#),
         ];
-        let settings = model_picker_settings(&available, &["x/b".to_string()], false).unwrap();
+        let settings = model_picker_settings(&available, &auto(&["x/b"]), false).unwrap();
         assert_eq!(picker_models(&settings), ["x/b"]);
     }
 
@@ -578,14 +813,14 @@ mod tests {
             model(r#"{"model_id":"small","author_id":"x","active":true,"providers":{"x":{"context_max_size":128000}}}"#),
             model(r#"{"model_id":"tiny","author_id":"x","active":true,"providers":{"x":{"context_max_size":32000}}}"#),
         ];
-        let settings = model_picker_settings(&available, &[], false).unwrap();
+        let settings = model_picker_settings(&available, &util::GatewayModels::default(), false).unwrap();
         assert_eq!(picker_models(&settings), ["x/big[1m]", "x/small"]);
         assert_eq!(settings["modelSettings"]["x/small"]["autoCompactWindow"], 128000);
     }
 
     #[test]
     fn model_picker_is_omitted_when_nothing_to_add() {
-        assert!(model_picker_settings(&[], &[], false).is_none());
+        assert!(model_picker_settings(&[], &util::GatewayModels::default(), false).is_none());
     }
 
     #[test]
@@ -594,7 +829,7 @@ mod tests {
             model(r#"{"model_id":"claude-opus-5-5","author_id":"anthropic","active":true,"providers":{"anthropic":{"context_max_size":200000}}}"#),
             model(r#"{"model_id":"kimi-k3","author_id":"moonshotai","display_name":"Kimi K3","active":true,"providers":{"moonshotai":{"context_max_size":256000}}}"#),
         ];
-        let settings = model_picker_settings(&available, &[], true).unwrap();
+        let settings = model_picker_settings(&available, &util::GatewayModels::default(), true).unwrap();
         assert_eq!(
             picker_models(&settings),
             ["anthropic/claude-opus-5-5", "moonshotai/kimi-k3"]
@@ -602,7 +837,7 @@ mod tests {
         assert_eq!(settings["modelPicker"]["replaceBuiltInOptions"], true);
         assert_eq!(settings["model"], "anthropic/claude-opus-5-5");
 
-        let with_login = model_picker_settings(&available, &[], false).unwrap();
+        let with_login = model_picker_settings(&available, &util::GatewayModels::default(), false).unwrap();
         assert!(with_login["modelPicker"].get("replaceBuiltInOptions").is_none());
         assert!(with_login.get("model").is_none());
     }

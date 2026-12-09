@@ -263,6 +263,32 @@ for the Responses passthrough to fire; a case-sensitive `starts_with("codex")` s
 every desktop request down the keyed pipeline, which authenticates from
 `Authorization` — the app's ChatGPT OAuth JWT — and 401'd.
 
+## `claude` — the `/model` picker
+
+Launch adds the org's models to Claude Code's `/model` picker through a per-launch
+`--settings=<file>` carrying `modelPicker` (skipped when the user passes `--settings`). The ids
+come from the gateway's `GET /v1/models?agent=claude`, metadata (display name, context window)
+from the console catalog.
+Deploy the gateway's canonical-ID translation before updating the CLI: older gateways
+forward a qualified Anthropic ID unchanged to the user's subscription.
+
+- **Automatic list** (no `edgee_selection` in the response, or an older gateway that ignores
+  `?agent=`): one row per org-enabled catalog model the key's listing serves, alphabetical. 1M+
+  windows get `[1m]`, sub-200K windows an `autoCompactWindow`, sub-100K models are left out.
+  Without a Claude login, Claude Code's built-in rows are replaced and the first row is the
+  default. With or without a login, picker rows send the gateway's canonical `author/model`
+  ID; only the gateway translates it to an Anthropic-native ID for subscription requests.
+- **Curated list** (org setting `claude_models`; the response carries
+  `"edgee_selection": "manual"`): rows are exactly the served ids, in the admin's order, with
+  `replaceBuiltInOptions: true` and the first row as `model` (the default), login or not. A
+  provider-pinned id (`author/model:provider`) takes its metadata from the bare `author/model`
+  (and that provider's own window when declared) but stays pinned as the row's model, never
+  shortened to a bare Claude id. An id the catalog doesn't know still gets a row (label = id,
+  "Via Edgee"). The curated list stands even if the catalog fetch fails.
+  If the gateway returns an empty curated list, or Claude Code cannot use any of its
+  models, launch stops rather than falling back to built-in rows. Ask an organization
+  admin to add a compatible model the key can use or switch the list to automatic.
+
 ## `opencode` — Edgee provider or existing subscription
 
 `edgee launch opencode` adds Edgee as a provider in a temporary merged config.
@@ -539,6 +565,15 @@ Load-bearing details:
   and run at agy's conservative defaults. The default is `EDGEE_AGY_MODEL`, else
   `google/gemini-3.1-pro-preview` when the gateway lists it, else its first `google/` model; agy
   sees it as `gemini-3.1-pro`, and the OpenAI wire sends the canonical id.
+- **An org can curate the list** (org setting `antigravity_models`). Launch asks the gateway for
+  `GET /v1/models?agent=antigravity`; a curated response carries `"edgee_selection": "manual"`
+  and its `data` is exactly the admin's ids, in order (possibly provider-pinned
+  `author/model:provider`). That list is passed as served (still minus app-subscription-only
+  models, then through the same bare-id mapping): no `google/gemini-3.1-pro-preview` injection,
+  and the default is `EDGEE_AGY_MODEL` when the list contains it, else the admin's first model.
+  If no usable curated models remain, launch stops even when `EDGEE_AGY_MODEL` is set.
+  Ask an organization admin to add a model the key can use or switch the list to automatic.
+  Without the field (automatic list, or a gateway that ignores `?agent=`) the rules above apply.
 - **`EDGEE_AGY_WIRE=openai` is the escape hatch.** It restores the old OpenAI wire
   (`POST /v1/chat/completions`, prefixed ids). Any other value means `genai`.
 - **`agy acp` is supported** (Zed, JetBrains) on agy 1.3.0 or newer and the `genai` wire; it reads
@@ -612,7 +647,8 @@ Load-bearing details:
 ### `agy-desktop`: Edgee models in the desktop app
 
 `edgee launch agy-desktop` starts Antigravity 2.15+ in [enterprise gateway mode](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/connect-enterprise-gateway).
-It fetches the same model list as `edgee launch agy` and passes it, the gateway URL, the
+It fetches the same model list as `edgee launch agy` (including an org-curated
+`antigravity_models` list, same order and default) and passes it, the gateway URL, the
 Antigravity key and session headers in the child environment. It does not modify desktop
 settings or start a proxy. Quit the app completely before switching modes: an existing
 process keeps the environment it started with.
