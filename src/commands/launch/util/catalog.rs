@@ -68,6 +68,33 @@ pub async fn fetch_model_catalog(creds: &crate::config::Credentials) -> ModelCat
 struct GatewayModelList {
     #[serde(default)]
     data: Vec<GatewayModelEntry>,
+    /// `"manual"` when the org curated this agent's list (`?agent=` listing).
+    /// Absent on automatic lists and on gateways that predate curation.
+    #[serde(default)]
+    edgee_selection: Option<String>,
+}
+
+/// A gateway `/v1/models?agent=<agent>` listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewayModels {
+    /// Served model ids, in the gateway's order. In a manual list an id may be
+    /// provider-pinned (`author/model:provider`).
+    pub ids: Vec<String>,
+    /// The org curated this list: show exactly `ids`, in order, first = default.
+    pub manual: bool,
+    /// The gateway answered. An empty answered listing means the key can use no
+    /// model (BYOK only without a covering credential), not "unknown".
+    pub fetched: bool,
+}
+
+impl From<GatewayModelList> for GatewayModels {
+    fn from(list: GatewayModelList) -> Self {
+        Self {
+            manual: list.edgee_selection.as_deref() == Some("manual"),
+            fetched: true,
+            ids: list.data.into_iter().map(|m| m.id).collect(),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -87,22 +114,41 @@ struct GatewayModelEntry {
 /// be rejected for. Returns an empty vec on any failure so launch falls back to
 /// a provider with no explicit model list.
 pub async fn fetch_gateway_models(gateway_url: &str, api_key: &str) -> Vec<String> {
-    let url = format!("{}/v1/models", gateway_url);
-    let client = match reqwest::Client::builder()
+    fetch_listing(&format!("{}/v1/models", gateway_url), api_key)
+        .await
+        .map(|list| GatewayModels::from(list).ids)
+        .unwrap_or_default()
+}
+
+/// [`fetch_gateway_models`] for an agent whose org may curate its model picker
+/// (`claude`, `antigravity`).
+///
+/// `?agent=` makes the gateway serve the org's curated list for that agent,
+/// marked `"edgee_selection": "manual"`; without one it serves the same listing
+/// as [`fetch_gateway_models`]. Gateways that predate curation ignore the
+/// parameter, so the result then reads as automatic. Empty and automatic on any
+/// failure.
+pub async fn fetch_gateway_models_for(
+    gateway_url: &str,
+    api_key: &str,
+    agent: &str,
+) -> GatewayModels {
+    fetch_listing(&format!("{}/v1/models?agent={agent}", gateway_url), api_key)
+        .await
+        .map(GatewayModels::from)
+        .unwrap_or_default()
+}
+
+async fn fetch_listing(url: &str, api_key: &str) -> Option<GatewayModelList> {
+    let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    let resp = match client.get(&url).header("x-api-key", api_key).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
-    };
-    match resp.json::<GatewayModelList>().await {
-        Ok(list) => list.data.into_iter().map(|m| m.id).collect(),
-        Err(_) => Vec::new(),
+        .ok()?;
+    let resp = client.get(url).header("x-api-key", api_key).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
+    resp.json::<GatewayModelList>().await.ok()
 }
 
 /// Drops models reachable only through a coding-app subscription (Cursor, GitHub
@@ -144,6 +190,32 @@ mod tests {
 
     fn ids(models: &[&str]) -> Vec<String> {
         models.iter().map(|m| m.to_string()).collect()
+    }
+
+    fn listing(body: &str) -> GatewayModels {
+        serde_json::from_str::<GatewayModelList>(body).unwrap().into()
+    }
+
+    #[test]
+    fn a_curated_listing_is_manual_and_keeps_its_order() {
+        let list = listing(
+            r#"{"object":"list","edgee_selection":"manual","data":[{"id":"z/b"},{"id":"anthropic/claude-opus-5:bedrock"},{"id":"a/a"}]}"#,
+        );
+        assert!(list.manual);
+        assert_eq!(list.ids, ids(&["z/b", "anthropic/claude-opus-5:bedrock", "a/a"]));
+    }
+
+    #[test]
+    fn a_listing_without_the_selection_field_is_automatic() {
+        // Automatic lists and gateways that ignore `?agent=` omit the field.
+        let list = listing(r#"{"object":"list","data":[{"id":"a/a"}]}"#);
+        assert!(!list.manual);
+        assert_eq!(list.ids, ids(&["a/a"]));
+        assert!(!listing(r#"{"edgee_selection":"auto","data":[]}"#).manual);
+        // An answered empty listing differs from a failed fetch (the default).
+        let empty = listing("{}");
+        assert!(empty.fetched && empty.ids.is_empty() && !empty.manual);
+        assert!(!GatewayModels::default().fetched);
     }
 
     #[test]

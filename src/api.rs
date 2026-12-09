@@ -396,6 +396,10 @@ pub struct GatewayModel {
     /// Input content types accepted by the model.
     #[serde(default)]
     pub input_modalities: Vec<String>,
+    /// What the model produces: `["text"]` for chat models, `["embedding"]` or
+    /// `["image"]` for models no coding agent can talk to. Empty = text.
+    #[serde(default)]
+    pub output_modalities: Vec<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
     /// Provider name → that provider's config for this model.
@@ -431,6 +435,12 @@ impl GatewayModel {
     /// unreachable as a fallback/reroute target, so agent model lists hide it.
     pub fn app_subscription_only(&self) -> bool {
         !self.providers.is_empty() && self.providers.keys().all(|p| is_app_provider(p))
+    }
+
+    /// Whether the model answers in text, so a coding agent can use it: not an
+    /// embedding or image-only model.
+    pub fn produces_text(&self) -> bool {
+        self.output_modalities.is_empty() || self.output_modalities.iter().any(|m| m == "text")
     }
 
     /// `<author_id>/<model_id>` — the id used by the gateway's OpenAI-style
