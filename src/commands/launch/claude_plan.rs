@@ -3,15 +3,18 @@
 //!
 //! Claude Code keeps the plan of its login in `oauthAccount` of its config file
 //! (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`). At `edgee launch claude` on a
-//! plan connection, this reads that file and reports the plan fields, plus the whole
-//! `oauthAccount` object (which holds the account's email and name, never a token), to the
-//! member's Edgee organization. No request goes to Anthropic. The file's shape is Claude Code's
+//! plan connection, this reads that file and reports the plan fields, plus the rest of
+//! `oauthAccount` minus the person's email and name, to the member's Edgee organization.
+//! It never holds a token, and no request goes to Anthropic. The file's shape is Claude Code's
 //! own and can change, so everything here is best-effort and silent: a missing or unreadable
 //! field means no report, never a delay or a message. Opt out with `EDGEE_NO_CLAUDE_PLAN=1`.
 
 use std::path::PathBuf;
 
 use serde::Serialize;
+
+/// `oauthAccount` keys that identify the person rather than the plan: never sent.
+const PERSONAL_FIELDS: [&str; 3] = ["emailAddress", "fullName", "displayName"];
 
 /// Fields longer than this are not Claude identifiers; the API refuses them too.
 const MAX_FIELD_LEN: usize = 128;
@@ -30,7 +33,8 @@ pub struct ClaudePlan {
     pub billing_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_extra_usage_enabled: Option<bool>,
-    /// Claude Code's `oauthAccount` verbatim, for fields the typed ones do not cover yet.
+    /// Claude Code's `oauthAccount` without [`PERSONAL_FIELDS`], for fields the typed ones
+    /// do not cover yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_account: Option<serde_json::Value>,
 }
@@ -86,7 +90,13 @@ pub(crate) fn plan_from_config(config: &serde_json::Value) -> Option<ClaudePlan>
         has_extra_usage_enabled: account
             .get("hasExtraUsageEnabled")
             .and_then(serde_json::Value::as_bool),
-        oauth_account: account.is_object().then(|| account.clone()),
+        oauth_account: account.as_object().map(|fields| {
+            let mut fields = fields.clone();
+            for key in PERSONAL_FIELDS {
+                fields.remove(key);
+            }
+            serde_json::Value::Object(fields)
+        }),
     })
 }
 
@@ -105,13 +115,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_reads_typed_fields_and_keeps_the_whole_account() {
+    fn plan_reads_typed_fields_and_keeps_the_account_without_personal_fields() {
         let config = serde_json::json!({
             "numStartups": 12,
             "oauthAccount": {
                 "accountUuid": "8f89fc9d-0c30-494b-8515-52ff19e39fdb",
                 "emailAddress": "someone@example.com",
                 "fullName": "Someone",
+                "displayName": "Some",
                 "organizationName": "someone@example.com's Organization",
                 "organizationUuid": "138b2c2e-8da8-4fe5-8e14-ad8c6fb2bd0f",
                 "organizationType": "claude_max",
@@ -123,7 +134,12 @@ mod tests {
             },
         });
         let plan = plan_from_config(&config).unwrap();
-        assert_eq!(plan.oauth_account.as_ref(), config.get("oauthAccount"));
+        let sent = plan.oauth_account.as_ref().unwrap();
+        assert_eq!(sent["organizationRateLimitTier"], "default_claude_max_5x");
+        assert_eq!(sent["accountUuid"], "8f89fc9d-0c30-494b-8515-52ff19e39fdb");
+        for key in PERSONAL_FIELDS {
+            assert!(sent.get(key).is_none(), "{key} was sent");
+        }
         assert_eq!(
             ClaudePlan {
                 oauth_account: None,
