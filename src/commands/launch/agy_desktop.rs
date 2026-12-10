@@ -48,6 +48,10 @@ pub(super) async fn run_app(
     creds: &crate::config::Profile,
     session_id: &str,
 ) -> Result<()> {
+    if super::preview::enabled() {
+        super::preview::note("Edgee MCP tools are not registered for the desktop app.");
+        super::preview::emit(&cmd);
+    }
     eprintln!("Launching Antigravity with Edgee models on your Edgee key. For your Google plan, use `edgee relay agy-desktop`.");
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)

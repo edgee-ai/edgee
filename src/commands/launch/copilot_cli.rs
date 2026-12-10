@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use super::preview;
 use crate::commands::relay::AgentExtras;
 use crate::commands::statusline::copilot as statusline;
 use crate::commands::util::plugins;
@@ -78,18 +79,30 @@ pub(crate) async fn prepare(
 
     let mut session_dir = None;
     if wants_mcp && !mcp_disabled {
-        let dir = tempfile::Builder::new()
-            .prefix("edgee-copilot-")
-            .tempdir()
-            .context("creating the Copilot session directory")?;
+        // Preview creates no directory: the files are only recorded, under a
+        // stand-in for the random temp dir name.
+        let (dir_path, dir) = if preview::enabled() {
+            let path = std::env::temp_dir().join("edgee-copilot-XXXXXX");
+            preview::note(format!(
+                "{} stands for a temp directory created for the launch and removed when Copilot exits.",
+                path.display()
+            ));
+            (path, None)
+        } else {
+            let dir = tempfile::Builder::new()
+                .prefix("edgee-copilot-")
+                .tempdir()
+                .context("creating the Copilot session directory")?;
+            (dir.path().to_path_buf(), Some(dir))
+        };
         let token = creds.user_token.as_deref().unwrap_or("");
-        let mcp_config = write_mcp_config(dir.path(), token, session_id)?;
+        let mcp_config = write_mcp_config(&dir_path, token, session_id)?;
         let instructions = super::mcp::session_instructions(
             session_id,
             crate::git::detect_origin().as_deref(),
             &super::mcp::session_url(&creds, session_id)?,
         );
-        let instructions_dir = write_instructions(dir.path(), &instructions)?;
+        let instructions_dir = write_instructions(&dir_path, &instructions)?;
 
         extras.args.extend(mcp_injection_args(&mcp_config));
         extras.env.push((
@@ -99,7 +112,7 @@ pub(crate) async fn prepare(
                 &instructions_dir,
             ),
         ));
-        session_dir = Some(dir);
+        session_dir = dir;
     }
 
     // Org plugins. `--plugin-dir` loads a bundle for this session only, so
@@ -141,8 +154,11 @@ fn mcp_config(token: &str, launch_id: &str) -> serde_json::Value {
 
 fn write_mcp_config(dir: &Path, token: &str, launch_id: &str) -> Result<PathBuf> {
     let path = dir.join("mcp.json");
-    std::fs::write(&path, serde_json::to_string_pretty(&mcp_config(token, launch_id))?)
-        .with_context(|| format!("writing {}", path.display()))?;
+    preview::write_file(
+        &path,
+        serde_json::to_string_pretty(&mcp_config(token, launch_id))?,
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
@@ -153,11 +169,16 @@ fn write_mcp_config(dir: &Path, token: &str, launch_id: &str) -> Result<PathBuf>
 fn write_instructions(dir: &Path, instructions: &str) -> Result<PathBuf> {
     let root = dir.join("instructions");
     let file_dir = root.join(".github").join("instructions");
-    std::fs::create_dir_all(&file_dir)
-        .with_context(|| format!("creating {}", file_dir.display()))?;
+    if !preview::enabled() {
+        std::fs::create_dir_all(&file_dir)
+            .with_context(|| format!("creating {}", file_dir.display()))?;
+    }
     let path = file_dir.join("edgee-session.instructions.md");
-    std::fs::write(&path, format!("---\napplyTo: \"**\"\n---\n\n{instructions}\n"))
-        .with_context(|| format!("writing {}", path.display()))?;
+    preview::write_file(
+        &path,
+        format!("---\napplyTo: \"**\"\n---\n\n{instructions}\n"),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(root)
 }
 

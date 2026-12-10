@@ -90,6 +90,10 @@ Entry point: `src/main.rs`. Subcommands declared in `src/commands/mod.rs`:
   `$CODEX_HOME/config.toml` instead of relaying. Naming rules:
   [`src/commands/launch/README.md`](src/commands/launch/README.md) — **read it before adding a
   target**. Implementation per target under `src/commands/launch/`.
+- `edgee print-config [--copy] <harness>` — prints what `edgee launch <harness>` would inject
+  (command, env, generated files, relay wiring) and exits without side effects; every launch
+  target must keep supporting it (`src/commands/launch/preview.rs`, launch README section
+  `edgee print-config`).
 - `edgee auth {login|status|list|switch}` — OAuth-style flow against the Edgee console. See
   `src/api.rs` and `src/commands/auth/`.
 - `edgee settings [claude|claude_desktop|codebuddy|codex|codex_desktop|opencode|crush|cursor|copilot]`

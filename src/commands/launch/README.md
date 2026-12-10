@@ -773,12 +773,33 @@ and placed before the user's args. Verified against Copilot CLI 1.0.90:
 6. If relay: accept only the canonical name from launch; put legacy spellings in
    `relay::canonicalize_target` as aliases, not as new public targets. Never
    alias a reserved bare CLI name to an app surface.
-7. Update the root `README.md` supported-setups table.
-8. `edgee alias` covers both CLI and apps under one command:
+7. Support `edgee print-config <target>` (see below): route every
+   file the launch writes through `preview::write_file`, skip edits to the
+   agent's own config in preview, and call `preview::emit(&cmd)` (or
+   `emit_tokio`) right before spawning. Relay targets get this for free.
+8. Update the root `README.md` supported-setups table.
+9. `edgee alias` covers both CLI and apps under one command:
    - CLI → PATH shims / shell aliases
    - Apps → desktop wrappers (macOS `.app`, Linux `.desktop`, Windows `.lnk`),
      **only if the host app is already installed**
    Register new app targets in `commands/alias/desktop.rs` (`AppSpec` + detection).
+
+## `edgee print-config`: what a launch injects, without launching
+
+`edgee print-config <target>` takes the same targets and agent args as
+`edgee launch`, runs the target's launch code with preview mode on and prints the command, the env
+it sets or removes, every file it would write and notes on the rest, then exits
+without starting anything. It is a local debugging aid: keys and tokens print
+in full, as the agent receives them. `--copy` also puts the printout on the
+clipboard. Lives in [`preview.rs`](preview.rs).
+
+The preview must leave no trace. Shared code already enforces it: credentials
+are never written, login/org/MCP prompts and key creation bail or are skipped,
+the session id is the placeholder `<session-id>`, plugins are not synced, and
+the relay creates, trusts and binds nothing (`<port>` stands for the proxy port).
+A target's own side effects (its config edits, installs, temp files, backups)
+are its job to gate on `preview::enabled()`. A target the user never launched
+has no Edgee key yet, so its preview stops and says to launch it once.
 
 ## Anti-patterns
 

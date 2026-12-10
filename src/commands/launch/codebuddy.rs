@@ -90,6 +90,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     cmd.args(&opts.args);
 
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
+
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!(

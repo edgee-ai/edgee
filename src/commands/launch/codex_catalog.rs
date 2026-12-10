@@ -171,13 +171,61 @@ fn is_codex_catalog(body: &[u8]) -> bool {
 }
 
 fn write_catalog_file(body: &[u8]) -> Result<PathBuf> {
-    write_catalog_file_in(&crate::config::global_data_dir().join("codex"), body)
+    let dir = crate::config::global_data_dir().join("codex");
+    if super::preview::enabled() {
+        // The catalog is too long to print usefully; say what the file holds.
+        let path = catalog_path_in(&dir, body);
+        super::preview::note(format!(
+            "{} would hold the Edgee model catalog fetched from the gateway ({}).",
+            path.display(),
+            describe_catalog(body)
+        ));
+        return Ok(path);
+    }
+    write_catalog_file_in(&dir, body)
+}
+
+/// Content-addressed: identical catalogs share one file.
+fn catalog_path_in(dir: &Path, body: &[u8]) -> PathBuf {
+    dir.join(format!("model_catalog.{:x}.json", Sha256::digest(body)))
+}
+
+/// `3 models: a/b, c/d, e/f`, capped so a large catalog stays one readable line.
+fn describe_catalog(body: &[u8]) -> String {
+    const SHOWN: usize = 5;
+    let slugs: Vec<String> = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("models")?.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            m.get("slug")
+                .and_then(|s| s.as_str())
+                .unwrap_or("?")
+                .to_string()
+        })
+        .collect();
+    let plural = if slugs.len() == 1 { "" } else { "s" };
+    let mut text = format!(
+        "{} model{plural}: {}",
+        slugs.len(),
+        slugs
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if slugs.len() > SHOWN {
+        text.push_str(&format!(", … {} more", slugs.len() - SHOWN));
+    }
+    text
 }
 
 /// Address catalogs by their contents so overlapping launches cannot change what
 /// another session loads. Keep them available after launch for later Codex reads.
 fn write_catalog_file_in(dir: &Path, body: &[u8]) -> Result<PathBuf> {
-    let path = dir.join(format!("model_catalog.{:x}.json", Sha256::digest(body)));
+    let path = catalog_path_in(dir, body);
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     // Unique staging files also isolate concurrent writers in the same process.
     let mut tmp = tempfile::NamedTempFile::new_in(dir).context("creating catalog temp file")?;
@@ -226,6 +274,19 @@ mod tests {
         assert!(!is_codex_catalog(br#"{"models":[]}"#));
         assert!(!is_codex_catalog(br#"{"object":"list","data":[{"id":"a/b"}]}"#));
         assert!(!is_codex_catalog(b"not json"));
+    }
+
+    #[test]
+    fn catalog_description_counts_and_caps_slugs() {
+        assert_eq!(
+            describe_catalog(br#"{"models":[{"slug":"a/b"}]}"#),
+            "1 model: a/b"
+        );
+        let many = br#"{"models":[{"slug":"m1"},{"slug":"m2"},{"slug":"m3"},{"slug":"m4"},{"slug":"m5"},{"slug":"m6"},{"slug":"m7"}]}"#;
+        assert_eq!(
+            describe_catalog(many),
+            "7 models: m1, m2, m3, m4, m5, … 2 more"
+        );
     }
 
     #[test]

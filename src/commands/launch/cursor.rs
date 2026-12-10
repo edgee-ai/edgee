@@ -10,11 +10,11 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 use console::style;
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::util;
+use super::{preview, util};
 
 const APPLICATION_USER_KEY: &str =
     "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
@@ -33,7 +33,11 @@ struct Backup {
 }
 
 pub async fn run(_opts: Options) -> Result<()> {
-    ensure_cursor_stopped()?;
+    if !preview::enabled() {
+        ensure_cursor_stopped()?;
+    } else if cursor_is_running() {
+        preview::note("Cursor is running: a real launch stops here until you quit it.");
+    }
 
     let mut creds = crate::config::read()?;
     if creds.user_token.as_deref().unwrap_or("").is_empty() {
@@ -60,6 +64,12 @@ pub async fn run(_opts: Options) -> Result<()> {
     let models = util::without_app_subscription_models(models, &catalog);
 
     let db_path = cursor_state_db_path()?;
+    if preview::enabled() {
+        if creds.cursor.is_some() {
+            preview::note("The profile's Cursor connection mode is set to \"api\".");
+        }
+        return preview_provider(&db_path, &gateway_url, api_key, &models, &catalog);
+    }
     configure_provider(&db_path, &gateway_url, api_key, &models, &catalog)?;
     if let Some(cursor) = creds.cursor.as_mut() {
         cursor.connection = Some("api".into());
@@ -79,22 +89,148 @@ pub async fn run(_opts: Options) -> Result<()> {
     // Provider settings persist in Cursor's database, so this launcher can
     // hand off immediately. Only `edgee relay cursor` needs `--wait` to keep
     // its foreground proxy alive for the editor session.
-    let status = Command::new(util::resolve_binary("cursor"))
-        .status()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                anyhow::anyhow!(
-                    "Cursor is not on PATH. In Cursor, run: Command Palette → Install 'cursor' command"
-                )
-            } else {
-                anyhow::anyhow!(e)
-            }
-        })?;
+    let status = cursor_command().status().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "Cursor is not on PATH. In Cursor, run: Command Palette → Install 'cursor' command"
+            )
+        } else {
+            anyhow::anyhow!(e)
+        }
+    })?;
 
     if status.code().is_some_and(|code| code != 0) {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
+}
+
+fn cursor_command() -> Command {
+    Command::new(util::resolve_binary("cursor"))
+}
+
+/// `edgee print-config`: what [`configure_provider`] would write, read from the
+/// current database without changing it, then the command that opens Cursor.
+fn preview_provider(
+    db_path: &Path,
+    gateway_url: &str,
+    api_key: &str,
+    models: &[String],
+    catalog: &util::ModelCatalog,
+) -> Result<()> {
+    if !db_path.is_file() {
+        anyhow::bail!(
+            "Cursor settings database not found at {}. Open Cursor once, quit it, then retry.",
+            db_path.display()
+        );
+    }
+    // `immutable` takes no lock and leaves the `-shm`/`-wal` files alone; a
+    // plain read-only open still writes to them.
+    let uri = reqwest::Url::from_file_path(db_path)
+        .map_err(|()| anyhow::anyhow!("invalid Cursor settings path {}", db_path.display()))?;
+    let connection = Connection::open_with_flags(
+        format!("{uri}?immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening Cursor settings at {}", db_path.display()))?;
+    let application_user: Option<String> = connection
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?1",
+            [APPLICATION_USER_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    drop(connection);
+
+    let blob = provider_blob(application_user.as_deref(), gateway_url, models, catalog)?;
+    preview::write_file(db_path, preview_rows(&blob, api_key, models, catalog)?)?;
+
+    let backup_file = backup_path();
+    if !backup_file.exists() {
+        preview::note(format!(
+            "Before the first change, the previous Cursor provider rows are saved to {} so `edgee relay cursor` can restore them.",
+            backup_file.display()
+        ));
+    }
+    preview::note("Cursor's settings database is edited in place: only the fields shown change, everything else in it is kept.");
+    preview::emit(&cursor_command())
+}
+
+/// The rows [`configure_provider`] writes, for the printout. The application
+/// settings value is large and holds Cursor's own credentials, so only what
+/// Edgee changes in it is shown, model lists condensed.
+fn preview_rows(
+    blob: &Value,
+    api_key: &str,
+    models: &[String],
+    catalog: &util::ModelCatalog,
+) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut fields = serde_json::Map::new();
+    for key in ["openAIBaseUrl", "useOpenAIKey"] {
+        if let Some(value) = blob.get(key) {
+            fields.insert(key.into(), value.clone());
+        }
+    }
+    let mut out = format!(
+        "ItemTable \"{APPLICATION_USER_KEY}\" (JSON; only these changes, the rest is kept):\n{}\n",
+        serde_json::to_string_pretty(&Value::Object(fields))?
+    );
+
+    let _ = writeln!(
+        out,
+        "aiSettings.userAddedModels and aiSettings.modelOverrideEnabled: add each of these {} models that is not listed yet:",
+        models.len()
+    );
+    wrap_list(&mut out, models.iter().map(String::as_str));
+
+    let reasoning: Vec<(&str, &[String])> = models
+        .iter()
+        .filter_map(|id| {
+            catalog
+                .get(id)
+                .map(|metadata| metadata.reasoning_efforts.as_slice())
+                .filter(|efforts| !efforts.is_empty())
+                .map(|efforts| (id.as_str(), efforts))
+        })
+        .collect();
+    if !reasoning.is_empty() {
+        let _ = writeln!(
+            out,
+            "availableDefaultModels2: picker entry (created if missing) with a \"Reasoning\" parameter and one variant per effort, for {} models:",
+            reasoning.len()
+        );
+        for (id, efforts) in reasoning {
+            let _ = writeln!(out, "  {id}: {}", efforts.join(", "));
+        }
+    }
+
+    let _ = write!(
+        out,
+        "\nItemTable \"{OPENAI_KEY}\":\n{api_key}\n\nItemTable \"{OPENAI_SECRET_KEY}\": deleted, so Cursor imports and encrypts the key above at startup.\n"
+    );
+    Ok(out)
+}
+
+/// Comma-separated, wrapped at about 100 columns, indented by two.
+fn wrap_list<'a>(out: &mut String, items: impl Iterator<Item = &'a str>) {
+    let mut line = String::new();
+    for item in items {
+        if !line.is_empty() && line.len() + item.len() + 2 > 100 {
+            out.push_str(&format!("  {line},\n"));
+            line.clear();
+        }
+        if !line.is_empty() {
+            line.push_str(", ");
+        }
+        line.push_str(item);
+    }
+    if !line.is_empty() {
+        out.push_str(&format!("  {line}\n"));
+    }
 }
 
 /// Restore provider state saved by [`run`] before starting the Plan relay.
@@ -161,18 +297,7 @@ fn configure_provider(
         )?;
     }
 
-    let mut blob = application_user
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .context("parsing Cursor application settings")?
-        .unwrap_or_else(|| serde_json::json!({}));
-    configure_blob(
-        &mut blob,
-        &format!("{}/v1", gateway_url.trim_end_matches('/')),
-        models,
-        catalog,
-    );
+    let blob = provider_blob(application_user.as_deref(), gateway_url, models, catalog)?;
 
     set_value(
         &transaction,
@@ -186,6 +311,27 @@ fn configure_provider(
     set_value(&transaction, OPENAI_KEY, api_key)?;
     transaction.commit()?;
     Ok(())
+}
+
+/// The application settings value with Edgee configured as the provider.
+fn provider_blob(
+    application_user: Option<&str>,
+    gateway_url: &str,
+    models: &[String],
+    catalog: &util::ModelCatalog,
+) -> Result<Value> {
+    let mut blob = application_user
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parsing Cursor application settings")?
+        .unwrap_or_else(|| serde_json::json!({}));
+    configure_blob(
+        &mut blob,
+        &format!("{}/v1", gateway_url.trim_end_matches('/')),
+        models,
+        catalog,
+    );
+    Ok(blob)
 }
 
 fn configure_blob(
@@ -357,12 +503,8 @@ fn merge_models(ai: &mut serde_json::Map<String, Value>, key: &str, models: &[St
 }
 
 fn restore_backup(backup: &Backup) -> Result<()> {
-    let mut connection = Connection::open(&backup.db_path).with_context(|| {
-        format!(
-            "opening Cursor settings at {}",
-            backup.db_path.display()
-        )
-    })?;
+    let mut connection = Connection::open(&backup.db_path)
+        .with_context(|| format!("opening Cursor settings at {}", backup.db_path.display()))?;
     let transaction = connection.transaction()?;
     restore_value(
         &transaction,
@@ -381,7 +523,9 @@ fn restore_backup(backup: &Backup) -> Result<()> {
 
 fn read_value(transaction: &Transaction<'_>, key: &str) -> Result<Option<String>> {
     transaction
-        .query_row("SELECT value FROM ItemTable WHERE key = ?1", [key], |row| row.get(0))
+        .query_row("SELECT value FROM ItemTable WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
         .optional()
         .map_err(Into::into)
 }
@@ -586,6 +730,49 @@ mod tests {
                 "value": "high"
             }])
         );
+    }
+
+    #[test]
+    fn preview_rows_show_edgee_fields_only() {
+        let blob = provider_blob(
+            Some(r#"{"cursorCreds":{"token":"cursor-secret"},"availableDefaultModels2":[{"name":"cursor-own"}]}"#),
+            "https://api.edgee.ai/",
+            &["openai/gpt-4.1".into()],
+            &util::ModelCatalog::new(),
+        )
+        .unwrap();
+        let catalog: util::ModelCatalog = [(
+            "openai/gpt-4.1".to_string(),
+            util::ModelMetadata {
+                reasoning_efforts: vec!["low".into(), "high".into()],
+                ..Default::default()
+            },
+        )]
+        .into();
+        let rows =
+            preview_rows(&blob, "sk-edgee-key", &["openai/gpt-4.1".into()], &catalog).unwrap();
+
+        assert!(rows.contains(r#""openAIBaseUrl": "https://api.edgee.ai/v1""#));
+        assert!(
+            rows.contains("add each of these 1 models that is not listed yet:\n  openai/gpt-4.1\n")
+        );
+        assert!(rows.contains("for 1 models:\n  openai/gpt-4.1: low, high\n"));
+        assert!(rows.contains("sk-edgee-key"));
+        assert!(rows.contains(&format!("{OPENAI_SECRET_KEY}\": deleted")));
+        assert!(!rows.contains("cursor-secret"));
+        assert!(!rows.contains("cursor-own"));
+    }
+
+    #[test]
+    fn wrap_list_breaks_long_lists() {
+        let ids: Vec<String> = (0..30).map(|i| format!("vendor/model-{i:02}")).collect();
+        let mut out = String::new();
+        wrap_list(&mut out, ids.iter().map(String::as_str));
+        assert!(out.lines().count() > 1);
+        assert!(out
+            .lines()
+            .all(|line| line.len() <= 103 && line.starts_with("  ")));
+        assert_eq!(out.matches("vendor/model-").count(), 30);
     }
 
     #[test]

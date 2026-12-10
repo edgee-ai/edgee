@@ -3,7 +3,7 @@ use anyhow::Result;
 use super::{util, Command};
 
 /// Fail before login, reroute resolution or onboarding can change account settings.
-pub(super) fn check(command: &Command) -> Result<()> {
+pub(crate) fn check(command: &Command) -> Result<()> {
     let (binary, message) = match command {
         Command::Claude(_) => (
             "claude",

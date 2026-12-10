@@ -74,7 +74,7 @@ fn gateway_path_for(path: &str) -> Option<&'static str> {
 /// - `api.anthropic.com` — Claude (incl. Claude Code inside VS Code)
 /// - `api.openai.com` + `chatgpt.com` — Codex
 /// - `cursor.sh` — Cursor Connect-RPC
-const INFERENCE_HOSTS: &[&str] = &[
+pub(super) const INFERENCE_HOSTS: &[&str] = &[
     "api.anthropic.com",
     "api.openai.com",
     "chatgpt.com",

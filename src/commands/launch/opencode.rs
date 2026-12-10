@@ -582,7 +582,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     if let Some(skills) = plugin_report.skills_root.as_ref() {
         let skills = skills.to_string_lossy();
         match version {
-            ConfigVersion::V1 => plugins::config::push_path(&mut config, "skills", "paths", &skills),
+            ConfigVersion::V1 => {
+                plugins::config::push_path(&mut config, "skills", "paths", &skills)
+            }
             ConfigVersion::V2 => push_top_level_path(&mut config, "skills", &skills),
         }
     }
@@ -602,14 +604,16 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             ConfigVersion::V1 => {
                 let path = std::env::temp_dir()
                     .join(format!("edgee-opencode-instructions-{session_id}.md"));
-                std::fs::write(&path, &text)?;
+                super::preview::write_file(&path, &text)?;
                 push_top_level_path(&mut config, "instructions", &path.to_string_lossy());
                 instructions_path = Some(path);
             }
             ConfigVersion::V2 => {
                 let dir = std::env::temp_dir().join(format!("edgee-opencode-session-{session_id}"));
-                std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join("README.md"), &text)?;
+                if !super::preview::enabled() {
+                    std::fs::create_dir_all(&dir)?;
+                }
+                super::preview::write_file(dir.join("README.md"), &text)?;
                 merge_session_reference(&mut config, &dir.to_string_lossy(), &text);
                 instructions_path = Some(dir);
             }
@@ -619,7 +623,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let config_content = serde_json::to_string_pretty(&config)?;
     let config_path =
         std::env::temp_dir().join(format!("edgee-opencode-config-{}.json", session_id));
-    std::fs::write(&config_path, &config_content)?;
+    super::preview::write_file(&config_path, &config_content)?;
 
     // Step 5: launch opencode with the correct env vars
     let mut cmd = std::process::Command::new(&binary);
@@ -630,6 +634,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         ConfigVersion::V1 => cmd.args(&opts.args),
         ConfigVersion::V2 => cmd.args(standalone_args(&opts.args)),
     };
+
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
 
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

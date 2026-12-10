@@ -16,6 +16,8 @@ pub mod codex;
 mod codex_catalog;
 mod codex_config;
 mod preflight;
+pub(crate) mod preview;
+pub(crate) use preflight::check as preflight_check;
 pub mod codex_desktop;
 pub mod copilot_cli;
 pub mod copilot_desktop;
@@ -41,7 +43,7 @@ use console::style;
 use super::util::session_log;
 
 #[derive(Debug, clap::Subcommand)]
-enum Command {
+pub(crate) enum Command {
     /// Claude Code CLI
     #[command(next_help_heading = "CLI agents")]
     Claude(claude::Options),
@@ -121,7 +123,13 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         );
     }
     let reroute = &opts.reroute.resolve().await?;
-    match opts.command {
+    dispatch(opts.command, reroute).await
+}
+
+/// Runs one launch target. `edgee print-config` comes through here too, with
+/// preview mode on, so its printout follows the exact launch code path.
+pub(crate) async fn dispatch(command: Command, reroute: &reroute::Reroute) -> anyhow::Result<()> {
+    match command {
         Command::Claude(o) => claude::run(o, reroute).await,
         Command::CodeBuddy(o) => codebuddy::run(o, reroute).await,
         Command::Codex(o) => codex::run(o, reroute).await,
@@ -144,6 +152,34 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         Command::CopilotVscode(o) => copilot_vscode::run(o, reroute).await,
         Command::ClaudeDesktop(o) => claude_desktop::run(o, reroute).await,
         Command::CodexDesktop(o) => codex_desktop::run(o, reroute).await,
+    }
+}
+
+/// The public `edgee launch` name of a target, as the user types it.
+pub(crate) fn target_name(command: &Command) -> &'static str {
+    match command {
+        Command::Claude(_) => "claude",
+        Command::Codex(_) => "codex",
+        Command::OpenCode(_) => "opencode",
+        Command::CodeBuddy(_) => "codebuddy",
+        Command::Crush(_) => "crush",
+        Command::Pi(_) => "pi",
+        Command::Omp(_) => "omp",
+        Command::Deepseek(_) => "deepseek",
+        Command::Kimi(_) => "kimi",
+        Command::Kilo(_) => "kilo",
+        Command::Agy(_) => "agy",
+        Command::CopilotCli(_) => "copilot-cli",
+        Command::Cursor(_) => "cursor",
+        Command::CopilotVscode(_) => "copilot-vscode",
+        Command::Intellij(_) => "intellij",
+        Command::Phpstorm(_) => "phpstorm",
+        Command::AndroidStudio(_) => "android-studio",
+        Command::CopilotDesktop(_) => "copilot-desktop",
+        Command::AgyDesktop(_) => "agy-desktop",
+        Command::CopilotXcode(_) => "copilot-xcode",
+        Command::ClaudeDesktop(_) => "claude-desktop",
+        Command::CodexDesktop(_) => "codex-desktop",
     }
 }
 

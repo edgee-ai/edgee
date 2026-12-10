@@ -187,6 +187,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     cmd.args(&opts.args);
 
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
+
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!(
@@ -245,10 +249,12 @@ mod tests {
     fn edgee_mcp_args_are_well_formed_toml_overrides() {
         let args = edgee_mcp_args("tok_123", "launch-current");
 
-        assert!(args
+        assert!(args.iter().any(|a| a.starts_with("mcp_servers.edgee.url=")
+            && a.contains(&crate::config::mcp_base_url())));
+        let headers = args
             .iter()
-            .any(|a| a.starts_with("mcp_servers.edgee.url=") && a.contains(&crate::config::mcp_base_url())));
-        let headers = args.iter().find(|arg| arg.starts_with("mcp_servers.edgee.http_headers=")).unwrap();
+            .find(|arg| arg.starts_with("mcp_servers.edgee.http_headers="))
+            .unwrap();
         let parsed: toml::Table = headers.parse().unwrap();
         assert_eq!(parsed["mcp_servers"]["edgee"]["http_headers"]["Authorization"].as_str(), Some("Bearer tok_123"));
         assert_eq!(parsed["mcp_servers"]["edgee"]["http_headers"]["X-Edgee-Launch-Id"].as_str(), Some("launch-current"));

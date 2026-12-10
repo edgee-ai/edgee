@@ -93,10 +93,17 @@ pub(super) fn ensure_fallback(path: &Path) -> Result<()> {
     };
     let updated = with_fallback(&existing)?;
     if updated != existing {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if !super::preview::enabled() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        std::fs::write(path, updated)
+        super::preview::note(format!(
+            "{} gains a [model_providers.{PROVIDER_ID}] fallback so saved Edgee threads still open in bare Codex.",
+            path.display()
+        ));
+        // Under `edgee print-config` this records the full resulting file instead.
+        super::preview::write_file(path, updated)
             .with_context(|| format!("Update {}; check its permissions", path.display()))?;
     }
     Ok(())

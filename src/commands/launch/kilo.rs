@@ -212,7 +212,8 @@ fn with_edgee_mcp(mut content: Value, token: &str, instructions_path: &Path) -> 
 
 fn write_instructions_file(session_id: &str, text: &str) -> Result<PathBuf> {
     let path = std::env::temp_dir().join(format!("edgee-kilo-instructions-{session_id}.md"));
-    std::fs::write(&path, text)?;
+    super::preview::write_file(&path, text)?;
+    super::preview::note(format!("{} is deleted when kilo exits.", path.display()));
     Ok(path)
 }
 
@@ -314,6 +315,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     cmd.env("EDGEE_SESSION_ID", &session_id);
     cmd.env("EDGEE_ORG_SLUG", creds.org_slug.as_deref().unwrap_or_default());
     cmd.args(&opts.args);
+
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
 
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

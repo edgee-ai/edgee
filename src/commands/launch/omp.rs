@@ -247,12 +247,12 @@ fn write_providers(path: &std::path::Path, replacements: &[(&str, Value)]) -> Re
         providers.insert((*key).to_string(), provider.clone());
     }
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|_| !super::preview::enabled()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
     let rendered = serde_yaml::to_string(&config)?;
-    std::fs::write(path, format!("{rendered}\n"))
+    super::preview::write_file(path, format!("{rendered}\n"))
         .with_context(|| format!("Failed to write {}", path.display()))
 }
 
@@ -584,6 +584,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     cmd.args(plugin_args(&plugin_report));
     cmd.args(&opts.args);
     plugins::report_launch(&plugin_report);
+
+    if super::preview::enabled() {
+        super::preview::emit(&cmd);
+    }
 
     let status = cmd.status().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
