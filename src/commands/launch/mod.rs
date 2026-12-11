@@ -289,6 +289,18 @@ pub fn mcp_injection_disabled_with_org(org: Option<&crate::api::Organization>) -
     org.is_some_and(|o| o.mcp_injection_disabled)
 }
 
+/// Whether this launch registers the gateway's `edgee-tools` MCP server, with
+/// the org already fetched (or `None`).
+///
+/// Only when the org was fetched and has MCP tools available, and
+/// `EDGEE_MCP_TOOLS_DISABLED` does not turn it off. Independent of
+/// [`mcp_injection_disabled_with_org`] and the member's `enable_mcp`
+/// preference, which govern the session-tracking `edgee` server only.
+pub fn edgee_tools_enabled_with_org(org: Option<&crate::api::Organization>) -> bool {
+    org.is_some_and(|o| o.mcp_tools_available)
+        && crate::config::mcp_tools_disabled_env_override() != Some(true)
+}
+
 /// An agent whose own login the console can tell the CLI to skip.
 #[derive(Clone, Copy)]
 pub enum LoginAgent {
