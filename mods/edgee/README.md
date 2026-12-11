@@ -25,13 +25,17 @@ pinned effort when there is one.
 
 ## Annotation mode
 
-`edgee launch claude --annotate` (or `annotate = true` in the profile, or
-`EDGEE_ANNOTATE=1`) has the mod ask, above the prompt, what each turn was:
+`EDGEE_ANNOTATE=1 edgee launch claude` (or `annotate = true` in the profile)
+has the mod ask, above the prompt, what each turn was:
 
 - when a turn ends: how hard it was (low, medium, high, max), then its kind of
   work (debugging, frontend, …);
 - when you send the next message: what that message says about the turn
   before (approval, refinement, correction, abandon, question, new task, other).
+
+It is off by default. `EDGEE_ANNOTATE=0` turns it off for one launch even when
+the profile turns it on, and `/edgee annotate on|off` switches it for the
+current session.
 
 Each question marks what Reflex, running on this machine, suggested, e.g.
 `medium (Reflex)`: the difficulty and kind of work of your message, and for a
@@ -46,6 +50,15 @@ starts with a number, typed in an empty prompt, answers the band instead. `/edge
 picker sets or fixes any answer: ↑↓ choose, Enter saves, Tab moves to the next
 question or turn, Esc goes back to the prompt. Opened from the band's `more…`,
 the pane closes on the pick.
+
+With a Reflex model installed, the launch points Claude Code at a proxy on
+127.0.0.1 that passes every request on to the gateway: on the way, Reflex
+labels each message that starts a turn, with the exchange before it (the
+previous message and the agent's last reply) for its reaction. That request
+waits for the label at most 100 ms and carries it to the gateway in
+`x-edgee-reflex`, which stores it on the turn; the tool loop's requests never
+wait. The mod reads the same label, by its message, on a socket only this user
+can open.
 
 Answers go to the Edgee API (`annotateTurn`) as labels only, never text, with
 Reflex's label, keyed to the gateway's turn start (`listSessionTurns`, read for

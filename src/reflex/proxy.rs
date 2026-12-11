@@ -1,0 +1,401 @@
+//! The session's local proxy: `edgee launch claude` points Claude Code at it, and it
+//! passes every request on to the Edgee gateway, streaming the answer back. On the way it shows
+//! each Messages API request to Reflex ([`Session::observe`]), which labels the turns the
+//! developer starts. A request that starts a turn waits for its label, at most
+//! [`LABEL_BUDGET`], and carries it to the gateway in `x-edgee-reflex`
+//! (`tier=…;confidence=…;task=…;reaction=…;run=…`); later, or without one, it goes without.
+//! Only that one request of a turn waits: the tool loop's do not.
+//!
+//! It listens on 127.0.0.1 only. Claude Code sends the gateway's headers (the Edgee key among
+//! them) itself: the proxy adds only `x-edgee-reflex`, and keeps none.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::json;
+
+use super::session::Session;
+use super::turns::wait;
+use super::{Answer, Label};
+
+/// Longest a turn's first request waits for Reflex's label before going without it.
+pub const LABEL_BUDGET: Duration = Duration::from_millis(100);
+
+/// The header that carries a turn's label to the gateway.
+const REFLEX_HEADER: &str = "x-edgee-reflex";
+
+/// The largest request passed on: a long session with images stays far below it.
+const MAX_BODY: usize = 256 << 20;
+
+type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Headers about one connection, not the request: each hop sets its own.
+const HOP_BY_HOP: [&str; 8] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// A proxy to `gateway`: cheap to clone, every clone the same proxy.
+#[derive(Clone)]
+pub struct Proxy {
+    gateway: String,
+    client: reqwest::Client,
+    reflex: Session,
+}
+
+impl Proxy {
+    pub fn new(gateway: &str, reflex: Session) -> anyhow::Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            // Bodies pass as they came, compressed or not.
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .build()?;
+        Ok(Self {
+            gateway: gateway.trim_end_matches('/').to_string(),
+            client,
+            reflex,
+        })
+    }
+
+    /// Serves connections from `listener` until the task is dropped.
+    pub async fn serve(self, listener: tokio::net::TcpListener) {
+        while let Ok((stream, _)) = listener.accept().await {
+            let proxy = self.clone();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |r| proxy.clone().forward(r));
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    }
+
+    async fn forward(self, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+        let (parts, body) = request.into_parts();
+        let body = match Limited::new(body, MAX_BODY).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
+        };
+        let turn = (parts.method == Method::POST && parts.uri.path() == "/v1/messages")
+            .then(|| self.reflex.observe(&body))
+            .flatten();
+        let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        let mut headers = parts.headers;
+        strip(&mut headers);
+        headers.remove(header::HOST);
+        headers.remove(header::CONTENT_LENGTH);
+        // Never the client's own: only a label Reflex gave this request.
+        headers.remove(REFLEX_HEADER);
+        if let Some(turn) = turn {
+            if let Some(Ok(label)) = wait(turn, LABEL_BUDGET).await {
+                if let Some(value) = reflex_header(&label) {
+                    headers.insert(REFLEX_HEADER, value);
+                }
+            }
+        }
+        let sent = self
+            .client
+            .request(parts.method, format!("{}{path}", self.gateway))
+            .headers(headers)
+            .body(body)
+            .send()
+            .await;
+        let response = match sent {
+            Ok(response) => response,
+            Err(e) => {
+                return Ok(error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Edgee gateway unreachable: {e}"),
+                ))
+            }
+        };
+        let mut response: Response<reqwest::Body> = response.into();
+        strip(response.headers_mut());
+        Ok(response.map(|b| b.map_err(Into::into).boxed()))
+    }
+}
+
+/// A label as `x-edgee-reflex` gives it: `tier=…;confidence=…;task=…;reaction=…;run=…`, each
+/// field only when Reflex answered it. None without a tier.
+fn reflex_header(label: &Label) -> Option<HeaderValue> {
+    let clean = |value: &str| -> String {
+        value
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(80)
+            .collect()
+    };
+    let choice = |question: &str| match label.answers.get(question) {
+        Some(Answer::Choice { choice, .. }) => Some(clean(choice)),
+        _ => None,
+    };
+    let Some(Answer::Capability {
+        tier, confidence, ..
+    }) = label.answers.get("capability")
+    else {
+        return None;
+    };
+    let mut fields = vec![
+        format!("tier={}", clean(tier)),
+        format!("confidence={:.2}", confidence.clamp(0.0, 1.0)),
+    ];
+    fields.extend(choice("task_type").map(|task| format!("task={task}")));
+    fields.extend(choice("reaction_context").map(|reaction| format!("reaction={reaction}")));
+    fields.push(format!("run={}", clean(&label.run)));
+    HeaderValue::from_str(&fields.join(";")).ok()
+}
+
+/// Removes the hop-by-hop headers, and those the `connection` header names.
+fn strip(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| HeaderName::try_from(name.trim()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in HOP_BY_HOP {
+        headers.remove(name);
+    }
+    headers.remove(header::TRANSFER_ENCODING);
+}
+
+/// An error in the Messages API's shape, so Claude Code shows it as it shows the gateway's.
+fn error(status: StatusCode, message: &str) -> Response<Body> {
+    let body = json!({"type": "error", "error": {"type": "api_error", "message": message}});
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(
+            Full::new(Bytes::from(body.to_string()))
+                .map_err(|e| match e {})
+                .boxed(),
+        )
+        .expect("a valid response")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use super::*;
+
+    /// A gateway that echoes what it got: method, path, a header, the body.
+    async fn gateway(seen: Arc<Mutex<Vec<Value>>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |r: Request<Incoming>| {
+                        let seen = seen.clone();
+                        async move {
+                            let key = r.headers().get("x-edgee-api-key").cloned();
+                            let reflex = r.headers().get(REFLEX_HEADER).cloned();
+                            let path = r.uri().to_string();
+                            let body = r.into_body().collect().await.unwrap().to_bytes();
+                            seen.lock().unwrap().push(json!({
+                                "path": path,
+                                "key": key.map(|k| k.to_str().unwrap().to_string()),
+                                "reflex": reflex.map(|k| k.to_str().unwrap().to_string()),
+                                "body": String::from_utf8_lossy(&body),
+                            }));
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(201)
+                                    .header("x-request-id", "req-1")
+                                    .body(Full::new(Bytes::from_static(b"event: done\n\n")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn passes_requests_and_answers_through() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let proxy = Proxy::new(&format!("{gateway}/"), Session::default()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(proxy.serve(listener));
+
+        let body =
+            json!({"tools": [{"name": "Bash"}], "messages": [{"role": "user", "content": "hi"}]});
+        let response = reqwest::Client::new()
+            .post(format!("{address}/v1/messages?beta=true"))
+            .header("x-edgee-api-key", "k")
+            .header(REFLEX_HEADER, "tier=max")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 201);
+        assert_eq!(response.headers()["x-request-id"], "req-1");
+        assert_eq!(response.text().await.unwrap(), "event: done\n\n");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0]["path"], "/v1/messages?beta=true");
+        assert_eq!(seen[0]["key"], "k");
+        // Not the client's: Reflex is still loading, so no label at all.
+        assert_eq!(seen[0]["reflex"], Value::Null);
+        assert_eq!(seen[0]["body"], body.to_string());
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_gateway_answers_an_api_error() {
+        let proxy = Proxy::new("http://127.0.0.1:1", Session::default()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(proxy.serve(listener));
+        let response = reqwest::get(format!("{address}/v1/models")).await.unwrap();
+        assert_eq!(response.status().as_u16(), 502);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["type"], "error");
+    }
+
+    #[test]
+    fn a_label_travels_as_one_header() {
+        use std::collections::BTreeMap;
+
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "capability".to_string(),
+            Answer::Capability {
+                score: 0.4,
+                tier: "high".into(),
+                confidence: 0.834,
+                probabilities: vec![],
+            },
+        );
+        answers.insert(
+            "task_type".to_string(),
+            Answer::Choice {
+                choice: "backend".into(),
+                confidence: 0.5,
+                probabilities: BTreeMap::new(),
+            },
+        );
+        let label = Label {
+            run: "reflex-lite 2026;x".into(),
+            answers,
+            ms: 12.0,
+            tokens: 40,
+        };
+        assert_eq!(
+            reflex_header(&label).unwrap(),
+            "tier=high;confidence=0.83;task=backend;run=reflex-lite2026x"
+        );
+        let mut no_tier = label;
+        no_tier.answers.remove("capability");
+        assert!(reflex_header(&no_tier).is_none());
+    }
+
+    /// The proxy in front of `gateway`, with `reflex` labelling.
+    async fn proxy(gateway: &str, reflex: Session) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(Proxy::new(gateway, reflex).unwrap().serve(listener));
+        address
+    }
+
+    async fn send(address: &str, body: &Value) {
+        let response = reqwest::Client::new()
+            .post(format!("{address}/v1/messages"))
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 201);
+    }
+
+    fn turn_start() -> Value {
+        json!({"tools": [{"name": "Bash"}], "messages": [
+            {"role": "user", "content": "fix the login page"},
+            {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+            {"role": "user", "content": "no, the button is wrong"}
+        ]})
+    }
+
+    #[tokio::test]
+    async fn a_turns_first_request_carries_reflexs_label_and_the_tool_loop_does_not() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let reflex = Session::ready(super::super::session::Simulated);
+        let address = proxy(&gateway, reflex.clone()).await;
+
+        send(&address, &turn_start()).await;
+        let mut tool_loop = turn_start();
+        tool_loop["messages"].as_array_mut().unwrap().extend([
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a"}]}),
+        ]);
+        send(&address, &tool_loop).await;
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen[0]["reflex"],
+            "tier=low;confidence=0.75;task=frontend;reaction=correction;run=simulated"
+        );
+        assert_eq!(seen[1]["reflex"], Value::Null);
+    }
+
+    /// Simulated, too slow for the budget.
+    struct Slow;
+
+    impl super::super::session::Labeller for Slow {
+        fn run(&self) -> &str {
+            "slow"
+        }
+
+        fn questions(&self) -> Vec<String> {
+            super::super::session::Simulated.questions()
+        }
+
+        fn label(&self, ask: &super::super::Ask) -> anyhow::Result<Label> {
+            std::thread::sleep(LABEL_BUDGET * 3);
+            super::super::session::Simulated.label(ask)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_label_lets_the_request_go_without_it() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let address = proxy(&gateway, Session::ready(Slow)).await;
+        let started = std::time::Instant::now();
+        send(&address, &turn_start()).await;
+        assert!(
+            started.elapsed() < LABEL_BUDGET * 3,
+            "waited past the budget"
+        );
+        assert_eq!(seen.lock().unwrap()[0]["reflex"], Value::Null);
+    }
+}

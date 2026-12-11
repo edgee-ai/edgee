@@ -499,7 +499,7 @@ describe("edgee", () => {
 
   // Annotation mode: the session's MCP calls, what listSessionTurns answers per turn (`rows`: its request id,
   // and whatever else the API sends), and a band to answer on. `reflex`, when given, answers for Reflex on this
-  // machine: the answers to a request's body, or null while it loads.
+  // machine (launch's proxy): the answers for the message the body names, or null while it loads.
   async function annotating(
     $: any,
     on: any,
@@ -624,8 +624,10 @@ describe("edgee", () => {
   });
 
   test("annotation mode asks about each turn with Reflex's suggestions and saves the answers", async ($, on) => {
-    const { saved, listed, rows, clock, band, settle, turn } = await annotating($, on, undefined, (body) =>
-      body.questions.includes("reaction_context")
+    // The proxy labels the first message alone, and a follow-up with its reaction to the turn before.
+    let labelled = 0;
+    const { saved, listed, rows, clock, band, settle, turn } = await annotating($, on, undefined, () =>
+      labelled++
         ? { capability: { tier: "low", confidence: 0.9 }, reaction_context: { choice: "refinement" } }
         : { capability: { tier: "medium", confidence: 0.7 }, task_type: { choice: "debugging" } },
     );
@@ -690,9 +692,9 @@ describe("edgee", () => {
     });
     await turn("t1");
     await settle();
-    // Asked over the session's socket as the message was sent: no gateway label needed.
-    expect(fetched[0]).toMatchObject({ url: "http://reflex/v1/label", init: { method: "POST", socketPath: "/tmp/edgee-reflex-x/reflex.sock" } });
-    expect(JSON.parse(fetched[0].init.body)).toEqual({ text: "work", questions: ["capability", "task_type"] });
+    // Read over the session's socket as the message was sent: the proxy labelled it on its way to the gateway.
+    expect(fetched[0]).toMatchObject({ url: "http://reflex/v1/turn", init: { method: "POST", socketPath: "/tmp/edgee-reflex-x/reflex.sock" } });
+    expect(JSON.parse(fetched[0].init.body)).toEqual({ text: "work" });
     expect(await band.find({ type: "Text", text: /high \(Reflex\)/ })).toBeDefined();
 
     // listSessionTurns' rows also carry the gateway's labels: they are not suggestions and do not replace it.
@@ -729,17 +731,14 @@ describe("edgee", () => {
     await band.unmount();
   });
 
-  test("Reflex on this machine reads a follow-up's exchange for its reaction", async ($, on) => {
+  test("Reflex on this machine suggests a follow-up's reaction", async ($, on) => {
     const asked: any[] = [];
-    let knowsReaction = true;
     on("http.fetch", ($: any, e: any) => {
       const body = JSON.parse(e.init.body);
       asked.push(body);
-      if (body.questions.includes("reaction_context") && !knowsReaction) {
-        return { value: { status: 422, ok: false, headers: {}, text: '{"detail":"not trained on reaction_context"}' } };
-      }
+      // The proxy read the exchange from the request: a follow-up's label carries its reaction.
       const answers: any = { capability: { tier: "low", confidence: 0.9 }, task_type: { choice: "testing" } };
-      if (body.questions.includes("reaction_context")) answers.reaction_context = { choice: "refinement" };
+      if (body.text !== "add a login page") answers.reaction_context = { choice: "refinement" };
       return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ run: "run-2", answers }) } };
     });
     const { saved, band, settle } = await annotating($, on, {
@@ -749,26 +748,14 @@ describe("edgee", () => {
     await $.turn.complete({ reason: "answer", isAborted: false, turnId: "t1", answer: "I added /login with a form.", durationMs: 1 } as any);
     await $.turn.start({ text: "make the button bigger", turnId: "t2" } as any);
     await settle();
-    // The session's first message reacts to nothing; the follow-up carries the exchange before it.
-    expect(asked[0]).toEqual({ text: "add a login page", questions: ["capability", "task_type"] });
-    expect(asked[1]).toEqual({
-      text: "make the button bigger",
-      questions: ["capability", "task_type", "reaction_context"],
-      previous: "add a login page",
-      reply: "I added /login with a form.",
-    });
+    // Only the message goes to the socket: the proxy has the exchange before it.
+    expect(asked).toEqual([{ text: "add a login page" }, { text: "make the button bigger" }]);
     expect(await band.find({ type: "Text", text: /refinement \(Reflex\)/ })).toBeDefined();
     await band.press({ key: "annot:reaction:t2:refinement" });
     expect(saved.at(-1)).toMatchObject({ reaction: "refinement",
       suggested: { reaction: { value: "refinement", source: "reflex" } },
       reflex: { tier: "low", taskType: "testing", reaction: "refinement", run: "run-2" } });
 
-    // A model without the reaction refuses it: the message's questions are asked again alone.
-    knowsReaction = false;
-    await $.turn.complete({ reason: "answer", isAborted: false, turnId: "t2", answer: "Done.", durationMs: 1 } as any);
-    await $.turn.start({ text: "now the footer", turnId: "t3" } as any);
-    await settle();
-    expect(asked.slice(-2).map((b) => b.questions)).toEqual([["capability", "task_type", "reaction_context"], ["capability", "task_type"]]);
     await band.unmount();
   });
 
@@ -793,7 +780,7 @@ describe("edgee", () => {
     expect(listed.length + saved.length).toBe(0);
 
     const reply = await $.command.run({ command: "edgee", args: "annotate on" } as any);
-    expect(reply.text).toMatch(/Reflex's suggestions need `edgee launch claude --annotate`/);
+    expect(reply.text).toMatch(/Reflex's suggestions need `EDGEE_ANNOTATE=1 edgee launch claude`/);
     await turn("t2");
     expect(await band.find({ type: "Text", text: /How hard/ })).toBeDefined();
     await $.command.run({ command: "edgee", args: "annotate off" } as any);

@@ -10,7 +10,7 @@
 //   /edgee minimize           fold the pane into one line above the prompt (its [–] and Esc do too; the line's [+] unfolds it)
 //   /edgee annotate [on|off]  open the annotation pane, or switch annotation mode for this session
 //
-// Annotation mode (`edgee launch claude --annotate`): after each turn the band asks how hard the
+// Annotation mode (`EDGEE_ANNOTATE=1 edgee launch claude`): after each turn the band asks how hard the
 // turn was and its kind of work, and after each message what it says about the turn before,
 // showing what Reflex, on this machine, said. A digit answers while the prompt is empty; the
 // answers go to the Edgee API as ground truth for Reflex.
@@ -66,13 +66,12 @@ const KIND_OF_WORK_CHOICES = 3; // the kinds of work the band offers on keys, be
 // Annotation mode: the gateway's vocabularies, so an answer compares with a label as is.
 const annotation = { plugin: "edgee", key: "annotation" } as const;
 // `reflexLabel` (per turn id): Reflex on this machine's label for the turn's message, written once by the
-// turn.start that sent it. Kept out of `annotation`, which other events rewrite whole: a dispatch reads the
+// turn.start that read it from launch's proxy. Kept out of `annotation`, which other events rewrite whole: a dispatch reads the
 // state as it stood when it began, so merging a late answer into `annotation` would undo another event's write.
 const ANNOTATE_PANE = "edgee-annotate";
 const TIERS = ["low", "medium", "high", "max"];
 const TASK_TYPES = ["code_review", "debugging", "testing", "documentation", "question", "frontend", "backend", "data", "infrastructure", "refactoring", "other"];
 const REACTIONS = ["approval", "refinement", "correction", "abandon", "question", "new_task", "other"];
-const MESSAGE_QUESTIONS = ["capability", "task_type"]; // what Reflex reads on the message alone
 const KEPT_TURNS = 50;
 const PANE_TURNS = 12;
 const MOD_VERSION = "edgee-mod/annotate-1";
@@ -105,7 +104,6 @@ export function register(on: On) {
     const result = await next(e);
     onTurnComplete($, e.agentId);
     if (!e.agentId) {
-      lastExchange = { ...lastExchange, reply: e.answer };
       await current($); // drop the reroute once expired, so the pane and band redraw
       // The models are served per session key, known once a request went through.
       const { value } = await $.state.get(picker);
@@ -924,7 +922,7 @@ function bandView({ Box, Text, Button }: Elements, { active, catalog, recent, to
 
 // ── Annotation mode ──────────────────────────────────────────────────────────
 
-// The session's annotation state; on by default when `edgee launch claude --annotate` set EDGEE_ANNOTATE.
+// The session's annotation state; on from the start when `edgee launch claude` set EDGEE_ANNOTATE (annotation turned on).
 async function annotationState($: $): Promise<EdgeeAnnotation> {
   const { value } = await $.state.get(annotation);
   return value ?? updateAnnotation($, (a) => a);
@@ -944,45 +942,31 @@ function updateTurn(a: EdgeeAnnotation, turnId: string, change: (t: EdgeeAnnotat
 
 // A new message: it says something about the turn before, so the band asks that first. What
 // the band still asked about older turns goes; the pane keeps those turns for later.
-// The developer's last message and the agent's last answer this session: what Reflex reads the next message's
-// reaction against. In this module's memory only, never stored or sent but to the local socket; a reload forgets it.
-let lastExchange: { message?: string; reply?: string } = {};
-
 async function startTurn($: $, turnId: string, text: string): Promise<void> {
   const startedAt = await $.clock.now();
-  const follows = (await annotationState($)).turns.length > 0;
-  const exchange = follows ? { ...lastExchange } : undefined;
-  lastExchange = { message: text };
   await updateAnnotation($, (a) => {
     const previous = a.turns.at(-1);
     const turn: EdgeeAnnotatedTurn = { turnId, startedAt, follows: Boolean(previous), suggested: {}, answers: {} };
     return { ...a, turns: [...a.turns, turn].slice(-KEPT_TURNS), surveys: previous ? [{ field: "reaction", turnId }] : [], notice: undefined };
   });
-  void askReflex($, turnId, text, exchange).catch(() => {});
+  void askReflex($, turnId, text).catch(() => {});
   scheduleRequestIds($);
 }
 
-// Reflex on this machine, when launch serves it (EDGEE_REFLEX_SOCKET): the message's difficulty and kind of
-// work as it is sent, so the band's suggestions are there when the turn ends, and for a follow-up its reaction
-// to the turn before, read with that exchange. The text goes to that local socket only. Still loading, or not
-// there: the band asks without a suggestion. A model without the reaction (an older bundle) refuses the
-// question (422): the message's questions are asked again alone.
-async function askReflex($: $, turnId: string, text: string, exchange?: { message?: string; reply?: string }): Promise<void> {
+// Reflex on this machine, when launch runs it (EDGEE_REFLEX_SOCKET): Claude Code's requests go to the gateway
+// through launch's local proxy, which has Reflex label each message as it is sent (its difficulty and kind of
+// work, and for a follow-up its reaction to the turn before, read with that exchange) and hands the label to
+// the gateway with the request. The mod reads the same label on that local socket, so the band's suggestions
+// are there when the turn ends. Still loading, or not there: the band asks without a suggestion.
+async function askReflex($: $, turnId: string, text: string): Promise<void> {
   const socketPath = await $.env.get("EDGEE_REFLEX_SOCKET");
   if (!socketPath || !text?.trim()) return;
-  const ask = (withExchange: boolean) =>
-    $.http.fetch("http://reflex/v1/label", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(
-        withExchange
-          ? { text, questions: [...MESSAGE_QUESTIONS, "reaction_context"], previous: exchange?.message ?? null, reply: exchange?.reply ?? null }
-          : { text, questions: MESSAGE_QUESTIONS },
-      ),
-      socketPath,
-    });
-  let response = await ask(Boolean(exchange));
-  if (exchange && response.status === 422) response = await ask(false);
+  const response = await $.http.fetch("http://reflex/v1/turn", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text }),
+    socketPath,
+  });
   const label = response.ok ? parseReflexLabel(JSON.parse(response.text)) : null;
   if (label) await $.state.set({ plugin: "edgee", key: "reflexLabel", id: turnId }, label);
 }
@@ -1225,9 +1209,9 @@ async function annotateCommand($: $, arg: string | undefined): Promise<string> {
     const launched = (await $.env.get("EDGEE_ANNOTATE")) === "1";
     return launched
       ? "Annotation on: the band asks about each turn."
-      : "Annotation on: the band asks about each turn. Reflex's suggestions need `edgee launch claude --annotate`.";
+      : "Annotation on: the band asks about each turn. Reflex's suggestions need `EDGEE_ANNOTATE=1 edgee launch claude`.";
   }
-  if (!(await $.env.get("EDGEE_SESSION_ID"))) return "Not running under Edgee. Start Claude Code with `edgee launch claude --annotate`.";
+  if (!(await $.env.get("EDGEE_SESSION_ID"))) return "Not running under Edgee. Start Claude Code with `edgee launch claude`.";
   return openAnnotationPane($);
 }
 

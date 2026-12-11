@@ -13,12 +13,6 @@ pub struct Options {
     #[arg(long)]
     pub relay: bool,
 
-    /// Annotate this session's turns from the Edgee mod: confirm or correct how hard each turn
-    /// was, its kind of work and your reaction to it. Also on with `annotate = true` in the
-    /// profile or `EDGEE_ANNOTATE=1`. Claude Code has no flag of that name.
-    #[arg(long)]
-    pub annotate: bool,
-
     /// Extra args passed through to the claude CLI
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
@@ -179,11 +173,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         super::mcp::print_injection_skipped();
     }
     let use_mcp = wants_mcp && !mcp_disabled;
-    let annotate = annotate_turns(
-        opts.annotate,
-        crate::config::annotate_env_override(),
-        creds.annotate,
-    );
+    let annotate = annotate_turns(crate::config::annotate_env_override(), creds.annotate);
     let mut annotating = false;
     if use_mcp {
         let mcp_config_path = write_mcp_config(&creds, &session_id)?;
@@ -230,14 +220,20 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             );
         }
     }
-    // Reflex on this machine: the mod asks it about each message as it is sent, so its
-    // suggestions are there at once instead of after the gateway's labels come back.
+    // Reflex on this machine: Claude Code's requests go to the gateway through a local proxy
+    // that has Reflex label each message as it is sent and hands the label on with it; the mod
+    // reads the same label on the socket, for the band's suggestions.
     cmd.env_remove("EDGEE_REFLEX_SOCKET");
     #[cfg(all(feature = "reflex", unix))]
-    let on_device = if annotating { start_reflex() } else { None };
+    let on_device = if annotating {
+        start_reflex(&gateway_url)
+    } else {
+        None
+    };
     #[cfg(all(feature = "reflex", unix))]
     if let Some(reflex) = &on_device {
-        cmd.env("EDGEE_REFLEX_SOCKET", &reflex.socket);
+        cmd.env("EDGEE_REFLEX_SOCKET", &reflex.socket)
+            .env("ANTHROPIC_BASE_URL", &reflex.base_url);
     }
 
     // Step 6: deliver the org's plugins. `--plugin-dir` loads a directory for
@@ -278,13 +274,33 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     Ok(())
 }
 
-/// Serves the installed Reflex model for this session, if there is one. Without one the
-/// gateway's labels remain the suggestions, and launch says how to install it.
+/// Serves the installed Reflex model for this session, and the proxy to `gateway` that has it
+/// label each turn, if there is one. Without one Claude Code talks to the gateway directly, and
+/// launch says how to install it.
 #[cfg(all(feature = "reflex", unix))]
-fn start_reflex() -> Option<crate::reflex::OnDevice> {
+fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
+    // A stand-in with fixed rules, to try annotation end to end without a model.
+    #[cfg(debug_assertions)]
+    if crate::config::parse_bool_flag(&std::env::var("EDGEE_REFLEX_SIMULATE").unwrap_or_default())
+        == Some(true)
+    {
+        return match crate::reflex::OnDevice::simulated(gateway) {
+            Ok(reflex) => {
+                eprintln!(
+                    "  {} simulated (EDGEE_REFLEX_SIMULATE): fixed rules, no model",
+                    console::style("Reflex:").dim()
+                );
+                Some(reflex)
+            }
+            Err(e) => {
+                eprintln!("  {} {e:#}", console::style("Reflex not started:").yellow());
+                None
+            }
+        };
+    }
     let Ok(bundle) = crate::reflex::default_bundle() else {
         eprintln!(
-            "  {} no model installed: suggestions come from the gateway. `edgee reflex pull` installs one.",
+            "  {} no model installed: the band asks without suggestions. `edgee reflex pull` installs one.",
             console::style("Reflex:").dim()
         );
         return None;
@@ -295,7 +311,7 @@ fn start_reflex() -> Option<crate::reflex::OnDevice> {
         Ok(Some(chosen)) => chosen,
         Ok(None) => {
             eprintln!(
-                "  {} off ({}=off): suggestions come from the gateway.",
+                "  {} off ({}=off): the band asks without suggestions.",
                 console::style("Reflex:").dim(),
                 crate::reflex::SessionDevice::VARIABLE
             );
@@ -307,7 +323,7 @@ fn start_reflex() -> Option<crate::reflex::OnDevice> {
         }
     };
     let place = if device.is_cpu() { "CPU" } else { "GPU" };
-    match crate::reflex::OnDevice::start(bundle, device, dtype) {
+    match crate::reflex::OnDevice::start(bundle, device, dtype, gateway) {
         Ok(reflex) => {
             eprintln!(
                 "  {} {} answers on this machine's {place}",
@@ -323,10 +339,10 @@ fn start_reflex() -> Option<crate::reflex::OnDevice> {
     }
 }
 
-/// Whether this launch annotates its turns: `--annotate`, else `EDGEE_ANNOTATE`, else the
-/// profile's `annotate`.
-fn annotate_turns(flag: bool, env: Option<bool>, profile: Option<bool>) -> bool {
-    flag || env.or(profile).unwrap_or(false)
+/// Whether this launch annotates its turns: `EDGEE_ANNOTATE`, else the profile's `annotate`,
+/// else off.
+fn annotate_turns(env: Option<bool>, profile: Option<bool>) -> bool {
+    env.or(profile).unwrap_or(false)
 }
 
 /// The session's gateway headers plus the one marking it annotated.
@@ -735,12 +751,11 @@ mod tests {
     }
 
     #[test]
-    fn annotation_comes_from_the_flag_then_the_env_then_the_profile() {
-        assert!(annotate_turns(true, Some(false), Some(false)));
-        assert!(annotate_turns(false, Some(true), Some(false)));
-        assert!(!annotate_turns(false, Some(false), Some(true)));
-        assert!(annotate_turns(false, None, Some(true)));
-        assert!(!annotate_turns(false, None, None));
+    fn annotation_is_off_unless_the_env_then_the_profile_turns_it_on() {
+        assert!(!annotate_turns(None, None));
+        assert!(annotate_turns(None, Some(true)));
+        assert!(annotate_turns(Some(true), Some(false)));
+        assert!(!annotate_turns(Some(false), Some(true)));
     }
 
     #[test]
