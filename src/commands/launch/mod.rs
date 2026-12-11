@@ -520,26 +520,6 @@ mod tests {
     // `--relay` is the one exception still declared on a target (claude), which
     // is safe only because Claude Code has no flag of that name. The shims pass
     // `--` before the agent's args, so even that one cannot be shadowed there.
-    // `--annotate` is edgee's only before the agent's first argument; after it, the agent's.
-    #[test]
-    fn annotate_is_edgees_only_before_the_agents_args() {
-        let parse = |argv: &[&str]| match crate::Options::try_parse_from(argv).expect("parses").command {
-            crate::commands::Command::Launch(launch) => match launch.command {
-                Command::Claude(c) => (c.annotate, c.args),
-                other => panic!("wrong target: {other:?}"),
-            },
-            other => panic!("wrong subcommand: {other:?}"),
-        };
-        assert_eq!(
-            parse(&["edgee", "launch", "claude", "--annotate", "-p", "hi"]),
-            (true, vec!["-p".to_string(), "hi".to_string()])
-        );
-        assert_eq!(
-            parse(&["edgee", "launch", "claude", "-p", "--annotate"]),
-            (false, vec!["-p".to_string(), "--annotate".to_string()])
-        );
-    }
-
     #[test]
     fn edgee_flags_do_not_shadow_agent_flags() {
         for flag in ["-p", "--profile"] {

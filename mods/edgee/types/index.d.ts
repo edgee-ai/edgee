@@ -24,7 +24,7 @@ export type EdgeeModelTotals = { requests: number; input: number; cached: number
 // Nano-USD from session analytics; null is unavailable, never an assumed zero.
 export type EdgeeSavings = { compression: number | null; rerouting: number | null; remaining: number | null; stale?: boolean };
 
-// Annotation mode (`edgee launch claude --annotate`): the developer's own labels on each turn.
+// Annotation mode (`edgee launch claude`): the developer's own labels on each turn.
 export type EdgeeAnnotationField = "tier" | "task_type" | "reaction";
 
 // A label Reflex, on this machine, proposed for a field.
@@ -42,7 +42,7 @@ export type EdgeeAnnotatedTurn = {
   unsaved?: EdgeeAnnotationField[]; // answers the Edgee API has not stored yet
 };
 
-// Reflex's label for a message, from the server `edgee launch claude --annotate` runs on this machine;
+// Reflex's label for a message, from the server `edgee launch claude` runs on this machine;
 // taskTypes are its likeliest kinds of work, best first (taskType is the first); reaction is what the message
 // says of the turn before, read with that exchange (follow-ups only).
 export type EdgeeReflexLabel = {

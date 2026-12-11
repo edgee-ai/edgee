@@ -32,9 +32,9 @@ pub struct Profile {
     /// Whether to enable Edgee MCP integration (GitHub repo detection, session naming, PR tracking).
     /// When false, no MCP config or system prompt is injected into the coding assistant.
     pub enable_mcp: Option<bool>,
-    /// Whether `edgee launch claude` annotates its turns by default: the Edgee mod asks how hard
-    /// each turn was, its kind of work and the reaction to it. `--annotate` and `EDGEE_ANNOTATE`
-    /// override it.
+    /// Whether `edgee launch claude` annotates its turns: the Edgee mod asks how hard each turn
+    /// was, its kind of work and the reaction to it. On when unset; `annotate = false` turns it
+    /// off, and `EDGEE_ANNOTATE` overrides it.
     pub annotate: Option<bool>,
     /// Passphrase for this profile's E2EE debug-log encryption. Overridden by
     /// `EDGEE_DEBUG_LOG_E2EE_PASSPHRASE`
@@ -404,7 +404,7 @@ pub fn gateway_url_profile_override() -> Option<String> {
 /// Parses a boolean flag from an env-var value. Returns `None` for anything
 /// unrecognized (including an empty value) so a stray or malformed export is
 /// ignored rather than silently read as one of the two states.
-fn parse_bool_flag(raw: &str) -> Option<bool> {
+pub(crate) fn parse_bool_flag(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
