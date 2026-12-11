@@ -13,6 +13,12 @@ pub struct Options {
     #[arg(long)]
     pub relay: bool,
 
+    /// Annotate this session's turns from the Edgee mod: confirm or correct how hard each turn
+    /// was, its kind of work and your reaction to it. Also on with `annotate = true` in the
+    /// profile or `EDGEE_ANNOTATE=1`. Claude Code has no flag of that name.
+    #[arg(long)]
+    pub annotate: bool,
+
     /// Extra args passed through to the claude CLI
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
@@ -92,14 +98,11 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let mut cmd = std::process::Command::new(&claude_binary);
 
     // Set up the environment for the claude CLI to talk to Edgee's gateway instead of Anthropic's API.
-    cmd
-        .env("ANTHROPIC_BASE_URL", &gateway_url)
-        .env(
-            "ANTHROPIC_CUSTOM_HEADERS",
-            format!(
-                "x-edgee-api-key: {api_key}\nx-edgee-session-id: {session_id}{repo_header}{debug_log_header}"
-            ),
-        );
+    let custom_headers = format!(
+        "x-edgee-api-key: {api_key}\nx-edgee-session-id: {session_id}{repo_header}{debug_log_header}"
+    );
+    cmd.env("ANTHROPIC_BASE_URL", &gateway_url)
+        .env("ANTHROPIC_CUSTOM_HEADERS", &custom_headers);
 
     // Opt-in (env var or the member's console flag): the Edgee key as bearer skips Claude's
     // login and key prompt, but outranks the user's subscription. A user `ANTHROPIC_API_KEY`
@@ -176,6 +179,12 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         super::mcp::print_injection_skipped();
     }
     let use_mcp = wants_mcp && !mcp_disabled;
+    let annotate = annotate_turns(
+        opts.annotate,
+        crate::config::annotate_env_override(),
+        creds.annotate,
+    );
+    let mut annotating = false;
     if use_mcp {
         let mcp_config_path = write_mcp_config(&creds, &session_id)?;
 
@@ -203,6 +212,32 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         for dir in &mod_dirs {
             cmd.arg("--plugin-dir").arg(dir);
         }
+        annotating = annotate && !mod_dirs.is_empty();
+    }
+    // The mod asks the questions; the header has the gateway label each follow-up's reaction to
+    // the turn before. Without the mod there is no one to ask, so neither is set.
+    if annotating {
+        cmd.env("EDGEE_ANNOTATE", "1").env(
+            "ANTHROPIC_CUSTOM_HEADERS",
+            annotated_headers(&custom_headers),
+        );
+    } else {
+        cmd.env_remove("EDGEE_ANNOTATE");
+        if annotate {
+            eprintln!(
+                "{} it needs the Edgee mod, which loads with the Edgee MCP integration (`edgee auth login` turns it on) and Claude Code 2.1.287+.",
+                console::style("Annotation not available:").yellow()
+            );
+        }
+    }
+    // Reflex on this machine: the mod asks it about each message as it is sent, so its
+    // suggestions are there at once instead of after the gateway's labels come back.
+    cmd.env_remove("EDGEE_REFLEX_SOCKET");
+    #[cfg(all(feature = "reflex", unix))]
+    let on_device = if annotating { start_reflex() } else { None };
+    #[cfg(all(feature = "reflex", unix))]
+    if let Some(reflex) = &on_device {
+        cmd.env("EDGEE_REFLEX_SOCKET", &reflex.socket);
     }
 
     // Step 6: deliver the org's plugins. `--plugin-dir` loads a directory for
@@ -232,11 +267,71 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     super::print_session_stats(&creds, &session_id, "Claude").await;
 
+    // `process::exit` runs no destructor: remove the session's socket folder first.
+    #[cfg(all(feature = "reflex", unix))]
+    drop(on_device);
+
     if let Some(code) = status.code() {
         std::process::exit(code);
     }
 
     Ok(())
+}
+
+/// Serves the installed Reflex model for this session, if there is one. Without one the
+/// gateway's labels remain the suggestions, and launch says how to install it.
+#[cfg(all(feature = "reflex", unix))]
+fn start_reflex() -> Option<crate::reflex::OnDevice> {
+    let Ok(bundle) = crate::reflex::default_bundle() else {
+        eprintln!(
+            "  {} no model installed: suggestions come from the gateway. `edgee reflex pull` installs one.",
+            console::style("Reflex:").dim()
+        );
+        return None;
+    };
+    let (device, dtype) = match crate::reflex::SessionDevice::from_env()
+        .and_then(crate::reflex::SessionDevice::resolve)
+    {
+        Ok(Some(chosen)) => chosen,
+        Ok(None) => {
+            eprintln!(
+                "  {} off ({}=off): suggestions come from the gateway.",
+                console::style("Reflex:").dim(),
+                crate::reflex::SessionDevice::VARIABLE
+            );
+            return None;
+        }
+        Err(e) => {
+            eprintln!("  {} {e:#}", console::style("Reflex not started:").yellow());
+            return None;
+        }
+    };
+    let place = if device.is_cpu() { "CPU" } else { "GPU" };
+    match crate::reflex::OnDevice::start(bundle, device, dtype) {
+        Ok(reflex) => {
+            eprintln!(
+                "  {} {} answers on this machine's {place}",
+                console::style("Reflex:").dim(),
+                reflex.run
+            );
+            Some(reflex)
+        }
+        Err(e) => {
+            eprintln!("  {} {e:#}", console::style("Reflex not started:").yellow());
+            None
+        }
+    }
+}
+
+/// Whether this launch annotates its turns: `--annotate`, else `EDGEE_ANNOTATE`, else the
+/// profile's `annotate`.
+fn annotate_turns(flag: bool, env: Option<bool>, profile: Option<bool>) -> bool {
+    flag || env.or(profile).unwrap_or(false)
+}
+
+/// The session's gateway headers plus the one marking it annotated.
+fn annotated_headers(headers: &str) -> String {
+    format!("{headers}\nx-edgee-annotate: 1")
 }
 
 /// Flags that wire the Edgee MCP server into a session.
@@ -637,6 +732,23 @@ mod tests {
         let without_mods = injected(Some(Path::new("/p")), false);
         assert!(without_mods.contains(&"--append-system-prompt-file=/p".to_string()));
         assert!(without_mods.contains(&format!("--allowedTools={EDGEE_ALLOWED_TOOLS}")));
+    }
+
+    #[test]
+    fn annotation_comes_from_the_flag_then_the_env_then_the_profile() {
+        assert!(annotate_turns(true, Some(false), Some(false)));
+        assert!(annotate_turns(false, Some(true), Some(false)));
+        assert!(!annotate_turns(false, Some(false), Some(true)));
+        assert!(annotate_turns(false, None, Some(true)));
+        assert!(!annotate_turns(false, None, None));
+    }
+
+    #[test]
+    fn an_annotated_session_adds_its_header_last() {
+        assert_eq!(
+            annotated_headers("x-edgee-api-key: k\nx-edgee-session-id: s"),
+            "x-edgee-api-key: k\nx-edgee-session-id: s\nx-edgee-annotate: 1"
+        );
     }
 
     fn model(json: &str) -> crate::api::GatewayModel {

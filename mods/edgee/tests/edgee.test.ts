@@ -496,4 +496,342 @@ describe("edgee", () => {
     await after.unmount();
     await expanded.unmount();
   });
+
+  // Annotation mode: the session's MCP calls, what listSessionTurns answers per turn (`rows`: its request id,
+  // and whatever else the API sends), and a band to answer on. `reflex`, when given, answers for Reflex on this
+  // machine: the answers to a request's body, or null while it loads.
+  async function annotating(
+    $: any,
+    on: any,
+    env: Record<string, string> = { EDGEE_SESSION_ID: "sess-1", EDGEE_ANNOTATE: "1" },
+    reflex?: (body: any) => unknown,
+  ) {
+    if (reflex) {
+      env = { ...env, EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock" };
+      on("http.fetch", async ($: any, e: any) => {
+        const answers = await reflex(JSON.parse(e.init.body));
+        return answers
+          ? { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ run: "run-1", answers }) } }
+          : { value: { status: 503, ok: false, headers: {}, text: '{"detail":"Reflex is loading"}' } };
+      });
+    }
+    const saved: Record<string, unknown>[] = [];
+    const listed: string[][] = [];
+    const rows: Record<string, unknown> = {};
+    const closed: string[] = [];
+    const toasts: string[] = [];
+    // `listing.rows` reshapes what listSessionTurns answers; `listing.during` runs while it answers.
+    const listing: { rows?: (rows: any[]) => any[]; during?: () => Promise<void> } = {};
+    on("session.start", ($: any, e: any) => ({ cwd: e.cwd }));
+    on("command.register", ($: any, e: any) => ({ value: { command: e.name } }));
+    on("env.get", ($: any, e: any) => ({ value: env[e.name] }));
+    on("ui.render", { component: "AbovePrompt" }, ($: any, e: any) => $.ui.resolve(e).Box({ children: [] }));
+    on("ui.open", () => ({ value: { isPlaced: true } }));
+    on("ui.close", ($: any, e: any) => { closed.push(e.id); return { value: undefined }; });
+    on("ui.toast", ($: any, e: any) => { toasts.push(e.text); return { value: undefined }; });
+    on("turn.start", ($: any, e: any) => ({ turnId: e.turnId }));
+    on("turn.complete", () => ({ text: "" }));
+    on("mcp.call", async ($: any, e: any) => {
+      if (e.tool === "annotateTurn") {
+        saved.push(e.args);
+        return text({ annotation: {} });
+      }
+      if (e.tool === "listSessionTurns") {
+        listed.push(e.args.turnStarts);
+        const during = listing.during;
+        listing.during = undefined;
+        await during?.();
+        const answered = e.args.turnStarts.map((at: string, i: number) => ({ turnStartedAt: at, ...(rows[i] ?? {}) }));
+        return text({ turns: listing.rows ? listing.rows(answered) : answered });
+      }
+      return text({ models: [] });
+    });
+    const clock = mock.clock(on);
+    mock.store(on);
+    await $.session.start({ surface: "terminal", isInteractive: true, cwd: "/work" } as any);
+    const band = await $.ui.mount({ plugin: "edgee", surface: "terminal", component: "AbovePrompt", props: BAND_PROPS });
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) await new Promise((resolve) => (globalThis as any).setTimeout(resolve, 2));
+    };
+    const turn = async (turnId: string, aborted = false) => {
+      await $.turn.start({ text: "work", turnId } as any);
+      await $.turn.complete({ reason: aborted ? "aborted" : "answer", isAborted: aborted, turnId, answer: "ok", durationMs: 1 } as any);
+    };
+    return { saved, listed, rows, closed, toasts, listing, clock, band, settle, turn };
+  }
+
+  test("an answer given while the request ids are matched is kept", async ($, on) => {
+    const { saved, rows, listing, clock, band, settle, turn } = await annotating($, on);
+    rows[0] = { requestId: "req-1" };
+    await turn("t1");
+    // The developer answers the difficulty while listSessionTurns is out: the match then writes the request
+    // id without putting back the state it read before the answer.
+    listing.during = () => band.press({ key: "annot:tier:t1:low" });
+    await clock.advance(3_000);
+    await settle();
+    expect(saved.at(-1)).toMatchObject({ tier: "low" });
+    expect(await band.find({ type: "Text", text: /How hard was the last turn/ })).toBeUndefined();
+    expect(await band.find({ type: "Text", text: /Kind of work for the last turn/ })).toBeDefined();
+    // And what the match wrote landed too: the next answer carries its request id.
+    await band.press({ key: "annot:task_type:t1:debugging" });
+    expect(saved.at(-1)).toMatchObject({ taskType: "debugging", requestId: "req-1" });
+    await band.unmount();
+  });
+
+  test("request ids go to the turn they name, whatever the order", async ($, on) => {
+    const { saved, rows, listing, clock, band, settle, turn } = await annotating($, on);
+    await turn("t1");
+    await clock.advance(1);
+    await turn("t2");
+    rows[0] = { requestId: "req-1" };
+    rows[1] = { requestId: "req-2" };
+    // The API answers t2's row only, then both in reverse: by position, t1 would take t2's request id.
+    listing.rows = (answered) => answered.slice(1);
+    await clock.advance(3_000);
+    await settle();
+    listing.rows = (answered) => [...answered].reverse();
+    await clock.advance(12_000);
+    await settle();
+    await band.press({ key: "annot-skip:t2" }); // t2's message's reaction to t1
+    await band.press({ key: "annot:tier:t2:low" });
+    expect(saved.at(-1)).toMatchObject({ tier: "low", requestId: "req-2" });
+    await band.unmount();
+  });
+
+  test("the kind of work's choices stay put once asked, and each band answer says what it saved", async ($, on) => {
+    // Reflex answers only once the question is up (a slow model).
+    let answer = () => {};
+    const late = new Promise<void>((resolve) => (answer = resolve));
+    const { saved, toasts, band, settle, turn } = await annotating($, on, undefined, async () => {
+      await late;
+      return { capability: { tier: "high", confidence: 0.8 }, task_type: { choice: "data" } };
+    });
+    await turn("t1");
+    await settle();
+    await band.press({ key: "annot:tier:t1:high" });
+    expect(toasts.at(-1)).toBe("Saved: difficulty → high · /edgee annotate to change");
+    const keys = async () => (await band.findAll({ type: "Button" })).map((b: any) => `${b.props.hotkey}:${b.key}`);
+    const asked = await keys();
+    expect(asked).toContain("1:annot:task_type:t1:code_review");
+    // Reflex's label arrives and proposes another kind of work: the choices and their keys do not move.
+    answer();
+    await settle();
+    expect(await keys()).toEqual(asked);
+    await band.press({ key: "annot:task_type:t1:debugging" });
+    expect(saved.at(-1)).toMatchObject({ taskType: "debugging" });
+    expect(toasts.at(-1)).toBe("Saved: kind of work → debugging · /edgee annotate to change");
+    await band.unmount();
+  });
+
+  test("annotation mode asks about each turn with Reflex's suggestions and saves the answers", async ($, on) => {
+    const { saved, listed, rows, clock, band, settle, turn } = await annotating($, on, undefined, (body) =>
+      body.questions.includes("reaction_context")
+        ? { capability: { tier: "low", confidence: 0.9 }, reaction_context: { choice: "refinement" } }
+        : { capability: { tier: "medium", confidence: 0.7 }, task_type: { choice: "debugging" } },
+    );
+    rows[0] = { requestId: "req-1" };
+    await turn("t1");
+    await clock.advance(3_000);
+    await settle();
+    expect(listed.at(-1)?.length).toBe(1);
+    expect(await band.find({ type: "Text", text: /How hard was the last turn/ })).toBeDefined();
+    expect(await band.find({ type: "Text", text: /medium \(Reflex\)/ })).toBeDefined();
+
+    await band.press({ key: "annot:tier:t1:high" });
+    expect(saved.at(-1)).toMatchObject({ sessionId: "sess-1", requestId: "req-1", tier: "high",
+      suggested: { tier: { value: "medium", source: "reflex" } } });
+    expect(await band.find({ type: "Text", text: /Kind of work for the last turn/ })).toBeDefined();
+    // The suggestion first, marked, then the usual kinds of work ("other" only when proposed), then more…
+    expect(await band.find({ type: "Text", text: /debugging \(Reflex\)/ })).toBeDefined();
+    for (const key of ["annot:task_type:t1:debugging", "annot:task_type:t1:code_review", "annot:task_type:t1:testing", "annot-change:t1"]) {
+      expect(await band.find({ type: "Button", key })).toBeDefined();
+    }
+    expect(await band.find({ type: "Button", key: "annot:task_type:t1:other" })).toBeUndefined();
+    await band.press({ key: "annot:task_type:t1:debugging" });
+    expect(saved.at(-1)).toMatchObject({ taskType: "debugging", suggested: { task_type: { value: "debugging", source: "reflex" } } });
+    expect(await band.find({ type: "Text", text: /How hard|Kind of work/ })).toBeUndefined();
+
+    // The next message: the band asks what it says about the turn before, with Reflex's reaction.
+    rows[1] = { requestId: "req-2" };
+    await $.turn.start({ text: "now style it", turnId: "t2" } as any);
+    await clock.advance(3_000);
+    await settle();
+    expect(await band.find({ type: "Text", text: /about the turn before/ })).toBeDefined();
+    expect(await band.find({ type: "Text", text: /refinement \(Reflex\)/ })).toBeDefined();
+    await band.press({ key: "annot:reaction:t2:correction" });
+    expect(saved.at(-1)).toMatchObject({ requestId: "req-2", reaction: "correction",
+      suggested: { reaction: { value: "refinement", source: "reflex" } } });
+    expect(saved.at(-1)).not.toHaveProperty("tier");
+
+    // 0 skips the question.
+    await $.turn.complete({ reason: "answer", isAborted: false, turnId: "t2", answer: "ok", durationMs: 1 } as any);
+    await band.press({ key: "annot-skip:t2" });
+    expect(await band.find({ type: "Text", text: /Kind of work for the last turn/ })).toBeDefined();
+    // No suggestion for t2: the kind of work the developer picked before comes first.
+    expect(await band.find({ type: "Button", key: "annot:task_type:t2:debugging" })).toBeDefined();
+    expect(saved.length).toBe(3);
+    await band.unmount();
+  });
+
+  test("Reflex on this machine suggests at once and its label goes with the answers", async ($, on) => {
+    const fetched: any[] = [];
+    let reflexReady = true;
+    on("http.fetch", ($: any, e: any) => {
+      fetched.push(e);
+      if (!reflexReady) return { value: { status: 503, ok: false, headers: {}, text: '{"detail":"Reflex is loading"}' } };
+      const answers = {
+        capability: { tier: "high", confidence: 0.83 },
+        task_type: { choice: "backend", probabilities: { backend: 0.5, debugging: 0.3, data: 0.1, other: 0.05, testing: 0.05 } },
+      };
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ run: "run-1", answers }) } };
+    });
+    const { saved, rows, clock, band, settle, turn } = await annotating($, on, {
+      EDGEE_SESSION_ID: "sess-1", EDGEE_ANNOTATE: "1", EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock",
+    });
+    await turn("t1");
+    await settle();
+    // Asked over the session's socket as the message was sent: no gateway label needed.
+    expect(fetched[0]).toMatchObject({ url: "http://reflex/v1/label", init: { method: "POST", socketPath: "/tmp/edgee-reflex-x/reflex.sock" } });
+    expect(JSON.parse(fetched[0].init.body)).toEqual({ text: "work", questions: ["capability", "task_type"] });
+    expect(await band.find({ type: "Text", text: /high \(Reflex\)/ })).toBeDefined();
+
+    // listSessionTurns' rows also carry the gateway's labels: they are not suggestions and do not replace it.
+    rows[0] = { requestId: "req-1", labels: { labeller: "org-labeller", tier: "low", taskType: "question" } };
+    await clock.advance(3_000);
+    await settle();
+    expect(await band.find({ type: "Text", text: /high \(Reflex\)/ })).toBeDefined();
+    await band.press({ key: "annot:tier:t1:medium" });
+    expect(saved.at(-1)).toMatchObject({ tier: "medium", requestId: "req-1",
+      suggested: { tier: { value: "high", source: "reflex" } },
+      reflex: { tier: "high", confidence: 0.83, taskType: "backend", run: "run-1" } });
+    expect((saved.at(-1) as any).reflex).not.toHaveProperty("taskTypes");
+    // Its three likeliest kinds of work on 1-3, best first, then more… on 4.
+    expect(await band.find({ type: "Text", text: /backend \(Reflex\)/ })).toBeDefined();
+    for (const [key, hotkey] of [["annot:task_type:t1:backend", "1"], ["annot:task_type:t1:debugging", "2"], ["annot:task_type:t1:data", "3"], ["annot-change:t1", "4"]]) {
+      expect(await band.find({ type: "Button", key })).toMatchObject({ props: { hotkey } });
+    }
+    await band.press({ key: "annot:task_type:t1:debugging" });
+    expect(saved.at(-1)).toMatchObject({ taskType: "debugging", suggested: { task_type: { value: "backend", source: "reflex" } } });
+
+    // Still loading: no suggestion at all, and the gateway's labels do not stand in.
+    reflexReady = false;
+    rows[1] = { requestId: "req-2", labels: { labeller: "org-labeller", tier: "low", taskType: "question" } };
+    await turn("t2");
+    await clock.advance(3_000);
+    await settle();
+    await band.press({ key: "annot-skip:t2" }); // its message's reaction to t1 (t1's open questions went with it)
+    expect(await band.find({ type: "Text", text: /How hard was the last turn/ })).toBeDefined();
+    expect(await band.find({ type: "Text", text: /\(Reflex\)|org-labeller/ })).toBeUndefined();
+    await band.press({ key: "annot:tier:t2:low" });
+    expect(saved.at(-1)).toMatchObject({ tier: "low", requestId: "req-2" });
+    expect(saved.at(-1)).not.toHaveProperty("reflex");
+    expect(saved.at(-1)).not.toHaveProperty("suggested");
+    await band.unmount();
+  });
+
+  test("Reflex on this machine reads a follow-up's exchange for its reaction", async ($, on) => {
+    const asked: any[] = [];
+    let knowsReaction = true;
+    on("http.fetch", ($: any, e: any) => {
+      const body = JSON.parse(e.init.body);
+      asked.push(body);
+      if (body.questions.includes("reaction_context") && !knowsReaction) {
+        return { value: { status: 422, ok: false, headers: {}, text: '{"detail":"not trained on reaction_context"}' } };
+      }
+      const answers: any = { capability: { tier: "low", confidence: 0.9 }, task_type: { choice: "testing" } };
+      if (body.questions.includes("reaction_context")) answers.reaction_context = { choice: "refinement" };
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ run: "run-2", answers }) } };
+    });
+    const { saved, band, settle } = await annotating($, on, {
+      EDGEE_SESSION_ID: "sess-1", EDGEE_ANNOTATE: "1", EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock",
+    });
+    await $.turn.start({ text: "add a login page", turnId: "t1" } as any);
+    await $.turn.complete({ reason: "answer", isAborted: false, turnId: "t1", answer: "I added /login with a form.", durationMs: 1 } as any);
+    await $.turn.start({ text: "make the button bigger", turnId: "t2" } as any);
+    await settle();
+    // The session's first message reacts to nothing; the follow-up carries the exchange before it.
+    expect(asked[0]).toEqual({ text: "add a login page", questions: ["capability", "task_type"] });
+    expect(asked[1]).toEqual({
+      text: "make the button bigger",
+      questions: ["capability", "task_type", "reaction_context"],
+      previous: "add a login page",
+      reply: "I added /login with a form.",
+    });
+    expect(await band.find({ type: "Text", text: /refinement \(Reflex\)/ })).toBeDefined();
+    await band.press({ key: "annot:reaction:t2:refinement" });
+    expect(saved.at(-1)).toMatchObject({ reaction: "refinement",
+      suggested: { reaction: { value: "refinement", source: "reflex" } },
+      reflex: { tier: "low", taskType: "testing", reaction: "refinement", run: "run-2" } });
+
+    // A model without the reaction refuses it: the message's questions are asked again alone.
+    knowsReaction = false;
+    await $.turn.complete({ reason: "answer", isAborted: false, turnId: "t2", answer: "Done.", durationMs: 1 } as any);
+    await $.turn.start({ text: "now the footer", turnId: "t3" } as any);
+    await settle();
+    expect(asked.slice(-2).map((b) => b.questions)).toEqual([["capability", "task_type", "reaction_context"], ["capability", "task_type"]]);
+    await band.unmount();
+  });
+
+  test("an interrupted turn is saved as such, and its follow-up's reaction is not guessed", async ($, on) => {
+    const { saved, band, turn } = await annotating($, on);
+    await turn("t1", true);
+    for (let i = 0; i < 20 && saved.length === 0; i++) await new Promise((resolve) => (globalThis as any).setTimeout(resolve, 2));
+    expect(saved[0]).toMatchObject({ sessionId: "sess-1", aborted: true });
+    expect(saved[0]).not.toHaveProperty("tier");
+    await $.turn.start({ text: "no, the other file", turnId: "t2" } as any);
+    expect(await band.find({ type: "Text", text: /about the turn before/ })).toBeDefined();
+    expect(await band.find({ type: "Text", text: /correction \(/ })).toBeUndefined();
+    await band.unmount();
+  });
+
+  test("annotation stays off unless launched with it or switched on", async ($, on) => {
+    const { saved, listed, clock, band, settle, turn } = await annotating($, on, { EDGEE_SESSION_ID: "sess-1" });
+    await turn("t1");
+    await clock.advance(60_000);
+    await settle();
+    expect(await band.find({ type: "Text", text: /How hard/ })).toBeUndefined();
+    expect(listed.length + saved.length).toBe(0);
+
+    const reply = await $.command.run({ command: "edgee", args: "annotate on" } as any);
+    expect(reply.text).toMatch(/Reflex's suggestions need `edgee launch claude --annotate`/);
+    await turn("t2");
+    expect(await band.find({ type: "Text", text: /How hard/ })).toBeDefined();
+    await $.command.run({ command: "edgee", args: "annotate off" } as any);
+    expect(await band.find({ type: "Text", text: /How hard/ })).toBeUndefined();
+    await band.unmount();
+  });
+
+  test("the annotation pane lists the turns and fixes an answer with a picker", async ($, on) => {
+    const { saved, rows, closed, clock, band, settle, turn } = await annotating($, on, undefined, () => ({
+      capability: { tier: "medium", confidence: 0.7 },
+      task_type: { choice: "debugging" },
+    }));
+    rows[0] = { requestId: "req-1" };
+    await turn("t1");
+    await clock.advance(3_000);
+    await settle();
+    // "change…" on the kind of work opens the pane on that turn.
+    await band.press({ key: "annot-skip:t1" });
+    await band.press({ key: "annot-change:t1" });
+    const pane = await $.ui.mount({ plugin: "edgee", surface: "terminal", component: "Pane", requestId: "edgee-annotate", props: PANE_PROPS });
+    expect(await pane.find({ type: "Text", text: /0\/1 turns answered/ })).toBeDefined();
+    expect(await pane.find({ type: "Select", key: "annot-select:reaction:t1" })).toBeUndefined(); // a first message reacts to nothing
+    expect(await pane.find({ type: "Text", text: /Enter saves and goes back to the prompt/ })).toBeDefined();
+    await $.ui.select({ plugin: "edgee", key: "annot-select:task_type:t1", value: "frontend" });
+    expect(saved.at(-1)).toMatchObject({ taskType: "frontend", suggested: { task_type: { value: "debugging", source: "reflex" } } });
+    // Opened for that one question, the pane closes on the pick.
+    expect(closed).toEqual(["edgee-annotate"]);
+    await pane.unmount();
+    // Reopened with /edgee annotate, it shows the saved answer and stays open after a pick.
+    await $.command.run({ command: "edgee", args: "annotate" } as any);
+    const review = await $.ui.mount({ plugin: "edgee", surface: "terminal", component: "Pane", requestId: "edgee-annotate", props: PANE_PROPS });
+    expect(await review.find({ type: "Text", text: /1\/1 turns answered/ })).toBeDefined();
+    expect(await review.find({ type: "Text", text: /✓ you: frontend/ })).toBeDefined();
+    expect(await review.find({ type: "Text", text: /Tab next question · Esc back to the prompt/ })).toBeDefined();
+    await $.ui.select({ plugin: "edgee", key: "annot-select:tier:t1", value: "high" });
+    expect(saved.at(-1)).toMatchObject({ tier: "high" });
+    expect(closed).toEqual(["edgee-annotate"]); // no second close
+    await review.unmount();
+    await band.unmount();
+  });
 });

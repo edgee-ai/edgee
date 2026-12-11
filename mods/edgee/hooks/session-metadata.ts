@@ -32,16 +32,10 @@ let lastStepTry = 0;
 // State updates run one at a time: a Bash hook and a sync round both read and write it.
 let writes: Promise<unknown> = Promise.resolve();
 
-// `turn.start` and `tool.call` are this module's own; `turn.complete` and `turn.step`
-// already have a hook in `edgee.ts`, and a plugin may not register one event twice
-// without a matcher, so that hook calls `onTurnComplete` and `onTurnStep`.
+// `tool.call` is this module's own; `turn.start`, `turn.complete` and `turn.step` already
+// have a hook in `edgee.ts`, and a plugin may not register one event twice without a
+// matcher, so that hook calls `onTurnStart`, `onTurnComplete` and `onTurnStep`.
 export function registerSessionMetadata(on: On) {
-  // A /rename since the last turn, and anything a failed call left queued.
-  on("turn.start", async ($, e, next) => {
-    if (!e.agentId) void sync($, true).catch(() => {});
-    return next(e);
-  });
-
   // Subagents' Bash calls count too: they commit on this session's behalf.
   on("tool.call", { tool: "Bash" }, async ($, e, next) => {
     const ran = await next(e);
@@ -50,6 +44,11 @@ export function registerSessionMetadata(on: On) {
     }
     return ran;
   });
+}
+
+// A /rename since the last turn, and anything a failed call left queued.
+export function onTurnStart($: $, agentId: string | undefined): void {
+  if (!agentId) void sync($, true).catch(() => {});
 }
 
 export function onTurnComplete($: $, agentId: string | undefined): void {
