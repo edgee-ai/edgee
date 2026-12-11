@@ -11,7 +11,8 @@
 //! - `check` tests the installed model on this machine: the bundle's reference messages,
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
-//! `edgee launch claude` serves the installed model to its Claude Code session.
+//! `edgee launch claude` serves the installed model to its Claude Code session when it annotates
+//! (`EDGEE_ANNOTATE=1`, or `annotate = true` in the profile).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -394,7 +395,7 @@ fn quick_test(dir: &Path) -> Result<()> {
                 "    {}",
                 style("Change it with EDGEE_REFLEX_DEVICE=gpu, cpu or off · `edgee reflex check` compares the GPU and the CPU").dim()
             );
-            println!("\n  Next: `edgee launch claude` uses it.");
+            println!("\n  Next: `EDGEE_ANNOTATE=1 edgee launch claude` uses it.");
             Ok(())
         }
         _ => {

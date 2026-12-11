@@ -25,15 +25,17 @@ pinned effort when there is one.
 
 ## Annotation mode
 
-`edgee launch claude` has the mod ask, above the prompt, what each turn was:
+`EDGEE_ANNOTATE=1 edgee launch claude` (or `annotate = true` in the profile)
+has the mod ask, above the prompt, what each turn was:
 
 - when a turn ends: how hard it was (low, medium, high, max), then its kind of
   work (debugging, frontend, …);
 - when you send the next message: what that message says about the turn
   before (approval, refinement, correction, abandon, question, new task, other).
 
-It is on by default: `annotate = false` in the profile or `EDGEE_ANNOTATE=0`
-turns it off, and `/edgee annotate off` for the current session.
+It is off by default. `EDGEE_ANNOTATE=0` turns it off for one launch even when
+the profile turns it on, and `/edgee annotate on|off` switches it for the
+current session.
 
 Each question marks what Reflex, running on this machine, suggested, e.g.
 `medium (Reflex)`: the difficulty and kind of work of your message, and for a
