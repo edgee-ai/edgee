@@ -376,6 +376,8 @@ fn user_passes_settings(args: &[String]) -> bool {
         .any(|a| a == "--settings" || a.starts_with("--settings="))
 }
 
+/// The gateway's virtual Smart-routing model: no providers of its own.
+const AUTO_MODEL_ID: &str = "edgee/auto";
 /// Claude Code's default window for a model it doesn't recognize.
 const CLAUDE_ASSUMED_WINDOW: u64 = 200_000;
 /// Smallest `autoCompactWindow` Claude Code accepts; a model with a smaller
@@ -408,13 +410,20 @@ fn model_picker_settings(
     let mut model_settings = serde_json::Map::new();
     let mut models: Vec<_> = available
         .iter()
-        .filter(|m| {
-            m.active && !m.providers.is_empty() && !m.app_subscription_only() && m.produces_text()
-        })
+        .filter(|m| m.active && !m.app_subscription_only() && m.produces_text())
         .filter_map(|m| Some((m.catalog_id()?, m)))
-        .filter(|(id, _)| !fetched || served.contains(id))
+        // The virtual Auto choice has no providers; the gateway lists it only
+        // when the key has a Smart routing strategy, so require that listing.
+        .filter(|(id, m)| {
+            if id == AUTO_MODEL_ID {
+                fetched && served.contains(id)
+            } else {
+                !m.providers.is_empty() && (!fetched || served.contains(id))
+            }
+        })
         .collect();
-    models.sort_by(|a, b| a.0.cmp(&b.0));
+    // Auto leads, as in the gateway's ranked listing; the rest alphabetical.
+    models.sort_by(|a, b| (a.0 != AUTO_MODEL_ID, &a.0).cmp(&(b.0 != AUTO_MODEL_ID, &b.0)));
     for (id, m) in models {
         let window = m.context_limit();
         if window.is_some_and(|w| w < MIN_PICKER_WINDOW) {
@@ -683,6 +692,31 @@ mod tests {
             model(r#"{"model_id":"glm-5","author_id":"zai","display_name":"GLM 5","active":true,"providers":{"zai":{"context_max_size":128000}}}"#),
             model(r#"{"model_id":"tiny","author_id":"x","active":true,"providers":{"x":{"context_max_size":32000}}}"#),
         ]
+    }
+
+    #[test]
+    fn automatic_picker_leads_with_auto_only_when_the_gateway_serves_it() {
+        let mut catalog = curated_catalog().to_vec();
+        catalog.push(model(
+            r#"{"model_id":"auto","author_id":"edgee","display_name":"Auto","active":true,"providers":{}}"#,
+        ));
+        let served = auto(&["zai/glm-5", "edgee/auto", "moonshotai/kimi-k3"]);
+        let settings = model_picker_settings(&catalog, &served, false).unwrap();
+        assert_eq!(
+            picker_models(&settings),
+            ["edgee/auto", "moonshotai/kimi-k3", "zai/glm-5"]
+        );
+        assert_eq!(settings["modelPicker"]["options"][0]["label"], "Auto");
+
+        // No Smart strategy → gateway omits Auto → no row.
+        let served = auto(&["zai/glm-5"]);
+        let settings = model_picker_settings(&catalog, &served, false).unwrap();
+        assert_eq!(picker_models(&settings), ["zai/glm-5"]);
+
+        // Listing not fetched → can't tell a strategy is assigned → no row.
+        let unfetched = util::GatewayModels { ids: vec![], manual: false, fetched: false };
+        let settings = model_picker_settings(&catalog, &unfetched, false).unwrap();
+        assert!(!picker_models(&settings).contains(&"edgee/auto".to_string()));
     }
 
     #[test]
