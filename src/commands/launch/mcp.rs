@@ -18,6 +18,24 @@ pub(super) fn edgee_http_server(token: &str, launch_id: &str) -> serde_json::Val
     })
 }
 
+/// Name of the gateway's org MCP tools server, registered next to `edgee`.
+pub(super) const EDGEE_TOOLS_SERVER_NAME: &str = "edgee-tools";
+
+/// The gateway's `/mcp` endpoint, serving the org's MCP tools to the agent
+/// authenticated by its `ek_` API key.
+pub(super) fn edgee_tools_url(gateway_url: &str) -> String {
+    format!("{}/mcp", gateway_url.trim_end_matches('/'))
+}
+
+/// `edgee-tools` HTTP server entry for JSON MCP configs.
+pub(super) fn edgee_tools_server(gateway_url: &str, api_key: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "http",
+        "url": edgee_tools_url(gateway_url),
+        "headers": { "x-edgee-api-key": api_key }
+    })
+}
+
 /// Told to a member who opted into Edgee MCP when injection is off anyway.
 /// Without this the integration would just silently vanish, which reads as a
 /// bug rather than a deliberate setting. Names the actual source, so a

@@ -749,6 +749,22 @@ and placed before the user's args. Verified against Copilot CLI 1.0.90:
 - **Statusline**: checked on every launch in `~/.copilot/settings.json`, and
   pointed at this binary through `EDGEE_BIN`. See `statusline/copilot.rs`.
 
+## `edgee-tools` — the org's MCP tools on `claude` and `codex`
+
+When the org reports `mcp_tools_available`, `claude` and `codex` launches also
+register an HTTP MCP server named `edgee-tools` at `<gateway_url>/mcp` (the
+same gateway URL the launch routes model traffic to), authenticated with the
+agent's own `x-edgee-api-key`. It is independent of the session-tracking `edgee`
+server: the member's MCP preference and `EDGEE_MCP_INJECTION_DISABLED` do not
+affect it; `EDGEE_MCP_TOOLS_DISABLED=1` turns it off locally.
+
+- **Claude**: added to the same `mcp.json` as `edgee`; `--mcp-config=` is passed
+  whenever either server is present. Never listed in `--allowedTools`: the user
+  approves each call.
+- **Codex**: `-c mcp_servers.edgee-tools.url=…` and
+  `-c mcp_servers.edgee-tools.http_headers={"x-edgee-api-key"=…}`, with no
+  `enabled_tools` restriction.
+
 ## Planned targets (same rules)
 
 | Target | Product | Likely provider | Likely transport |

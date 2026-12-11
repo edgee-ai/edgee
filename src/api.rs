@@ -211,6 +211,12 @@ pub struct Organization {
     pub skip_claude_login: bool,
     #[serde(default)]
     pub skip_codex_login: bool,
+    /// Whether the org has MCP tools for its members to reach through the
+    /// gateway's `/mcp` endpoint. When true, Claude Code and Codex launches
+    /// register the `edgee-tools` server. Absent (older API) deserializes to
+    /// `false` — nothing is registered.
+    #[serde(default)]
+    pub mcp_tools_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -1469,6 +1475,14 @@ fn check_status(resp: &reqwest::Response, action: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // An older API without the field leaves `edgee-tools` unregistered.
+    #[test]
+    fn organization_without_mcp_tools_field_has_none_available() {
+        let org: super::Organization =
+            serde_json::from_str(r#"{"id":"org_1","slug":"acme","name":"Acme"}"#).unwrap();
+        assert!(!org.mcp_tools_available);
+    }
+
     #[tokio::test]
     async fn session_summary_and_end_preserve_opaque_ids() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

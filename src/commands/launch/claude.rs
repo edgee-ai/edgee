@@ -180,9 +180,18 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         super::mcp::print_injection_skipped();
     }
     let use_mcp = wants_mcp && !mcp_disabled;
+    // The org's MCP tools behind the gateway ride the same `mcp.json`, but are
+    // independent of the session-tracking server's gates.
+    let token = creds.user_token.as_deref().unwrap_or("");
+    let mcp_config = mcp_config(
+        use_mcp.then(|| super::mcp::edgee_http_server(token, &session_id)),
+        super::edgee_tools_enabled_with_org(org.as_ref())
+            .then(|| super::mcp::edgee_tools_server(&gateway_url, api_key)),
+    );
+    if let Some(mcp_config) = mcp_config {
+        cmd.arg(mcp_config_arg(&write_mcp_config(&mcp_config)?));
+    }
     if use_mcp {
-        let mcp_config_path = write_mcp_config(&creds, &session_id)?;
-
         // The bundled mods drive the Edgee MCP server, so they ride along with
         // it: no MCP, no mods.
         let mod_dirs = super::claude_mods::prepare(claude_binary.as_ref());
@@ -200,7 +209,6 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             None
         };
         cmd.args(mcp_injection_args(
-            &mcp_config_path,
             system_prompt_path.as_deref(),
             !mod_dirs.is_empty(),
         ));
@@ -247,7 +255,20 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     Ok(())
 }
 
-/// Flags that wire the Edgee MCP server into a session.
+/// `--mcp-config=<file>`, wiring the servers of [`mcp_config`] into a session.
+///
+/// `--mcp-config <configs...>` is **variadic** in Claude Code, so it is passed
+/// as `--flag=value`; see [`mcp_injection_args`].
+fn mcp_config_arg(config_path: &Path) -> OsString {
+    // Built as OsString rather than formatted: paths need not be UTF-8.
+    let mut arg = OsString::from("--mcp-config=");
+    arg.push(config_path);
+    arg
+}
+
+/// Flags that wire the Edgee session-tracking MCP server into a session, on
+/// top of [`mcp_config_arg`]. Only its own tools are pre-approved: the org's
+/// `edgee-tools` are left for the user to approve.
 ///
 /// `--mcp-config <configs...>` and `--allowedTools <tools...>` are **variadic**
 /// in Claude Code, so they are passed as `--flag=value`. Separated by a space,
@@ -272,15 +293,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 /// prompt and only the reroute tools the mod's pane calls are allowed. Without
 /// them, `system_prompt_path` carries the instructions and the metadata tools
 /// are allowed for the model to call.
-fn mcp_injection_args(
-    config_path: &Path,
-    system_prompt_path: Option<&Path>,
-    with_mods: bool,
-) -> Vec<OsString> {
-    // Built as OsString rather than formatted: paths need not be UTF-8.
-    let mut mcp_config = OsString::from("--mcp-config=");
-    mcp_config.push(config_path);
-    let mut args = vec![mcp_config];
+fn mcp_injection_args(system_prompt_path: Option<&Path>, with_mods: bool) -> Vec<OsString> {
+    let mut args = Vec::new();
 
     if let Some(path) = system_prompt_path {
         let mut system_prompt_file = OsString::from("--append-system-prompt-file=");
@@ -545,18 +559,29 @@ fn write_settings_file(settings: &serde_json::Value) -> Result<std::path::PathBu
     Ok(path)
 }
 
-/// Writes an MCP config file to the Edgee config directory with the user's auth token.
-/// Returns the path to the written file.
-fn write_mcp_config(creds: &crate::config::Credentials, launch_id: &str) -> Result<std::path::PathBuf> {
-    let token = creds.user_token.as_deref().unwrap_or("");
-    let mcp_config = serde_json::json!({
-        "mcpServers": { "edgee": super::mcp::edgee_http_server(token, launch_id) }
-    });
+/// The `--mcp-config` content: the session-tracking `edgee` server and the
+/// org's `edgee-tools`, each when given. `None` when there is neither.
+fn mcp_config(
+    edgee: Option<serde_json::Value>,
+    edgee_tools: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut servers = serde_json::Map::new();
+    if let Some(server) = edgee {
+        servers.insert("edgee".to_string(), server);
+    }
+    if let Some(server) = edgee_tools {
+        servers.insert(super::mcp::EDGEE_TOOLS_SERVER_NAME.to_string(), server);
+    }
+    (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }))
+}
 
+/// Writes an MCP config file to the Edgee config directory. It carries the
+/// user's auth token and API key. Returns the path to the written file.
+fn write_mcp_config(mcp_config: &serde_json::Value) -> Result<std::path::PathBuf> {
     let dir = crate::config::config_dir();
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("mcp.json");
-    super::preview::write_file(&path, serde_json::to_string_pretty(&mcp_config)?)?;
+    super::preview::write_file(&path, serde_json::to_string_pretty(mcp_config)?)?;
     Ok(path)
 }
 
@@ -587,7 +612,8 @@ mod tests {
             (Some(Path::new("/tmp/system-prompt.txt")), false),
             (None, true),
         ] {
-            let injected = mcp_injection_args(Path::new("/tmp/mcp.json"), prompt, with_mods);
+            let mut injected = mcp_injection_args(prompt, with_mods);
+            injected.push(mcp_config_arg(Path::new("/tmp/mcp.json")));
 
             assert!(injected.contains(&OsString::from("--mcp-config=/tmp/mcp.json")));
             assert_eq!(
@@ -612,7 +638,7 @@ mod tests {
     }
 
     fn injected(system_prompt: Option<&Path>, with_mods: bool) -> Vec<String> {
-        mcp_injection_args(Path::new("/m"), system_prompt, with_mods)
+        mcp_injection_args(system_prompt, with_mods)
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -645,6 +671,38 @@ mod tests {
         let without_mods = injected(Some(Path::new("/p")), false);
         assert!(without_mods.contains(&"--append-system-prompt-file=/p".to_string()));
         assert!(without_mods.contains(&format!("--allowedTools={EDGEE_ALLOWED_TOOLS}")));
+    }
+
+    fn servers(config: &serde_json::Value) -> Vec<&str> {
+        config["mcpServers"].as_object().unwrap().keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn mcp_config_holds_each_enabled_server() {
+        let edgee = || Some(super::super::mcp::edgee_http_server("tok", "launch"));
+        let tools = || Some(super::super::mcp::edgee_tools_server("https://gw.example/", "ek_123"));
+
+        let both = mcp_config(edgee(), tools()).unwrap();
+        assert_eq!(servers(&both), ["edgee", "edgee-tools"]);
+        assert_eq!(both["mcpServers"]["edgee-tools"]["url"], "https://gw.example/mcp");
+        assert_eq!(both["mcpServers"]["edgee-tools"]["type"], "http");
+        assert_eq!(both["mcpServers"]["edgee-tools"]["headers"]["x-edgee-api-key"], "ek_123");
+
+        assert_eq!(servers(&mcp_config(edgee(), None).unwrap()), ["edgee"]);
+        assert_eq!(servers(&mcp_config(None, tools()).unwrap()), ["edgee-tools"]);
+        assert!(mcp_config(None, None).is_none());
+    }
+
+    // The org's tools are approved by the user, never pre-approved at launch.
+    #[test]
+    fn edgee_tools_are_never_pre_approved() {
+        for with_mods in [false, true] {
+            let allowed = injected(None, with_mods)
+                .into_iter()
+                .find(|a| a.starts_with("--allowedTools="))
+                .unwrap();
+            assert!(!allowed.contains("edgee-tools") && !allowed.contains("edgee_tools"), "{allowed}");
+        }
     }
 
     fn model(json: &str) -> crate::api::GatewayModel {
@@ -868,11 +926,8 @@ mod tests {
     // of bug entirely, regardless of what the prompt text contains.
     #[test]
     fn no_injected_arg_contains_a_newline() {
-        let injected = mcp_injection_args(
-            Path::new("/tmp/mcp.json"),
-            Some(Path::new("/tmp/system-prompt.txt")),
-            false,
-        );
+        let mut injected = mcp_injection_args(Some(Path::new("/tmp/system-prompt.txt")), false);
+        injected.push(mcp_config_arg(Path::new("/tmp/mcp.json")));
 
         for arg in &injected {
             let text = arg.to_string_lossy();
