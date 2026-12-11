@@ -8,12 +8,19 @@
 //   /edgee off                route normally again
 //   /edgee panel              open and focus the side pane: a model selector, each API request and the model that served it
 //   /edgee minimize           fold the pane into one line above the prompt (its [–] and Esc do too; the line's [+] unfolds it)
+//   /edgee annotate [on|off]  open the annotation pane, or switch annotation mode for this session
+//
+// Annotation mode (`edgee launch claude --annotate`): after each turn the band asks how hard the
+// turn was and its kind of work, and after each message what it says about the turn before,
+// showing what Reflex, on this machine, said. A digit answers while the prompt is empty; the
+// answers go to the Edgee API as ground truth for Reflex.
 //
 // It also reports the session's name, repo, commits and pull requests (session-metadata.ts).
 
+import { update } from "claude-code";
 import type { EngineInterface, On, RenderElement, TextProps, BoxProps, TurnStepInput, TurnStepResult } from "claude-code";
-import type { EdgeeModelTotals, EdgeePicker, EdgeeRequest, EdgeeReroute, EdgeeSavings } from "../types/index.d.ts";
-import { onTurnComplete, onTurnStep, registerSessionMetadata } from "./session-metadata";
+import type { EdgeeAnnotatedTurn, EdgeeAnnotation, EdgeeAnnotationField, EdgeeModelTotals, EdgeePicker, EdgeeRequest, EdgeeReflexLabel, EdgeeReroute, EdgeeSavings, EdgeeSuggestion, EdgeeSurvey } from "../types/index.d.ts";
+import { onTurnComplete, onTurnStart, onTurnStep, registerSessionMetadata } from "./session-metadata";
 
 type $ = EngineInterface;
 type Elements = ReturnType<$["ui"]["resolve"]>;
@@ -53,6 +60,25 @@ let savingsRound = 0; // bumped by each turn: an older turn's scheduled refreshe
 const SAVINGS_DELAYS_MS = [3_000, 15_000, 60_000];
 // Start minimized by default; remember an explicit choice across sessions.
 const MINIMIZED_KEY = "minimized";
+const TASK_TYPE_COUNTS_KEY = "taskTypeCounts"; // how often the developer picked each kind of work, across sessions
+const KIND_OF_WORK_CHOICES = 3; // the kinds of work the band offers on keys, before "more…"
+
+// Annotation mode: the gateway's vocabularies, so an answer compares with a label as is.
+const annotation = { plugin: "edgee", key: "annotation" } as const;
+// `reflexLabel` (per turn id): Reflex on this machine's label for the turn's message, written once by the
+// turn.start that sent it. Kept out of `annotation`, which other events rewrite whole: a dispatch reads the
+// state as it stood when it began, so merging a late answer into `annotation` would undo another event's write.
+const ANNOTATE_PANE = "edgee-annotate";
+const TIERS = ["low", "medium", "high", "max"];
+const TASK_TYPES = ["code_review", "debugging", "testing", "documentation", "question", "frontend", "backend", "data", "infrastructure", "refactoring", "other"];
+const REACTIONS = ["approval", "refinement", "correction", "abandon", "question", "new_task", "other"];
+const MESSAGE_QUESTIONS = ["capability", "task_type"]; // what Reflex reads on the message alone
+const KEPT_TURNS = 50;
+const PANE_TURNS = 12;
+const MOD_VERSION = "edgee-mod/annotate-1";
+// A turn's request id is known once its first request completes and its usage row is written.
+const REQUEST_ID_DELAYS_MS = [3_000, 15_000, 60_000];
+let requestIdsRound = 0;
 
 export function register(on: On) {
   registerSessionMetadata(on);
@@ -62,9 +88,16 @@ export function register(on: On) {
     await $.command.register({
       name: COMMAND,
       description: "Route this session to another model through Edgee",
-      argumentHint: "[list [filter] | <model> [effort] [minutes] | off | panel | minimize]",
+      argumentHint: "[list [filter] | <model> [effort] [minutes] | off | panel | minimize | annotate [on|off]]",
     });
     await restoreView($);
+    return result;
+  });
+
+  on("turn.start", async ($, e, next) => {
+    onTurnStart($, e.agentId);
+    const result = await next(e);
+    if (e.agentId === undefined && (await annotationState($)).on) await startTurn($, e.turnId, e.text);
     return result;
   });
 
@@ -72,10 +105,12 @@ export function register(on: On) {
     const result = await next(e);
     onTurnComplete($, e.agentId);
     if (!e.agentId) {
+      lastExchange = { ...lastExchange, reply: e.answer };
       await current($); // drop the reroute once expired, so the pane and band redraw
       // The models are served per session key, known once a request went through.
       const { value } = await $.state.get(picker);
       if (value?.failed && !(await $.state.get(catalog)).value?.length) void loadCatalog($, 1);
+      if ((await annotationState($)).on) await endTurn($, e.turnId, e.isAborted);
     }
     // A subagent's turn too: its requests can land after the main turn ended.
     scheduleSavings($);
@@ -152,24 +187,69 @@ export function register(on: On) {
   on("ui.close", async ($, e, next) => {
     const result = await next(e);
     if (e.id === PANE && e.origin.kind === "person") await setMinimized($, true);
+    if (e.id === ANNOTATE_PANE) await updateAnnotation($, (a) => ({ ...a, pick: undefined }));
     return result;
   });
 
   on("ui.render", { component: "AbovePrompt" }, async ($, e, next) => {
-    if (e.props.hasSurvey || !(await isMinimized($))) return next(e);
-    // The band is shared: draw what the plugins beneath draw, then our line right above the prompt.
+    if (e.props.hasSurvey) return next(e);
+    const asking = await currentSurvey($);
+    const folded = await isMinimized($);
+    if (!asking && !folded) return next(e);
+    // The band is shared: draw what the plugins beneath draw, then the annotation question,
+    // then our line right above the prompt.
     const below = await next(e);
     const elements = $.ui.resolve(e);
-    const line = bandView(elements, {
-      active: await current($),
-      catalog: (await $.state.get(catalog)).value ?? [],
-      recent: (await $.state.get(requests)).value ?? [],
-      totals: (await $.state.get(models)).value ?? {},
-      savings: (await $.state.get(savings)).value,
-      columns: e.props.bodyColumns,
-      clickable: e.viewport?.isFullscreen === true,
-    });
-    return elements.Box({ flexDirection: "column", children: [below, line] });
+    const children = [below];
+    if (asking) children.push(surveyView(elements, asking.survey, asking.turn, asking.choices, e.props.bodyColumns));
+    if (folded) {
+      children.push(bandView(elements, {
+        active: await current($),
+        catalog: (await $.state.get(catalog)).value ?? [],
+        recent: (await $.state.get(requests)).value ?? [],
+        totals: (await $.state.get(models)).value ?? {},
+        savings: (await $.state.get(savings)).value,
+        columns: e.props.bodyColumns,
+        clickable: e.viewport?.isFullscreen === true,
+      }));
+    }
+    return elements.Box({ flexDirection: "column", children });
+  });
+
+  on("ui.render", { component: "Pane", requestId: ANNOTATE_PANE }, async ($, e) => {
+    const a = await annotationState($);
+    const turns = await Promise.all(a.turns.map((t) => withReflex($, t)));
+    return annotationPaneView($.ui.resolve(e), { ...a, turns }, e.props.bodyColumns);
+  });
+
+  // A band answer (`annot:<field>:<turn>:<value>`), a skip (`annot-skip:<turn>`), the kind of
+  // work's "change…" (`annot-change:<turn>`), or a pane row picking the turn to edit.
+  on("ui.press", { plugin: "edgee", element: /^annot(-skip|-change|-focus)?:/ }, async ($, e, next) => {
+    const result = await next(e);
+    const [kind, rest = ""] = splitOnce(e.element, ":");
+    if (kind === "annot") {
+      const [field, turnAndValue = ""] = splitOnce(rest, ":");
+      const [turnId, value = ""] = splitOnce(turnAndValue, ":");
+      await answer($, turnId, field as EdgeeAnnotationField, value);
+      // A digit typed first in an empty prompt answers the band and is not typed: say what it saved, and
+      // how to change it, so a message that began with a number does not go unnoticed.
+      $.ui.toast(`Saved: ${SURVEY_FIELDS[field as EdgeeAnnotationField] ?? field} → ${human(value)} · /edgee annotate to change`);
+    } else if (kind === "annot-skip") await skipSurvey($);
+    else if (kind === "annot-change") await openAnnotationPane($, rest, "task_type");
+    else await updateAnnotation($, (a) => ({ ...a, focus: rest, pick: undefined }));
+    return result;
+  });
+
+  // A pick saves at once. Opened for one question (the band's "change…"), the pane then closes
+  // and the keyboard goes back to the prompt; opened with /edgee annotate, it stays for more.
+  on("ui.select", { plugin: "edgee", element: /^annot-select:/ }, async ($, e, next) => {
+    const result = await next(e);
+    const [field, turnId = ""] = splitOnce(splitOnce(e.element, ":")[1], ":");
+    await answer($, turnId, field as EdgeeAnnotationField, e.value);
+    $.ui.toast(`Saved: ${SURVEY_FIELDS[field as EdgeeAnnotationField] ?? field} → ${human(e.value)}`);
+    const { pick } = await annotationState($);
+    if (pick?.turnId === turnId && pick.field === field) await $.ui.close({ id: ANNOTATE_PANE });
+    return result;
   });
 
   on("command.run", { command: COMMAND }, async ($, e) => {
@@ -179,6 +259,7 @@ export function register(on: On) {
       await minimize($);
       return { text: `Edgee pane minimized: /${COMMAND} panel restores it.` };
     }
+    if (verb === "annotate") return { text: await annotateCommand($, rest[0]) };
     const sessionId = await $.env.get("EDGEE_SESSION_ID");
     if (!sessionId) {
       return { text: "Not running under Edgee. Start Claude Code with `edgee launch claude`." };
@@ -837,6 +918,436 @@ function bandView({ Box, Text, Button }: Elements, { active, catalog, recent, to
             : Text({ dimColor: true, children: "/edgee panel" }),
         ],
       }),
+    ],
+  });
+}
+
+// ── Annotation mode ──────────────────────────────────────────────────────────
+
+// The session's annotation state; on by default when `edgee launch claude --annotate` set EDGEE_ANNOTATE.
+async function annotationState($: $): Promise<EdgeeAnnotation> {
+  const { value } = await $.state.get(annotation);
+  return value ?? updateAnnotation($, (a) => a);
+}
+
+// Every change goes through `update`: it writes only over the version it read and, when another event wrote
+// in between (an answer while a label refresh waited on the API), applies the change again to what stands.
+// A plain read-then-set would put back the snapshot its dispatch read and drop the other write.
+async function updateAnnotation($: $, change: (a: EdgeeAnnotation) => EdgeeAnnotation): Promise<EdgeeAnnotation> {
+  const on = (await $.env.get("EDGEE_ANNOTATE")) === "1";
+  return update($, annotation, (a) => change(a ?? { on, turns: [], surveys: [] }));
+}
+
+function updateTurn(a: EdgeeAnnotation, turnId: string, change: (t: EdgeeAnnotatedTurn) => EdgeeAnnotatedTurn): EdgeeAnnotation {
+  return { ...a, turns: a.turns.map((t) => (t.turnId === turnId ? change(t) : t)) };
+}
+
+// A new message: it says something about the turn before, so the band asks that first. What
+// the band still asked about older turns goes; the pane keeps those turns for later.
+// The developer's last message and the agent's last answer this session: what Reflex reads the next message's
+// reaction against. In this module's memory only, never stored or sent but to the local socket; a reload forgets it.
+let lastExchange: { message?: string; reply?: string } = {};
+
+async function startTurn($: $, turnId: string, text: string): Promise<void> {
+  const startedAt = await $.clock.now();
+  const follows = (await annotationState($)).turns.length > 0;
+  const exchange = follows ? { ...lastExchange } : undefined;
+  lastExchange = { message: text };
+  await updateAnnotation($, (a) => {
+    const previous = a.turns.at(-1);
+    const turn: EdgeeAnnotatedTurn = { turnId, startedAt, follows: Boolean(previous), suggested: {}, answers: {} };
+    return { ...a, turns: [...a.turns, turn].slice(-KEPT_TURNS), surveys: previous ? [{ field: "reaction", turnId }] : [], notice: undefined };
+  });
+  void askReflex($, turnId, text, exchange).catch(() => {});
+  scheduleRequestIds($);
+}
+
+// Reflex on this machine, when launch serves it (EDGEE_REFLEX_SOCKET): the message's difficulty and kind of
+// work as it is sent, so the band's suggestions are there when the turn ends, and for a follow-up its reaction
+// to the turn before, read with that exchange. The text goes to that local socket only. Still loading, or not
+// there: the band asks without a suggestion. A model without the reaction (an older bundle) refuses the
+// question (422): the message's questions are asked again alone.
+async function askReflex($: $, turnId: string, text: string, exchange?: { message?: string; reply?: string }): Promise<void> {
+  const socketPath = await $.env.get("EDGEE_REFLEX_SOCKET");
+  if (!socketPath || !text?.trim()) return;
+  const ask = (withExchange: boolean) =>
+    $.http.fetch("http://reflex/v1/label", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(
+        withExchange
+          ? { text, questions: [...MESSAGE_QUESTIONS, "reaction_context"], previous: exchange?.message ?? null, reply: exchange?.reply ?? null }
+          : { text, questions: MESSAGE_QUESTIONS },
+      ),
+      socketPath,
+    });
+  let response = await ask(Boolean(exchange));
+  if (exchange && response.status === 422) response = await ask(false);
+  const label = response.ok ? parseReflexLabel(JSON.parse(response.text)) : null;
+  if (label) await $.state.set({ plugin: "edgee", key: "reflexLabel", id: turnId }, label);
+}
+
+// The turn as the band, the pane and the saved answer show it: with Reflex on this machine's suggestions,
+// when it answered.
+async function withReflex($: $, turn: EdgeeAnnotatedTurn): Promise<EdgeeAnnotatedTurn> {
+  const { value: label } = await $.state.get({ plugin: "edgee", key: "reflexLabel", id: turn.turnId });
+  if (!label) return turn;
+  return {
+    ...turn,
+    suggested: {
+      ...turn.suggested,
+      tier: { value: label.tier, source: "reflex" },
+      ...(label.taskType ? { task_type: { value: label.taskType, source: "reflex" as const } } : {}),
+      ...(label.reaction ? { reaction: { value: label.reaction, source: "reflex" as const } } : {}),
+    },
+  };
+}
+
+// Reflex's answer as the mod keeps it, or null when it is not one: only the values the questions offer.
+function parseReflexLabel(body: unknown): EdgeeReflexLabel | null {
+  const answers = (body as { answers?: Record<string, Record<string, unknown>> })?.answers;
+  const tier = answers?.capability?.tier;
+  const confidence = answers?.capability?.confidence;
+  if (typeof tier !== "string" || !TIERS.includes(tier) || typeof confidence !== "number") return null;
+  const choice = answers?.task_type?.choice;
+  const reaction = answers?.reaction_context?.choice;
+  const probabilities = answers?.task_type?.probabilities;
+  const likeliest = probabilities && typeof probabilities === "object"
+    ? Object.entries(probabilities as Record<string, unknown>)
+      .filter((entry): entry is [string, number] => TASK_TYPES.includes(entry[0]) && typeof entry[1] === "number")
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, KIND_OF_WORK_CHOICES)
+      .map(([value]) => value)
+    : [];
+  const run = String((body as { run?: unknown }).run ?? "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 80);
+  return {
+    tier,
+    confidence: Math.min(1, Math.max(0, confidence)),
+    ...(typeof choice === "string" && TASK_TYPES.includes(choice) ? { taskType: choice } : {}),
+    ...(likeliest.length ? { taskTypes: likeliest } : {}),
+    ...(typeof reaction === "string" && REACTIONS.includes(reaction) ? { reaction } : {}),
+    run,
+  };
+}
+
+// A turn ended: ask how hard it was and its kind of work, after any question still open about its message.
+async function endTurn($: $, turnId: string, aborted: boolean): Promise<void> {
+  const a = await updateAnnotation($, (a) => ({
+    ...updateTurn(a, turnId, (t) => ({ ...t, ended: true, aborted })),
+    surveys: [...a.surveys, { field: "tier", turnId }, { field: "task_type", turnId }],
+  }));
+  const turn = a.turns.find((t) => t.turnId === turnId);
+  if (turn && aborted) void saveAnswers($, turn, []).catch(() => {});
+  scheduleRequestIds($);
+}
+
+// The question the band asks now: the first one still unanswered about a turn the mod knows.
+async function currentSurvey($: $): Promise<{ survey: EdgeeSurvey; turn: EdgeeAnnotatedTurn; choices: string[] } | null> {
+  const { value: a } = await $.state.get(annotation);
+  if (!a?.on) return null;
+  for (const survey of a.surveys) {
+    const turn = a.turns.find((t) => t.turnId === survey.turnId);
+    if (!turn || turn.answers[survey.field] !== undefined) continue;
+    const shown = await withReflex($, turn);
+    const choices = survey.field === "task_type" ? survey.choices ?? await kindOfWorkChoices($, shown) : vocabulary(survey.field);
+    return { survey, turn: shown, choices };
+  }
+  return null;
+}
+
+// The kinds of work the band offers on keys, likeliest first: Reflex's top ones when it answered on this
+// machine, else the suggestion; then those the developer picks most, then the usual ones. "other" only
+// when a classifier proposed it: as a filler it tells nothing.
+async function kindOfWorkChoices($: $, turn: EdgeeAnnotatedTurn): Promise<string[]> {
+  const { value: label } = await $.state.get({ plugin: "edgee", key: "reflexLabel", id: turn.turnId });
+  const suggested = turn.suggested.task_type?.value;
+  const counts = await kindOfWorkCounts($);
+  const mostUsed = Object.keys(counts).filter((v) => TASK_TYPES.includes(v)).sort((x, y) => (counts[y] ?? 0) - (counts[x] ?? 0));
+  const ordered = [...(label?.taskTypes ?? []), ...(suggested ? [suggested] : []), ...mostUsed, ...TASK_TYPES.filter((v) => v !== "other")];
+  // The suggestion always leads: it is the one the band marks.
+  const unique = [...new Set(suggested ? [suggested, ...ordered] : ordered)];
+  return unique.slice(0, KIND_OF_WORK_CHOICES);
+}
+
+async function kindOfWorkCounts($: $): Promise<Record<string, number>> {
+  try {
+    const stored = await $.store.get(TASK_TYPE_COUNTS_KEY);
+    return stored && typeof stored === "object" ? (stored as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function countKindOfWork($: $, value: string): Promise<void> {
+  try {
+    const counts = await kindOfWorkCounts($);
+    await $.store.set(TASK_TYPE_COUNTS_KEY, { ...counts, [value]: (counts[value] ?? 0) + 1 });
+  } catch {
+    // An ordering hint: losing a count only reorders the band's choices.
+  }
+}
+
+async function answer($: $, turnId: string, field: EdgeeAnnotationField, value: string): Promise<void> {
+  if (!vocabulary(field).includes(value)) return;
+  const a = await annotationState($);
+  if (!a.turns.some((t) => t.turnId === turnId)) return;
+  const chosen = value;
+  if (field === "task_type") await countKindOfWork($, chosen);
+  const updated = await updateAnnotation($, (a) => ({
+    ...updateTurn(a, turnId, (t) => ({ ...t, answers: { ...t.answers, [field]: chosen } })),
+    surveys: a.surveys.filter((s) => !(s.turnId === turnId && s.field === field)),
+  }));
+  const saved = updated.turns.find((t) => t.turnId === turnId)!;
+  await fixKindOfWorkChoices($);
+  await saveAnswers($, saved, [...new Set([...(saved.unsaved ?? []), field])]);
+}
+
+async function skipSurvey($: $): Promise<void> {
+  const asking = await currentSurvey($);
+  if (!asking) return;
+  const { survey } = asking;
+  await updateAnnotation($, (a) => ({ ...a, surveys: a.surveys.filter((s) => !(s.turnId === survey.turnId && s.field === survey.field)) }));
+  await fixKindOfWorkChoices($);
+}
+
+// The kind of work's choices are fixed as it becomes the band's question (its difficulty answered or
+// skipped, by when the turn's labels are usually in): a label landing later must not reorder them under
+// the developer's finger, where a digit would pick another value than the one read.
+async function fixKindOfWorkChoices($: $): Promise<void> {
+  const a = await annotationState($);
+  const next = a.surveys.find((s) => a.turns.find((t) => t.turnId === s.turnId)?.answers[s.field] === undefined);
+  const turn = a.turns.find((t) => t.turnId === next?.turnId);
+  if (next?.field !== "task_type" || next.choices || !turn) return;
+  const choices = await kindOfWorkChoices($, await withReflex($, turn));
+  await updateAnnotation($, (a) => ({
+    ...a,
+    surveys: a.surveys.map((s) => (s.turnId === next.turnId && s.field === "task_type" && !s.choices ? { ...s, choices } : s)),
+  }));
+}
+
+// Sends the turn's answers for `fields` (and whether it was interrupted) to the Edgee API. A
+// failure keeps them unsaved: the next label refresh sends them again.
+async function saveAnswers($: $, stored: EdgeeAnnotatedTurn, fields: EdgeeAnnotationField[]): Promise<void> {
+  const sessionId = await $.env.get("EDGEE_SESSION_ID");
+  if (!sessionId) return;
+  const turn = await withReflex($, stored);
+  const { value: reflex } = await $.state.get({ plugin: "edgee", key: "reflexLabel", id: turn.turnId });
+  const args: Record<string, unknown> = {
+    sessionId,
+    turnStartedAt: new Date(turn.startedAt).toISOString(),
+    modVersion: MOD_VERSION,
+    ...(turn.requestId ? { requestId: turn.requestId } : {}),
+    ...(turn.aborted ? { aborted: true } : {}),
+    ...(reflex
+      ? {
+        reflex: {
+          tier: reflex.tier,
+          confidence: reflex.confidence,
+          run: reflex.run,
+          ...(reflex.taskType ? { taskType: reflex.taskType } : {}),
+          ...(reflex.reaction ? { reaction: reflex.reaction } : {}),
+        },
+      }
+      : {}),
+  };
+  const suggested: Record<string, EdgeeSuggestion> = {};
+  for (const field of fields) {
+    const value = turn.answers[field];
+    if (value === undefined) continue;
+    args[field === "task_type" ? "taskType" : field] = value;
+    if (turn.suggested[field]) suggested[field] = turn.suggested[field]!;
+  }
+  if (Object.keys(suggested).length) args.suggested = suggested;
+  try {
+    await callEdgee($, "annotateTurn", args);
+    await updateAnnotation($, (a) => updateTurn(a, turn.turnId, (t) => ({ ...t, unsaved: (t.unsaved ?? []).filter((f) => !fields.includes(f)) })));
+  } catch (err) {
+    await updateAnnotation($, (a) => ({
+      ...updateTurn(a, turn.turnId, (t) => ({ ...t, unsaved: [...new Set([...(t.unsaved ?? []), ...fields])] })),
+      notice: `Annotation not saved yet: ${errorText(err)}`,
+    }));
+  }
+}
+
+// Matches the session's turns to the gateway's requests a few times after a turn starts or ends, as savings
+// does: a saved answer carries its turn's request id.
+function scheduleRequestIds($: $): void {
+  const round = ++requestIdsRound;
+  for (const ms of REQUEST_ID_DELAYS_MS) {
+    $.clock.after(ms, () => {
+      if (round === requestIdsRound) void matchRequestIds($).catch(() => {});
+    });
+  }
+}
+
+// What the mod reads of listSessionTurns' rows: the turn start and its request id. Their labels are not
+// suggestions: only Reflex suggests.
+type ListedTurn = { turnStartedAt: string; requestId?: string };
+
+async function matchRequestIds($: $): Promise<void> {
+  const sessionId = await $.env.get("EDGEE_SESSION_ID");
+  const a = await annotationState($);
+  if (!sessionId || !a.on || a.turns.length === 0) return;
+  const value = (await callEdgee($, "listSessionTurns", {
+    sessionId,
+    turnStarts: a.turns.map((t) => new Date(t.startedAt).toISOString()),
+  })) as { turns?: ListedTurn[] } | null;
+  // By turn start, not position: turns started or dropped while the API answered shift the positions.
+  const listed = new Map((Array.isArray(value?.turns) ? value.turns : []).map((row) => [row.turnStartedAt, row]));
+  await updateAnnotation($, (current) => ({
+    ...current,
+    turns: current.turns.map((t) => {
+      const requestId = listed.get(new Date(t.startedAt).toISOString())?.requestId;
+      return requestId ? { ...t, requestId } : t;
+    }),
+  }));
+  // Answers a failed call left unsaved go out again, now with the matched request id.
+  for (const turn of (await annotationState($)).turns) {
+    if (turn.unsaved?.length) await saveAnswers($, turn, turn.unsaved);
+  }
+}
+
+async function openAnnotationPane($: $, focus?: string, field?: EdgeeAnnotationField): Promise<string> {
+  await updateAnnotation($, (a) => ({
+    ...a,
+    focus: focus ?? a.focus,
+    pick: focus && field ? { turnId: focus, field } : undefined,
+  }));
+  void matchRequestIds($).catch(() => {});
+  const opened = await $.ui.open({ id: ANNOTATE_PANE, title: "Edgee annotations", focus: true, closeOnEscape: true });
+  return opened.isPlaced ? "Edgee annotations pane opened." : `Edgee annotations pane waits: ${opened.reason}`;
+}
+
+async function annotateCommand($: $, arg: string | undefined): Promise<string> {
+  if (arg === "on" || arg === "off") {
+    await updateAnnotation($, (a) => ({ ...a, on: arg === "on", surveys: arg === "on" ? a.surveys : [] }));
+    if (arg === "off") return "Annotation off for this session.";
+    const launched = (await $.env.get("EDGEE_ANNOTATE")) === "1";
+    return launched
+      ? "Annotation on: the band asks about each turn."
+      : "Annotation on: the band asks about each turn. Reflex's suggestions need `edgee launch claude --annotate`.";
+  }
+  if (!(await $.env.get("EDGEE_SESSION_ID"))) return "Not running under Edgee. Start Claude Code with `edgee launch claude --annotate`.";
+  return openAnnotationPane($);
+}
+
+function vocabulary(field: EdgeeAnnotationField): string[] {
+  return field === "tier" ? TIERS : field === "task_type" ? TASK_TYPES : REACTIONS;
+}
+
+// `new_task` → `new task`.
+function human(value: string): string {
+  return value.replaceAll("_", " ");
+}
+
+function suggestionText(suggestion: EdgeeSuggestion | undefined): string {
+  return suggestion ? `Reflex: ${human(suggestion.value)}` : "no suggestion yet";
+}
+
+const SURVEY_QUESTIONS: Record<EdgeeAnnotationField, string> = {
+  tier: "How hard was the last turn?",
+  task_type: "Kind of work for the last turn?",
+  reaction: "Your message, about the turn before?",
+};
+
+const SURVEY_FIELDS: Record<EdgeeAnnotationField, string> = {
+  tier: "difficulty",
+  task_type: "kind of work",
+  reaction: "reaction",
+};
+
+// One question above the prompt: a digit answers while the prompt is empty, 0 skips. The suggested choice is
+// marked with who proposed it; the kind of work offers its likeliest choices, then "more…" for the picker.
+function surveyView({ Box, Text, Button }: Elements, survey: EdgeeSurvey, turn: EdgeeAnnotatedTurn, choices: string[], columns: number): RenderElement {
+  const suggestion = turn.suggested[survey.field];
+  const button = (key: string, label: string, hotkey: string, marked = false) =>
+    marked
+      ? Button({ key, label, hotkey, plain: true, onPress: () => {}, children: [Text({ color: ACCENT, bold: true, children: label })] })
+      : Button({ key, label, hotkey, plain: true, onPress: () => {} });
+  const options = choices.map((value, i) => {
+    const suggested = value === suggestion?.value;
+    const label = suggested ? `${human(value)} (Reflex)` : human(value);
+    return button(`annot:${survey.field}:${turn.turnId}:${value}`, label, String(i + 1), suggested);
+  });
+  if (survey.field === "task_type") options.push(button(`annot-change:${turn.turnId}`, "more…", String(choices.length + 1)));
+  return Box({
+    flexDirection: "row",
+    flexWrap: "wrap",
+    columnGap: 2,
+    width: columns,
+    children: [
+      Text({ color: ACCENT, bold: true, children: "◆ Annotate" }),
+      Text({ children: SURVEY_QUESTIONS[survey.field] }),
+      ...options,
+      button(`annot-skip:${turn.turnId}`, "skip", "0"),
+    ],
+  });
+}
+
+// The focused turn's three fields as pickers, to set or fix an answer at any time, with the keys
+// that work them; then the session's turns with what each classifier said and what the
+// developer answered. The pickers come first so a short pane never scrolls them out of view.
+function annotationPaneView(elements: Elements, a: EdgeeAnnotation, columns: number): RenderElement {
+  const { Box, Text, Button } = elements;
+  const turns = a.turns.slice(-PANE_TURNS);
+  const focus = a.turns.find((t) => t.turnId === a.focus) ?? turns.at(-1);
+  const answered = a.turns.filter((t) => Object.keys(t.answers).length > 0).length;
+  const fields: EdgeeAnnotationField[] = ["tier", "task_type", "reaction"];
+  const asked = focus ? fields.filter((f) => f !== "reaction" || focus.follows) : []; // a first message reacts to nothing
+  // The keyboard starts on the question the pane was opened for, else the first unanswered one.
+  const start = a.pick?.turnId === focus?.turnId ? a.pick?.field : asked.find((f) => !focus?.answers[f]);
+  const rows = turns.map((t, i) => {
+    const said = fields.map((f) => t.answers[f] ?? "·").map(human).join(" · ");
+    const proposed = fields.map((f) => (t.suggested[f] ? human(t.suggested[f]!.value) : "·")).join(" · ");
+    return Box({
+      flexDirection: "row",
+      children: [
+        Text({ color: t.turnId === focus?.turnId ? ACCENT : undefined, children: t.turnId === focus?.turnId ? "▶ " : "  " }),
+        Button({ key: `annot-focus:${t.turnId}`, label: `#${a.turns.length - turns.length + i + 1} ${clockTime(t.startedAt)}`, plain: true, onPress: () => {} }),
+        Text({ dimColor: true, children: `  suggested ${proposed}` }),
+        Text({ children: `  you ${said}${t.aborted ? "  (interrupted)" : ""}${t.unsaved?.length ? "  (unsaved)" : ""}` }),
+      ],
+    });
+  });
+  const editor: RenderElement[] = [];
+  if (focus && "Select" in elements) {
+    for (const field of asked) {
+      const options = vocabulary(field).map((value) => ({ value, label: human(value) }));
+      const mine = focus.answers[field];
+      editor.push(Box({ flexDirection: "row", columnGap: 1, children: [
+        Text({ children: SURVEY_QUESTIONS[field] }),
+        mine
+          ? Text({ color: ACCENT, children: `✓ you: ${human(mine)}` })
+          : Text({ dimColor: true, children: `(${suggestionText(focus.suggested[field])})` }),
+      ] }));
+      editor.push(elements.Select({
+        key: `annot-select:${field}:${focus.turnId}`,
+        options,
+        value: mine ?? focus.suggested[field]?.value,
+        ...(field === start ? { autoFocus: true as const } : {}),
+        onSelect: () => {},
+      }));
+    }
+    const closing = a.pick?.turnId === focus.turnId;
+    editor.push(Text({ dimColor: true, children: closing
+      ? "↑↓ choose · Enter saves and goes back to the prompt · Esc cancels"
+      : "↑↓ choose · Enter saves · Tab next question · Esc back to the prompt" }));
+  }
+  return Box({
+    flexDirection: "column",
+    width: columns,
+    children: [
+      Box({ flexDirection: "row", justifyContent: "space-between", children: [
+        Text({ color: ACCENT, bold: true, children: "◆ EDGEE ANNOTATIONS" }),
+        Text({ dimColor: true, children: `${a.on ? "on" : "off"} · ${answered}/${a.turns.length} turns answered` }),
+      ] }),
+      ...(editor.length ? [Box({ flexDirection: "column", borderStyle: "round", borderColor: ACCENT, paddingX: 1, children: [
+        Text({ bold: true, children: `Turn #${a.turns.indexOf(focus!) + 1} · ${clockTime(focus!.startedAt)}` }),
+        ...editor,
+      ] })] : []),
+      ...(a.notice ? [Text({ color: "red", children: a.notice })] : []),
+      Box({ marginTop: 1, children: [Text({ dimColor: true, children: "Turns · suggested and you: difficulty · kind of work · reaction (Tab to a turn, Enter to edit it)" })] }),
+      ...(rows.length ? rows : [Text({ dimColor: true, italic: true, children: "no turn yet" })]),
     ],
   });
 }

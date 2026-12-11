@@ -11,6 +11,7 @@ Edgee gateway. It calls the session reroute tools of the Edgee MCP server that
 /edgee off                         route normally again
 /edgee panel                       open and focus the side pane
 /edgee minimize                    fold the pane into one line above the prompt
+/edgee annotate [on|off]           open the annotation pane, or switch annotation mode
 ```
 
 `<model>` matches an exact id (`qwen/qwen3-coder-next`), a bare name
@@ -21,6 +22,36 @@ the request's own reasoning controls pass through. The gateway rejects an
 effort the target model does not support. While a reroute is active, the
 pane's header and the minimized band show `⇄ <model> until HH:MM`, with the
 pinned effort when there is one.
+
+## Annotation mode
+
+`edgee launch claude --annotate` (or `annotate = true` in the profile, or
+`EDGEE_ANNOTATE=1`) has the mod ask, above the prompt, what each turn was:
+
+- when a turn ends: how hard it was (low, medium, high, max), then its kind of
+  work (debugging, frontend, …);
+- when you send the next message: what that message says about the turn
+  before (approval, refinement, correction, abandon, question, new task, other).
+
+Each question marks what Reflex, running on this machine, suggested, e.g.
+`medium (Reflex)`: the difficulty and kind of work of your message, and for a
+follow-up its reaction, judged with the exchange before it. Reflex is the only
+source of suggestions: while it loads, or without a model installed, the band
+asks without one. The kind of work offers its three likeliest values on 1–3
+(Reflex's top three, else the ones you pick most) and the full list on 4 (`more…`); they
+are fixed when the question comes up, so a label arriving later never moves
+them. A digit answers while the prompt is empty, `0` skips, and nothing ever
+blocks the prompt. Each answer shows what it saved in a toast: a message that
+starts with a number, typed in an empty prompt, answers the band instead. `/edgee annotate` opens a pane listing the session's turns, where a
+picker sets or fixes any answer: ↑↓ choose, Enter saves, Tab moves to the next
+question or turn, Esc goes back to the prompt. Opened from the band's `more…`,
+the pane closes on the pick.
+
+Answers go to the Edgee API (`annotateTurn`) as labels only, never text, with
+Reflex's label, keyed to the gateway's turn start (`listSessionTurns`, read for
+its request ids only). The launch also sends
+`x-edgee-annotate: 1`, which has the gateway ask the reaction question. Without
+the Edgee MCP integration the mod does not load, and the launch says so.
 
 ## Requests pane
 
