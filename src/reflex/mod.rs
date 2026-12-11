@@ -11,8 +11,11 @@
 
 mod encode;
 mod head;
+#[cfg(unix)]
+pub mod proxy;
 mod qwen3;
-pub mod server;
+pub mod session;
+pub mod turns;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -227,7 +230,7 @@ pub struct Capability {
     pub thresholds: Vec<f64>,
 }
 
-/// One question's answer, as `POST /v1/label` gives it.
+/// One question's answer.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Answer {
@@ -324,21 +327,45 @@ pub fn installed_in(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>>
     Ok(found)
 }
 
-/// Reflex served for one Claude Code session (`edgee launch claude --annotate`): on a Unix
-/// socket in a new folder only this user can open, removed with it when dropped. The model
-/// loads in the background; until it is ready the server answers 503 and the mod falls back
-/// to the gateway's labels. Prints nothing: Claude Code owns the terminal.
+/// Reflex run for one Claude Code session (`edgee launch claude`): a proxy on
+/// 127.0.0.1 that Claude Code sends its requests through to the gateway, which has Reflex label
+/// each turn they start and hands the label on with the request ([`proxy`]), and the labels
+/// for the mod on a Unix socket in a new folder only this user can open, removed with it when
+/// dropped ([`session`]). The model loads in the background; a turn that starts before it is
+/// ready gets no label. Prints nothing: Claude Code owns the terminal.
 #[cfg(unix)]
 pub struct OnDevice {
+    /// Where the mod reads turn labels: `EDGEE_REFLEX_SOCKET`.
     pub socket: PathBuf,
+    /// Where Claude Code sends its requests: `ANTHROPIC_BASE_URL`.
+    pub base_url: String,
     pub run: String,
     _folder: tempfile::TempDir,
 }
 
 #[cfg(unix)]
 impl OnDevice {
-    /// Serves the bundle in `bundle` on `device` in `dtype` ([`SessionDevice::resolve`]).
-    pub fn start(bundle: PathBuf, device: Device, dtype: DType) -> Result<Self> {
+    /// Serves the bundle in `bundle` on `device` in `dtype` ([`SessionDevice::resolve`]), and
+    /// the proxy to `gateway`.
+    pub fn start(bundle: PathBuf, device: Device, dtype: DType, gateway: &str) -> Result<Self> {
+        let run = bundle
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let session = session::Session::default();
+        session.load(move || Bundle::load(&bundle, &device, dtype), |_| {});
+        Self::serve(session, run, gateway)
+    }
+
+    /// The same, with [`session::Simulated`] in place of a model: for trying a session end to
+    /// end without one (`EDGEE_REFLEX_SIMULATE=1`, debug builds only).
+    #[cfg(debug_assertions)]
+    pub fn simulated(gateway: &str) -> Result<Self> {
+        let session = session::Session::ready(session::Simulated);
+        Self::serve(session, "simulated".to_string(), gateway)
+    }
+
+    fn serve(session: session::Session, run: String, gateway: &str) -> Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         // Created private (tempfile's default follows the umask), before the socket exists.
         let folder = tempfile::Builder::new()
@@ -347,15 +374,16 @@ impl OnDevice {
             .tempdir()?;
         let socket = folder.path().join("reflex.sock");
         let listener = tokio::net::UnixListener::bind(&socket)?;
-        let run = bundle
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let server = server::Server::default();
-        server.load(move || Bundle::load(&bundle, &device, dtype), |_| {});
-        tokio::spawn(server.serve_unix(listener));
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        proxy_listener.set_nonblocking(true)?;
+        let base_url = format!("http://{}", proxy_listener.local_addr()?);
+        let proxy_listener = tokio::net::TcpListener::from_std(proxy_listener)?;
+        let proxy = proxy::Proxy::new(gateway, session.clone())?;
+        tokio::spawn(session.serve_unix(listener));
+        tokio::spawn(proxy.serve(proxy_listener));
         Ok(Self {
             socket,
+            base_url,
             run,
             _folder: folder,
         })
@@ -387,8 +415,7 @@ pub fn session_dtype(device: &Device) -> DType {
 }
 
 /// Where sessions run Reflex, from `EDGEE_REFLEX_DEVICE`: `auto` (the default: the GPU when
-/// there is one, else the CPU), `gpu`, `cpu`, or `off` (no Reflex on this machine: the
-/// gateway's suggestions only). `edgee reflex check` says which suits the machine.
+/// there is one, else the CPU), `gpu`, `cpu`, or `off` (no Reflex on this machine). `edgee reflex check` says which suits the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDevice {
     Auto,
@@ -706,20 +733,22 @@ mod tests {
     async fn a_session_serves_from_a_private_folder_removed_after_it() {
         use std::os::unix::fs::PermissionsExt;
 
-        // No bundle there: the server starts anyway, answers 503 and says why.
+        // No bundle there: the proxy starts anyway, and turns go unlabelled.
         let reflex = OnDevice::start(
             PathBuf::from("/nonexistent/reflex-run"),
             Device::Cpu,
             DType::F32,
+            "http://127.0.0.1:1",
         )
         .unwrap();
+        assert!(reflex.base_url.starts_with("http://127.0.0.1:"));
+        assert_eq!(reflex.run, "reflex-run");
         let folder = reflex.socket.parent().unwrap().to_path_buf();
         assert!(reflex.socket.exists());
         assert_eq!(
             std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert_eq!(reflex.run, "reflex-run");
         drop(reflex);
         assert!(!folder.exists());
     }
