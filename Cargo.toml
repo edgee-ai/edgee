@@ -50,9 +50,22 @@ sha2 = "0.10"
 tar = "0.4.46"
 flate2 = "1.1.10"
 
+# On-device turn classifier (`edgee reflex`), behind the `reflex` feature
+candle-core = { version = "0.11.1", optional = true }
+candle-nn = { version = "0.11.1", optional = true }
+indicatif = { version = "0.18.4", optional = true }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
+# Its local server (already in the tree through hudsucker)
+hyper = { version = "1.9.0", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1.20", features = ["tokio"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 which = "8"
 
 [features]
 default = ["self-update"]
 self-update = ["dep:self_update"]
+# `edgee reflex`: Edgee's turn classifier, run on this machine (CPU)
+reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:hyper", "dep:hyper-util", "dep:indicatif"]
+# ...and on the Mac's GPU
+reflex-metal = ["reflex", "candle-core/metal", "candle-nn/metal"]
