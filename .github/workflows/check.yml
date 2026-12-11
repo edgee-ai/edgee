@@ -49,6 +49,21 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
 
+  # Reflex (`edgee reflex`, launch's local proxy) is behind the `reflex` feature, which the jobs
+  # above leave out.
+  reflex:
+    name: reflex (clippy + tests)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets --features reflex -- -D warnings
+      - run: "cargo test --features reflex --lib reflex::"
+
   machete:
     name: cargo machete
     runs-on: ubuntu-latest
