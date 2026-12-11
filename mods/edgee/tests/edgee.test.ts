@@ -780,7 +780,7 @@ describe("edgee", () => {
     expect(listed.length + saved.length).toBe(0);
 
     const reply = await $.command.run({ command: "edgee", args: "annotate on" } as any);
-    expect(reply.text).toMatch(/Reflex's suggestions need `edgee launch claude`/);
+    expect(reply.text).toMatch(/Reflex's suggestions need `EDGEE_ANNOTATE=1 edgee launch claude`/);
     await turn("t2");
     expect(await band.find({ type: "Text", text: /How hard/ })).toBeDefined();
     await $.command.run({ command: "edgee", args: "annotate off" } as any);

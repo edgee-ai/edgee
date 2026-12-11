@@ -10,7 +10,7 @@
 //   /edgee minimize           fold the pane into one line above the prompt (its [–] and Esc do too; the line's [+] unfolds it)
 //   /edgee annotate [on|off]  open the annotation pane, or switch annotation mode for this session
 //
-// Annotation mode (`edgee launch claude`): after each turn the band asks how hard the
+// Annotation mode (`EDGEE_ANNOTATE=1 edgee launch claude`): after each turn the band asks how hard the
 // turn was and its kind of work, and after each message what it says about the turn before,
 // showing what Reflex, on this machine, said. A digit answers while the prompt is empty; the
 // answers go to the Edgee API as ground truth for Reflex.
@@ -922,7 +922,7 @@ function bandView({ Box, Text, Button }: Elements, { active, catalog, recent, to
 
 // ── Annotation mode ──────────────────────────────────────────────────────────
 
-// The session's annotation state; on by default when `edgee launch claude` set EDGEE_ANNOTATE (unless turned off).
+// The session's annotation state; on from the start when `edgee launch claude` set EDGEE_ANNOTATE (annotation turned on).
 async function annotationState($: $): Promise<EdgeeAnnotation> {
   const { value } = await $.state.get(annotation);
   return value ?? updateAnnotation($, (a) => a);
@@ -1209,7 +1209,7 @@ async function annotateCommand($: $, arg: string | undefined): Promise<string> {
     const launched = (await $.env.get("EDGEE_ANNOTATE")) === "1";
     return launched
       ? "Annotation on: the band asks about each turn."
-      : "Annotation on: the band asks about each turn. Reflex's suggestions need `edgee launch claude`.";
+      : "Annotation on: the band asks about each turn. Reflex's suggestions need `EDGEE_ANNOTATE=1 edgee launch claude`.";
   }
   if (!(await $.env.get("EDGEE_SESSION_ID"))) return "Not running under Edgee. Start Claude Code with `edgee launch claude`.";
   return openAnnotationPane($);

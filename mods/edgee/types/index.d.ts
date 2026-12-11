@@ -24,7 +24,7 @@ export type EdgeeModelTotals = { requests: number; input: number; cached: number
 // Nano-USD from session analytics; null is unavailable, never an assumed zero.
 export type EdgeeSavings = { compression: number | null; rerouting: number | null; remaining: number | null; stale?: boolean };
 
-// Annotation mode (`edgee launch claude`): the developer's own labels on each turn.
+// Annotation mode (`EDGEE_ANNOTATE=1 edgee launch claude`): the developer's own labels on each turn.
 export type EdgeeAnnotationField = "tier" | "task_type" | "reaction";
 
 // A label Reflex, on this machine, proposed for a field.

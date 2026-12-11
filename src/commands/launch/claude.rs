@@ -339,10 +339,10 @@ fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
     }
 }
 
-/// Whether this launch annotates its turns: on, unless `EDGEE_ANNOTATE`, else the profile's
-/// `annotate`, turns it off.
+/// Whether this launch annotates its turns: `EDGEE_ANNOTATE`, else the profile's `annotate`,
+/// else off.
 fn annotate_turns(env: Option<bool>, profile: Option<bool>) -> bool {
-    env.or(profile).unwrap_or(true)
+    env.or(profile).unwrap_or(false)
 }
 
 /// The session's gateway headers plus the one marking it annotated.
@@ -751,9 +751,9 @@ mod tests {
     }
 
     #[test]
-    fn annotation_is_on_unless_the_env_then_the_profile_turns_it_off() {
-        assert!(annotate_turns(None, None));
-        assert!(!annotate_turns(None, Some(false)));
+    fn annotation_is_off_unless_the_env_then_the_profile_turns_it_on() {
+        assert!(!annotate_turns(None, None));
+        assert!(annotate_turns(None, Some(true)));
         assert!(annotate_turns(Some(true), Some(false)));
         assert!(!annotate_turns(Some(false), Some(true)));
     }
