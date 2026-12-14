@@ -625,15 +625,19 @@ fn write_mcp_config_in(dir: &Path, mcp_config: &serde_json::Value) -> Result<Mcp
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    // `create` accepts an existing symlink to a directory. Refuse it, so the
+    // chmod and the stale sweep below never act outside this directory.
+    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        anyhow::bail!("refusing to write MCP config: {} is a symlink", dir.display());
+    }
+    // `create` leaves an existing directory's mode alone.
+    #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        builder.mode(0o700);
-        builder.create(dir)?;
-        // `create` leaves an existing directory's mode alone.
+        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
-    builder.create(dir)?;
 
     remove_stale_mcp_configs(dir);
     // Earlier versions wrote one shared, possibly world-readable `mcp.json`
@@ -668,15 +672,26 @@ fn write_mcp_config_in(dir: &Path, mcp_config: &serde_json::Value) -> Result<Mcp
     Ok(guard)
 }
 
+/// Removes per-launch config files (`mcp-*.json`) older than
+/// [`STALE_MCP_CONFIG_AGE`]. Anything else in `dir`, symlinks included, is left alone.
 fn remove_stale_mcp_configs(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let is_config = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("mcp-") && name.ends_with(".json"));
+        if !is_config {
+            continue;
+        }
+        // `DirEntry::metadata` does not follow symlinks.
         let stale = entry
             .metadata()
-            .and_then(|m| m.modified())
             .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > STALE_MCP_CONFIG_AGE);
         if stale {
@@ -698,6 +713,7 @@ fn write_system_prompt_file(system_prompt: &str) -> Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn mcp_config_files_are_private_unique_and_removed() {
@@ -723,7 +739,48 @@ mod tests {
         assert!(!path.exists());
         assert!(b.path().exists());
     }
-    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_config_dir_symlink_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("home");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = root.path().join("mcp-configs");
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+
+        let config = serde_json::json!({ "mcpServers": {} });
+        assert!(write_mcp_config_in(&dir, &config).is_err());
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "symlink target mode must be untouched");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stale_sweep_removes_only_old_mcp_config_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - 2 * STALE_MCP_CONFIG_AGE;
+        let touch = |name: &str, modified: std::time::SystemTime| {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path).unwrap().set_modified(modified).unwrap();
+            path
+        };
+        let stale = touch("mcp-1-2-3.json", old);
+        let fresh = touch("mcp-4-5-6.json", std::time::SystemTime::now());
+        let foreign = touch(".bashrc", old);
+        let old_dir = dir.path().join("mcp-dir.json");
+        std::fs::create_dir(&old_dir).unwrap();
+
+        remove_stale_mcp_configs(dir.path());
+
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(foreign.exists(), "non-config files must survive the sweep");
+        assert!(old_dir.exists());
+    }
 
     // Claude Code's `--mcp-config <configs...>` and `--allowedTools <tools...>`
     // are variadic: passed as `--flag value`, commander swallows every following
