@@ -211,6 +211,12 @@ pub struct Organization {
     pub skip_claude_login: bool,
     #[serde(default)]
     pub skip_codex_login: bool,
+    /// Whether the org has MCP tools for its members to reach through the
+    /// gateway's `/mcp` endpoint. When true, Claude Code and Codex launches
+    /// register the `edgee-mcp-gateway` server. Absent (older API) deserializes to
+    /// `false` — nothing is registered.
+    #[serde(default)]
+    pub mcp_tools_available: bool,
 }
 
 #[derive(Deserialize)]
