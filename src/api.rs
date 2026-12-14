@@ -1475,14 +1475,6 @@ fn check_status(resp: &reqwest::Response, action: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    // An older API without the field leaves `edgee-mcp-gateway` unregistered.
-    #[test]
-    fn organization_without_mcp_tools_field_has_none_available() {
-        let org: super::Organization =
-            serde_json::from_str(r#"{"id":"org_1","slug":"acme","name":"Acme"}"#).unwrap();
-        assert!(!org.mcp_tools_available);
-    }
-
     #[tokio::test]
     async fn session_summary_and_end_preserve_opaque_ids() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

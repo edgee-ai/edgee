@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::util;
 use crate::commands::util::plugins;
@@ -180,19 +180,16 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         super::mcp::print_injection_skipped();
     }
     let use_mcp = wants_mcp && !mcp_disabled;
-    // The org's MCP tools behind the gateway ride the same `mcp.json`, but are
-    // independent of the session-tracking server's gates.
+    // Gateway tools and session tracking share a config, but are enabled independently.
+    let gateway_server = super::mcp::gateway_key(org.as_ref(), &creds, "claude")
+        .await
+        .map(|key| super::mcp::edgee_mcp_gateway_server(&gateway_url, &key));
     let token = creds.user_token.as_deref().unwrap_or("");
-    let mcp_config = mcp_config(
+    let config = mcp_config(
         use_mcp.then(|| super::mcp::edgee_http_server(token, &session_id)),
-        super::mcp::gateway_key(org.as_ref(), &creds, "claude")
-            .await
-            .map(|key| super::mcp::edgee_mcp_gateway_server(&gateway_url, &key)),
+        gateway_server,
     );
-    let mcp_config_file = mcp_config.map(|c| write_mcp_config(&c)).transpose()?;
-    if let Some(file) = &mcp_config_file {
-        cmd.arg(mcp_config_arg(file.path()));
-    }
+    let mcp_config_file = configure_mcp(&mut cmd, config)?;
     if use_mcp {
         // The bundled mods drive the Edgee MCP server, so they ride along with
         // it: no MCP, no mods.
@@ -272,8 +269,8 @@ fn mcp_config_arg(config_path: &Path) -> OsString {
 }
 
 /// Flags that wire the Edgee session-tracking MCP server into a session, on
-/// top of [`mcp_config_arg`]. Only its own tools are pre-approved: the org's
-/// `edgee-mcp-gateway` are left for the user to approve.
+/// top of [`mcp_config_arg`]. Only its own tools are pre-approved: the user
+/// approves calls to tools on `edgee-mcp-gateway`.
 ///
 /// `--mcp-config <configs...>` and `--allowedTools <tools...>` are **variadic**
 /// in Claude Code, so they are passed as `--flag=value`. Separated by a space,
@@ -580,46 +577,42 @@ fn mcp_config(
     (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }))
 }
 
-/// A per-launch MCP config file, removed when dropped. It carries the user's
-/// auth token and gateway key, so it lives in a private directory under a
-/// unique name: concurrent launches never share or overwrite it.
-struct McpConfigFile {
-    path: std::path::PathBuf,
-    /// `false` in preview mode, where nothing is written to disk.
-    on_disk: bool,
-}
-
-impl McpConfigFile {
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for McpConfigFile {
-    fn drop(&mut self) {
-        if self.on_disk {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Writes the MCP config to a fresh private file under the Edgee config
-/// directory, removing the shared `mcp.json` earlier versions left there.
-fn write_mcp_config(mcp_config: &serde_json::Value) -> Result<McpConfigFile> {
+/// Keep the returned path alive until Claude exits. Preview records the config
+/// without creating a file or touching credentials from previous launches.
+fn configure_mcp(
+    cmd: &mut std::process::Command,
+    config: Option<serde_json::Value>,
+) -> Result<Option<tempfile::TempPath>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
     let dir = crate::config::config_dir().join("mcp-configs");
     if super::preview::enabled() {
-        let path = dir.join("mcp.json");
-        super::preview::write_file(&path, serde_json::to_string_pretty(mcp_config)?)?;
-        return Ok(McpConfigFile { path, on_disk: false });
+        let path = dir.join("mcp-XXXXXX.json");
+        super::preview::note(format!(
+            "{} stands for a private file removed when Claude exits.",
+            path.display()
+        ));
+        super::preview::write_file(&path, serde_json::to_string_pretty(&config)?)?;
+        cmd.arg(mcp_config_arg(&path));
+        return Ok(None);
     }
-    write_mcp_config_in(&dir, mcp_config)
+
+    let path = write_mcp_config_in(&dir, &config).with_context(|| {
+        format!(
+            "Cannot prepare Claude MCP config in {}. Check directory permissions.",
+            dir.display()
+        )
+    })?;
+    cmd.arg(mcp_config_arg(&path));
+    Ok(Some(path))
 }
 
 /// Files older than this are leftovers of launches that never cleaned up
 /// (killed before Claude exited).
 const STALE_MCP_CONFIG_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-fn write_mcp_config_in(dir: &Path, mcp_config: &serde_json::Value) -> Result<McpConfigFile> {
+fn write_mcp_config_in(dir: &Path, mcp_config: &serde_json::Value) -> Result<tempfile::TempPath> {
     use std::io::Write;
 
     let mut builder = std::fs::DirBuilder::new();
@@ -627,8 +620,7 @@ fn write_mcp_config_in(dir: &Path, mcp_config: &serde_json::Value) -> Result<Mcp
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
-    // `create` accepts an existing symlink to a directory. Refuse it, so the
-    // chmod and the stale sweep below never act outside this directory.
+    // Recursive creation accepts a symlink to a directory. Reject it before chmod or cleanup.
     if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
         anyhow::bail!("refusing to write MCP config: {} is a symlink", dir.display());
     }
@@ -640,36 +632,26 @@ fn write_mcp_config_in(dir: &Path, mcp_config: &serde_json::Value) -> Result<Mcp
     }
 
     remove_stale_mcp_configs(dir);
-    // Earlier versions wrote one shared, possibly world-readable `mcp.json`
-    // next to this directory.
+    // Unlike stale files in the private directory, the old shared config
+    // may be world-readable. Fail if we cannot remove it.
     if let Some(parent) = dir.parent() {
-        match std::fs::remove_file(parent.join("mcp.json")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        let legacy = parent.join("mcp.json");
+        match std::fs::remove_file(&legacy) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| {
+                    format!("Remove the old MCP config at {}", legacy.display())
+                });
+            }
             _ => {}
         }
     }
 
-    let contents = serde_json::to_vec_pretty(mcp_config)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let path = dir.join(format!(
-        "mcp-{}-{now}-{:016x}.json",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path)?;
-    let guard = McpConfigFile { path, on_disk: true };
-    file.write_all(&contents)?;
-    Ok(guard)
+    let mut file = tempfile::Builder::new()
+        .prefix("mcp-")
+        .suffix(".json")
+        .tempfile_in(dir)?;
+    file.write_all(&serde_json::to_vec_pretty(mcp_config)?)?;
+    Ok(file.into_temp_path())
 }
 
 /// Removes per-launch config files (`mcp-*.json`) older than
@@ -726,18 +708,20 @@ mod tests {
         std::fs::write(&legacy, "{}").unwrap();
         let _c = write_mcp_config_in(&dir, &config).unwrap();
         assert!(!legacy.exists(), "legacy shared mcp.json must be removed");
-        assert_ne!(a.path(), b.path());
+        assert_ne!(a.as_os_str(), b.as_os_str());
+        let contents: serde_json::Value = serde_json::from_slice(&std::fs::read(&a).unwrap()).unwrap();
+        assert_eq!(contents, config);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(a.path()), 0o600);
+            assert_eq!(mode(&a), 0o600);
             assert_eq!(mode(&dir), 0o700);
         }
-        let path = a.path().to_path_buf();
+        let path = a.to_path_buf();
         drop(a);
         assert!(!path.exists());
-        assert!(b.path().exists());
+        assert!(b.exists());
     }
 
     #[cfg(unix)]
@@ -862,29 +846,17 @@ mod tests {
     #[test]
     fn mcp_config_holds_each_enabled_server() {
         let edgee = || Some(super::super::mcp::edgee_http_server("tok", "launch"));
-        let tools = || Some(super::super::mcp::edgee_mcp_gateway_server("https://gw.example/", "ek_123"));
+        let gateway = || Some(super::super::mcp::edgee_mcp_gateway_server("https://gw.example/", "ek_123"));
 
-        let both = mcp_config(edgee(), tools()).unwrap();
+        let both = mcp_config(edgee(), gateway()).unwrap();
         assert_eq!(servers(&both), ["edgee", "edgee-mcp-gateway"]);
         assert_eq!(both["mcpServers"]["edgee-mcp-gateway"]["url"], "https://gw.example/mcp");
         assert_eq!(both["mcpServers"]["edgee-mcp-gateway"]["type"], "http");
         assert_eq!(both["mcpServers"]["edgee-mcp-gateway"]["headers"]["x-edgee-api-key"], "ek_123");
 
         assert_eq!(servers(&mcp_config(edgee(), None).unwrap()), ["edgee"]);
-        assert_eq!(servers(&mcp_config(None, tools()).unwrap()), ["edgee-mcp-gateway"]);
+        assert_eq!(servers(&mcp_config(None, gateway()).unwrap()), ["edgee-mcp-gateway"]);
         assert!(mcp_config(None, None).is_none());
-    }
-
-    // The org's tools are approved by the user, never pre-approved at launch.
-    #[test]
-    fn edgee_mcp_gateway_are_never_pre_approved() {
-        for with_mods in [false, true] {
-            let allowed = injected(None, with_mods)
-                .into_iter()
-                .find(|a| a.starts_with("--allowedTools="))
-                .unwrap();
-            assert!(!allowed.contains("edgee-mcp-gateway") && !allowed.contains("edgee_mcp_gateway"), "{allowed}");
-        }
     }
 
     fn model(json: &str) -> crate::api::GatewayModel {

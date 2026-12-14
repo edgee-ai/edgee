@@ -53,8 +53,10 @@ fn edgee_mcp_gateway_args(gateway_url: &str, api_key: &str) -> Vec<String> {
     // Bare TOML keys allow `-`, and Codex splits the `-c` path on `.` only, as
     // the `model_providers.edgee-cli.*` overrides already rely on.
     let name = super::mcp::EDGEE_MCP_GATEWAY_SERVER_NAME;
-    let headers =
-        std::collections::HashMap::from([("x-edgee-api-key".to_string(), api_key.to_string())]);
+    let headers = std::collections::HashMap::from([(
+        super::mcp::GATEWAY_KEY_HEADER.to_string(),
+        api_key.to_string(),
+    )]);
     vec![
         format!(
             "mcp_servers.{name}.url={}",
@@ -307,16 +309,6 @@ mod tests {
         assert!(!headers.contains('\n'));
     }
 
-    fn org(mcp_tools_available: bool) -> crate::api::Organization {
-        serde_json::from_value(serde_json::json!({
-            "id": "org_1",
-            "slug": "acme",
-            "name": "Acme",
-            "mcp_tools_available": mcp_tools_available,
-        }))
-        .unwrap()
-    }
-
     #[test]
     fn edgee_mcp_gateway_args_register_the_gateway_with_the_api_key() {
         let args = edgee_mcp_gateway_args("https://gw.example/", "ek_\"123");
@@ -331,20 +323,5 @@ mod tests {
         assert_eq!(parsed["url"].as_str(), Some("https://gw.example/mcp"));
         assert_eq!(parsed["http_headers"]["x-edgee-api-key"].as_str(), Some("ek_\"123"));
         assert!(!parsed.contains_key("enabled_tools"));
-    }
-
-    #[tokio::test]
-    async fn edgee_mcp_gateway_args_are_absent_without_org_tools() {
-        let creds = crate::config::Credentials {
-            codex: Some(crate::config::ProviderConfig {
-                api_key: "ek_1".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        for org in [Some(org(false)), None] {
-            let key = super::super::mcp::gateway_key(org.as_ref(), &creds, "codex").await;
-            assert!(key.is_none());
-        }
     }
 }

@@ -763,9 +763,9 @@ private MCP tools. This keeps the selected model key and connection preference.
 If the refresh fails, shared tools and model requests can still use the cached
 key. `edgee print-config` never refreshes keys.
 
-- **Claude**: added to the same `mcp.json` as `edgee`; `--mcp-config=` is passed
-  whenever either server is present. Never listed in `--allowedTools`: the user
-  approves each call.
+- **Claude**: `--mcp-config=` points to a private per-launch file in `mcp-configs/`
+  when either server is present. Edgee removes it when Claude exits. Gateway
+  tools are not listed in `--allowedTools`: the user approves each call.
 - **Codex**: `-c mcp_servers.edgee-mcp-gateway.url=…` and
   `-c mcp_servers.edgee-mcp-gateway.http_headers={"x-edgee-api-key"=…}`, with no
   `enabled_tools` restriction.

@@ -105,44 +105,47 @@ async fn select_gateway_key<'a>(
     Some(Cow::Borrowed(cached))
 }
 
+/// Select the MCP credential without changing the model key used by this launch.
+/// Only legacy keys need a refresh, and preview never makes a request.
 pub(super) async fn gateway_key<'a>(
     org: Option<&crate::api::Organization>,
     creds: &'a Credentials,
     provider: &str,
 ) -> Option<Cow<'a, str>> {
-    let cached = creds.provider_api_key(provider)?;
-    let user_id = creds.user_id.as_deref();
-    let refresh = async {
-        let client = crate::api::ApiClient::new(creds.user_token.as_deref()?).ok()?;
-        let assistant = login::coding_assistant_name(provider).ok()?;
-        let item = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.get_or_create_key(creds.org_id.as_deref()?, assistant),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let key = item.key?;
-        if key_owner(&key, user_id) != Some(KeyOwner::Current) {
-            return None;
-        }
-        if let Ok(mut file) = crate::config::read_file() {
-            let profile = file.profiles.get_mut(&crate::config::active_profile_name());
-            if profile.is_some_and(|p| cache_reissue(p, creds, provider, &item.id, &key)) {
-                let _ = crate::config::write_file(&file);
-            }
-        }
-        Some(key)
-    };
     select_gateway_key(
         super::edgee_mcp_gateway_enabled_with_org(org),
         super::preview::enabled(),
-        cached,
-        user_id,
-        refresh,
+        creds.provider_api_key(provider)?,
+        creds.user_id.as_deref(),
+        refresh_gateway_key(creds, provider),
     )
     .await
 }
+
+async fn refresh_gateway_key(creds: &Credentials, provider: &str) -> Option<String> {
+    let client = crate::api::ApiClient::new(creds.user_token.as_deref()?).ok()?;
+    let assistant = login::coding_assistant_name(provider).ok()?;
+    let item = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.get_or_create_key(creds.org_id.as_deref()?, assistant),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let key = item.key?;
+    if key_owner(&key, creds.user_id.as_deref()) != Some(KeyOwner::Current) {
+        return None;
+    }
+    if let Ok(mut file) = crate::config::read_file() {
+        let profile = file.profiles.get_mut(&crate::config::active_profile_name());
+        if profile.is_some_and(|p| cache_reissue(p, creds, provider, &item.id, &key)) {
+            let _ = crate::config::write_file(&file);
+        }
+    }
+    Some(key)
+}
+
+pub(super) const GATEWAY_KEY_HEADER: &str = "x-edgee-api-key";
 
 /// The gateway's `/mcp` endpoint, serving the org's MCP tools to the agent.
 pub(super) fn edgee_mcp_gateway_url(gateway_url: &str) -> String {
@@ -154,7 +157,7 @@ pub(super) fn edgee_mcp_gateway_server(gateway_url: &str, api_key: &str) -> serd
     serde_json::json!({
         "type": "http",
         "url": edgee_mcp_gateway_url(gateway_url),
-        "headers": { "x-edgee-api-key": api_key }
+        "headers": { (GATEWAY_KEY_HEADER): api_key }
     })
 }
 
