@@ -188,8 +188,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         super::edgee_mcp_gateway_enabled_with_org(org.as_ref())
             .then(|| super::mcp::edgee_mcp_gateway_server(&gateway_url, api_key)),
     );
-    if let Some(mcp_config) = mcp_config {
-        cmd.arg(mcp_config_arg(&write_mcp_config(&mcp_config)?));
+    let mcp_config_file = mcp_config.map(|c| write_mcp_config(&c)).transpose()?;
+    if let Some(file) = &mcp_config_file {
+        cmd.arg(mcp_config_arg(file.path()));
     }
     if use_mcp {
         // The bundled mods drive the Edgee MCP server, so they ride along with
@@ -245,6 +246,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             anyhow::anyhow!(e)
         }
     })?;
+    // Claude has exited: its credentials file is no longer needed (and
+    // `process::exit` below would skip the drop).
+    drop(mcp_config_file);
 
     super::print_session_stats(&creds, &session_id, "Claude").await;
 
@@ -575,14 +579,109 @@ fn mcp_config(
     (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }))
 }
 
-/// Writes an MCP config file to the Edgee config directory. It carries the
-/// user's auth token and API key. Returns the path to the written file.
-fn write_mcp_config(mcp_config: &serde_json::Value) -> Result<std::path::PathBuf> {
-    let dir = crate::config::config_dir();
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("mcp.json");
-    super::preview::write_file(&path, serde_json::to_string_pretty(mcp_config)?)?;
-    Ok(path)
+/// A per-launch MCP config file, removed when dropped. It carries the user's
+/// auth token and gateway key, so it lives in a private directory under a
+/// unique name: concurrent launches never share or overwrite it.
+struct McpConfigFile {
+    path: std::path::PathBuf,
+    /// `false` in preview mode, where nothing is written to disk.
+    on_disk: bool,
+}
+
+impl McpConfigFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for McpConfigFile {
+    fn drop(&mut self) {
+        if self.on_disk {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Writes the MCP config to a fresh private file under the Edgee config
+/// directory, removing the shared `mcp.json` earlier versions left there.
+fn write_mcp_config(mcp_config: &serde_json::Value) -> Result<McpConfigFile> {
+    let dir = crate::config::config_dir().join("mcp-configs");
+    if super::preview::enabled() {
+        let path = dir.join("mcp.json");
+        super::preview::write_file(&path, serde_json::to_string_pretty(mcp_config)?)?;
+        return Ok(McpConfigFile { path, on_disk: false });
+    }
+    write_mcp_config_in(&dir, mcp_config)
+}
+
+/// Files older than this are leftovers of launches that never cleaned up
+/// (killed before Claude exited).
+const STALE_MCP_CONFIG_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+fn write_mcp_config_in(dir: &Path, mcp_config: &serde_json::Value) -> Result<McpConfigFile> {
+    use std::io::Write;
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(dir)?;
+        // `create` leaves an existing directory's mode alone.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    builder.create(dir)?;
+
+    remove_stale_mcp_configs(dir);
+    // Earlier versions wrote one shared, possibly world-readable `mcp.json`
+    // next to this directory.
+    if let Some(parent) = dir.parent() {
+        match std::fs::remove_file(parent.join("mcp.json")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+
+    let contents = serde_json::to_vec_pretty(mcp_config)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!(
+        "mcp-{}-{now}-{:016x}.json",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    let guard = McpConfigFile { path, on_disk: true };
+    file.write_all(&contents)?;
+    Ok(guard)
+}
+
+fn remove_stale_mcp_configs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_MCP_CONFIG_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Writes the Edgee session system prompt to a file in the Edgee config
@@ -598,6 +697,31 @@ fn write_system_prompt_file(system_prompt: &str) -> Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mcp_config_files_are_private_unique_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("mcp");
+        let config = serde_json::json!({ "mcpServers": {} });
+        let a = write_mcp_config_in(&dir, &config).unwrap();
+        let b = write_mcp_config_in(&dir, &config).unwrap();
+        let legacy = root.path().join("mcp.json");
+        std::fs::write(&legacy, "{}").unwrap();
+        let _c = write_mcp_config_in(&dir, &config).unwrap();
+        assert!(!legacy.exists(), "legacy shared mcp.json must be removed");
+        assert_ne!(a.path(), b.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(a.path()), 0o600);
+            assert_eq!(mode(&dir), 0o700);
+        }
+        let path = a.path().to_path_buf();
+        drop(a);
+        assert!(!path.exists());
+        assert!(b.path().exists());
+    }
     use super::*;
 
     // Claude Code's `--mcp-config <configs...>` and `--allowedTools <tools...>`
