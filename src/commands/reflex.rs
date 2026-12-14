@@ -11,8 +11,12 @@
 //! - `check` tests the installed model on this machine: the bundle's reference messages,
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
-//! `edgee launch claude` serves the installed model to its Claude Code session when it annotates
-//! (`EDGEE_ANNOTATE=1`, or `annotate = true` in the profile).
+//! - `stop` stops Reflex's daemon.
+//!
+//! `edgee launch claude`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
+//! profile), labels its Claude Code session's turns with Reflex's daemon, which loads the
+//! installed model once for every session (started by the first, `edgee reflex daemon`,
+//! hidden), and stops once no session has used it for a while.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -65,6 +69,14 @@ enum Action {
         #[arg(long)]
         model: Option<PathBuf>,
     },
+    /// Stop Reflex's daemon, which serves the model to your Claude Code sessions (the next
+    /// session starts it again)
+    #[cfg(unix)]
+    Stop,
+    /// Run Reflex's daemon in the foreground (`edgee launch claude` starts it in the background)
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Daemon,
 }
 
 pub async fn run(opts: Options) -> Result<()> {
@@ -90,6 +102,17 @@ pub async fn run(opts: Options) -> Result<()> {
         Action::Status => status().await,
         Action::Rm { model } => remove(&reflex::models_dir(), &model),
         Action::Check { details, model } => check(model, details),
+        #[cfg(unix)]
+        Action::Stop => {
+            if reflex::daemon::stop().await? {
+                println!("  {} Reflex's daemon stopped", style("✓").green());
+            } else {
+                println!("  Reflex's daemon is not running");
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        Action::Daemon => reflex::daemon::run().await,
     }
 }
 
@@ -896,6 +919,8 @@ async fn status() -> Result<()> {
     if let Some(line) = latest_line(device, &runs).await {
         println!("\n  {line}");
     }
+    #[cfg(unix)]
+    println!("\n  {}", daemon_line().await);
     let rm = match ids.as_slice() {
         [(only, _)] => (format!("edgee reflex rm {only}"), "remove it"),
         [] => ("edgee reflex rm <run>".to_string(), "remove one"),
@@ -918,6 +943,34 @@ async fn status() -> Result<()> {
         println!("    {command:<width$}   {}", style(what).dim());
     }
     Ok(())
+}
+
+/// Whether Reflex's daemon runs, what it serves and where.
+#[cfg(unix)]
+async fn daemon_line() -> String {
+    let status = match reflex::daemon::socket() {
+        Ok(socket) => reflex_proxy::daemon::status(&socket).await.ok(),
+        Err(_) => None,
+    };
+    match status {
+        None => format!(
+            "{} not running: the next annotated Claude Code session (`EDGEE_ANNOTATE=1`) starts it",
+            style("Daemon ·").bold()
+        ),
+        Some(s) => {
+            let state = match (s.state.as_str(), &s.error) {
+                ("failed", Some(e)) => style(format!("failed: {e}")).yellow(),
+                (state, _) => style(state.to_string()).green(),
+            };
+            format!(
+                "{} {} on the {} · {state} · pid {} · `edgee reflex stop` stops it",
+                style("Daemon ·").bold(),
+                s.run,
+                s.device,
+                s.pid
+            )
+        }
+    }
 }
 
 /// What Edgee publishes for this machine, against what is installed; None when logged out,

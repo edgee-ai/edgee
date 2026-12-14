@@ -63,6 +63,8 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets --features reflex -- -D warnings
       - run: "cargo test --features reflex --lib reflex::"
+      # The local proxy, its sessions and Reflex's daemon: their own crate.
+      - run: cargo test -p reflex-proxy
 
   machete:
     name: cargo machete

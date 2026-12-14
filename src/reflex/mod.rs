@@ -9,13 +9,11 @@
 //! Bundles live under `<data dir>/models/reflex/<run>/` and are never downloaded unless asked:
 //! `edgee reflex pull` installs the release Edgee publishes for this machine.
 
+#[cfg(unix)]
+pub mod daemon;
 mod encode;
 mod head;
-#[cfg(unix)]
-pub mod proxy;
 mod qwen3;
-pub mod session;
-pub mod turns;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,12 +22,16 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokenizers::Tokenizer;
 
 pub use encode::Encoded;
 use head::{Head, HeadConfig};
 use qwen3::{Backbone, Config};
+use reflex_proxy::session::Labeller;
+#[cfg(unix)]
+use reflex_proxy::session::Session;
+pub use reflex_proxy::{Answer, Ask, Label};
 
 /// The `reflex.json` format this build reads.
 pub const FORMAT: u32 = 1;
@@ -204,59 +206,12 @@ impl ExchangeFormat {
     }
 }
 
-/// What to label: a message and, after a turn, the exchange that led to it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Ask<'a> {
-    pub text: &'a str,
-    /// The developer's previous message and the agent's last reply.
-    pub previous: Option<&'a str>,
-    pub reply: Option<&'a str>,
-    /// The questions to answer. None: those on the message, and those on the exchange
-    /// when there is one.
-    pub questions: Option<&'a [String]>,
-}
-
-impl Ask<'_> {
-    pub fn has_exchange(&self) -> bool {
-        self.previous.is_some() || self.reply.is_some()
-    }
-}
-
 /// How the capability question's level probabilities become a tier.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Capability {
     pub question: String,
     pub tiers: Vec<String>,
     pub thresholds: Vec<f64>,
-}
-
-/// One question's answer.
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum Answer {
-    /// The capability: a 0..1 score, its tier, how likely the message needs at least that
-    /// tier, and each level's probability.
-    Capability {
-        score: f64,
-        tier: String,
-        confidence: f64,
-        probabilities: Vec<f64>,
-    },
-    /// Any other question: the likeliest value and each value's probability.
-    Choice {
-        choice: String,
-        confidence: f64,
-        probabilities: BTreeMap<String, f64>,
-    },
-}
-
-/// A message's labels: one answer per question, and what the pass cost.
-#[derive(Debug, Clone, Serialize)]
-pub struct Label {
-    pub run: String,
-    pub answers: BTreeMap<String, Answer>,
-    pub ms: f64,
-    pub tokens: usize,
 }
 
 /// A loaded bundle, ready to label messages.
@@ -329,10 +284,11 @@ pub fn installed_in(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>>
 
 /// Reflex run for one Claude Code session (`edgee launch claude`): a proxy on
 /// 127.0.0.1 that Claude Code sends its requests through to the gateway, which has Reflex label
-/// each turn they start and hands the label on with the request ([`proxy`]), and the labels
-/// for the mod on a Unix socket in a new folder only this user can open, removed with it when
-/// dropped ([`session`]). The model loads in the background; a turn that starts before it is
-/// ready gets no label. Prints nothing: Claude Code owns the terminal.
+/// each turn they start and hands the label on with the request ([`reflex_proxy::proxy`]), and
+/// the labels for the mod on a Unix socket in a new folder only this user can open, removed with
+/// it when dropped ([`reflex_proxy::session`]). The model is Reflex's daemon's, shared by every
+/// session ([`daemon`]); a turn that starts before it is ready gets no label. Prints nothing:
+/// Claude Code owns the terminal.
 #[cfg(unix)]
 pub struct OnDevice {
     /// Where the mod reads turn labels: `EDGEE_REFLEX_SOCKET`.
@@ -340,32 +296,46 @@ pub struct OnDevice {
     /// Where Claude Code sends its requests: `ANTHROPIC_BASE_URL`.
     pub base_url: String,
     pub run: String,
+    /// Where the model runs (`GPU`, `CPU`), when the daemon said.
+    pub device: Option<String>,
+    /// The daemon's model was still loading when the session started.
+    pub loading: bool,
     _folder: tempfile::TempDir,
+    keep_alive: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for OnDevice {
+    fn drop(&mut self) {
+        if let Some(task) = self.keep_alive.take() {
+            task.abort();
+        }
+    }
 }
 
 #[cfg(unix)]
 impl OnDevice {
-    /// Serves the bundle in `bundle` on `device` in `dtype` ([`SessionDevice::resolve`]), and
-    /// the proxy to `gateway`.
-    pub fn start(bundle: PathBuf, device: Device, dtype: DType, gateway: &str) -> Result<Self> {
-        let run = bundle
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let session = session::Session::default();
-        session.load(move || Bundle::load(&bundle, &device, dtype), |_| {});
-        Self::serve(session, run, gateway)
+    /// Labels with Reflex's daemon serving `bundle`, started if needed ([`daemon::ensure`]),
+    /// and serves the proxy to `gateway`.
+    pub async fn start(bundle: PathBuf, gateway: &str) -> Result<Self> {
+        let status = daemon::ensure(&bundle).await?;
+        let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
+        let mut on_device = Self::serve(Session::ready(remote), status.run.clone(), gateway)?;
+        on_device.device = Some(status.device.clone());
+        on_device.loading = !status.is_ready();
+        on_device.keep_alive = Some(tokio::spawn(daemon::keep_alive(bundle)));
+        Ok(on_device)
     }
 
-    /// The same, with [`session::Simulated`] in place of a model: for trying a session end to
+    /// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session end to
     /// end without one (`EDGEE_REFLEX_SIMULATE=1`, debug builds only).
     #[cfg(debug_assertions)]
     pub fn simulated(gateway: &str) -> Result<Self> {
-        let session = session::Session::ready(session::Simulated);
+        let session = Session::ready(reflex_proxy::session::Simulated);
         Self::serve(session, "simulated".to_string(), gateway)
     }
 
-    fn serve(session: session::Session, run: String, gateway: &str) -> Result<Self> {
+    fn serve(session: Session, run: String, gateway: &str) -> Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         // Created private (tempfile's default follows the umask), before the socket exists.
         let folder = tempfile::Builder::new()
@@ -378,14 +348,17 @@ impl OnDevice {
         proxy_listener.set_nonblocking(true)?;
         let base_url = format!("http://{}", proxy_listener.local_addr()?);
         let proxy_listener = tokio::net::TcpListener::from_std(proxy_listener)?;
-        let proxy = proxy::Proxy::new(gateway, session.clone())?;
+        let proxy = reflex_proxy::proxy::Proxy::new(gateway, session.clone())?;
         tokio::spawn(session.serve_unix(listener));
         tokio::spawn(proxy.serve(proxy_listener));
         Ok(Self {
             socket,
             base_url,
             run,
+            device: None,
+            loading: false,
             _folder: folder,
+            keep_alive: None,
         })
     }
 }
@@ -459,6 +432,24 @@ impl SessionDevice {
         };
         let dtype = session_dtype(&device);
         Ok(Some((device, dtype)))
+    }
+}
+
+impl Labeller for Bundle {
+    fn run(&self) -> &str {
+        &self.manifest.run
+    }
+
+    fn questions(&self) -> Vec<String> {
+        self.manifest
+            .questions
+            .iter()
+            .map(|q| q.name.clone())
+            .collect()
+    }
+
+    fn label(&self, ask: &Ask) -> Result<Label> {
+        Bundle::label(self, ask)
     }
 }
 
@@ -733,11 +724,10 @@ mod tests {
     async fn a_session_serves_from_a_private_folder_removed_after_it() {
         use std::os::unix::fs::PermissionsExt;
 
-        // No bundle there: the proxy starts anyway, and turns go unlabelled.
-        let reflex = OnDevice::start(
-            PathBuf::from("/nonexistent/reflex-run"),
-            Device::Cpu,
-            DType::F32,
+        // No model: the proxy starts anyway, and turns go unlabelled.
+        let reflex = OnDevice::serve(
+            Session::default(),
+            "reflex-run".into(),
             "http://127.0.0.1:1",
         )
         .unwrap();

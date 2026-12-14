@@ -1,5 +1,5 @@
 //! Reflex for one Claude Code session: the model, loaded in the background, and the turns it
-//! has labelled. The session's proxy ([`super::proxy`]) shows it each Messages API request on
+//! has labelled. The session's proxy ([`crate::proxy`]) shows it each Messages API request on
 //! its way to the gateway; a request that starts a turn has its message labelled, with the
 //! exchange before it when the model reads one.
 //!
@@ -8,15 +8,14 @@
 //! `answers`), 503 when Reflex could not label it (still loading, failed), or 404 when no
 //! request started a turn with that message.
 //!
-//! The model labels a warm-up message once loaded, so the GPU has compiled its kernels before
-//! the first real one; a turn that starts before then is not labelled. One message is labelled
-//! at a time. Texts are never logged.
+//! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
+//! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
+//! is not labelled. Texts are never logged.
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -24,8 +23,9 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::turns::{Pending, Prompt, Turns};
-use super::{Ask, Bundle, Label};
+use crate::model::Model;
+use crate::turns::{Pending, Prompt, Turns};
+use crate::{Ask, Label};
 
 /// The largest request body the mod's socket reads: a message, cut short anyway.
 const MAX_BODY: usize = 1 << 20;
@@ -37,29 +37,12 @@ const TURN_WAIT: Duration = Duration::from_secs(60);
 const MESSAGE_QUESTIONS: [&str; 2] = ["capability", "task_type"];
 const EXCHANGE_QUESTION: &str = "reaction_context";
 
-/// What a session labels with: a loaded bundle, or a stand-in in tests.
+/// What a session labels with: the CLI's loaded Reflex bundle, Reflex's daemon
+/// ([`crate::daemon::Remote`]), or a stand-in in tests.
 pub trait Labeller: Send + Sync + 'static {
     fn run(&self) -> &str;
     fn questions(&self) -> Vec<String>;
     fn label(&self, ask: &Ask) -> Result<Label>;
-}
-
-impl Labeller for Bundle {
-    fn run(&self) -> &str {
-        &self.manifest.run
-    }
-
-    fn questions(&self) -> Vec<String> {
-        self.manifest
-            .questions
-            .iter()
-            .map(|q| q.name.clone())
-            .collect()
-    }
-
-    fn label(&self, ask: &Ask) -> Result<Label> {
-        Bundle::label(self, ask)
-    }
 }
 
 /// A stand-in for Reflex with fixed rules, for trying a session end to end without a model
@@ -83,7 +66,7 @@ impl Labeller for Simulated {
     fn label(&self, ask: &Ask) -> Result<Label> {
         use std::collections::BTreeMap;
 
-        use super::Answer;
+        use crate::Answer;
 
         let text = ask.text.to_lowercase();
         let words = text.split_whitespace().count();
@@ -151,74 +134,33 @@ impl Labeller for Simulated {
     }
 }
 
-enum State {
-    Loading,
-    Ready(Arc<dyn Labeller>),
-    Failed(String),
-}
-
 /// Reflex for a session: cheap to clone, every clone the same.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Session {
-    state: Arc<RwLock<State>>,
-    /// One message at a time: the machine has one GPU.
-    busy: Arc<Mutex<()>>,
+    /// What labels its turns: the model, loading or loaded.
+    model: Model,
     /// The turns the proxy saw start, and their labels.
     turns: Turns,
 }
 
-impl Default for Session {
-    fn default() -> Self {
-        Self {
-            state: Arc::new(RwLock::new(State::Loading)),
-            busy: Arc::new(Mutex::new(())),
-            turns: Turns::default(),
-        }
-    }
-}
-
 impl Session {
-    /// Loads the labeller on a blocking thread and warms it up; `on_done` hears how it went.
-    /// A panic while loading fails the session like an error does, rather than leaving it
-    /// loading for ever.
+    /// Loads the labeller on a blocking thread and warms it up; `on_done` hears how it went
+    /// ([`Model::load`]).
     pub fn load<L, F>(&self, load: F, on_done: impl FnOnce(&Result<String>) + Send + 'static)
     where
         L: Labeller,
         F: FnOnce() -> Result<L> + Send + 'static,
     {
-        let state = self.state.clone();
-        tokio::task::spawn_blocking(move || {
-            let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load().and_then(|labeller| {
-                    labeller.label(&Ask {
-                        text: "Warm-up.",
-                        ..Ask::default()
-                    })?;
-                    Ok(labeller)
-                })
-            }))
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Reflex: the model crashed while loading")));
-            let outcome = match loaded {
-                Ok(labeller) => {
-                    let run = labeller.run().to_string();
-                    *state.write().unwrap() = State::Ready(Arc::new(labeller));
-                    Ok(run)
-                }
-                Err(e) => {
-                    *state.write().unwrap() = State::Failed(format!("{e:#}"));
-                    Err(e)
-                }
-            };
-            on_done(&outcome);
-        });
+        self.model.load(load, on_done);
     }
 
-    /// A session whose labeller is already loaded: a stand-in for the model.
-    #[cfg(any(test, debug_assertions))]
-    pub(crate) fn ready(labeller: impl Labeller) -> Self {
-        let session = Self::default();
-        *session.state.write().unwrap() = State::Ready(Arc::new(labeller));
-        session
+    /// A session whose labeller is already loaded: Reflex's daemon, or a stand-in for the
+    /// model.
+    pub fn ready(labeller: impl Labeller) -> Self {
+        Self {
+            model: Model::ready(labeller),
+            turns: Turns::default(),
+        }
     }
 
     /// A Messages API request on its way to the gateway: the label of the turn it starts, if
@@ -298,22 +240,17 @@ impl Session {
     /// Labels a turn's message: its difficulty and kind of work, and its reaction to the
     /// exchange before it when there is one and the model was trained on it.
     fn label(&self, prompt: &Prompt) -> Result<Label> {
-        let labeller = match &*self.state.read().unwrap() {
-            State::Ready(l) => l.clone(),
-            State::Loading => bail!("Reflex is loading"),
-            State::Failed(e) => bail!("{e}"),
-        };
         let exchange = prompt.previous.is_some()
-            && labeller.questions().iter().any(|q| q == EXCHANGE_QUESTION);
+            && self
+                .model
+                .questions()?
+                .iter()
+                .any(|q| q == EXCHANGE_QUESTION);
         let mut questions: Vec<String> = MESSAGE_QUESTIONS.map(String::from).to_vec();
         if exchange {
             questions.push(EXCHANGE_QUESTION.to_string());
         }
-        let _one_at_a_time = self
-            .busy
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        labeller.label(&Ask {
+        self.model.label(&Ask {
             text: &prompt.text,
             previous: prompt.previous.as_deref().filter(|_| exchange),
             reply: prompt.reply.as_deref().filter(|_| exchange),
@@ -326,9 +263,9 @@ impl Session {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::super::turns::wait;
-    use super::super::Answer;
     use super::*;
+    use crate::turns::wait;
+    use crate::Answer;
 
     struct Fake;
 

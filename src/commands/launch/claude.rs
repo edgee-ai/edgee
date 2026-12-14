@@ -230,7 +230,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     cmd.env_remove("EDGEE_REFLEX_SOCKET");
     #[cfg(all(feature = "reflex", unix))]
     let on_device = if annotating {
-        start_reflex(&gateway_url)
+        start_reflex(&gateway_url).await
     } else {
         None
     };
@@ -282,11 +282,11 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     Ok(())
 }
 
-/// Serves the installed Reflex model for this session, and the proxy to `gateway` that has it
-/// label each turn, if there is one. Without one Claude Code talks to the gateway directly, and
-/// launch says how to install it.
+/// Labels this session's turns with Reflex's daemon, which serves the installed model to every
+/// session (started now if none runs), through the proxy to `gateway`, if there is a model.
+/// Without one Claude Code talks to the gateway directly, and launch says how to install it.
 #[cfg(all(feature = "reflex", unix))]
-fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
+async fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
     // A stand-in with fixed rules, to try annotation end to end without a model.
     #[cfg(debug_assertions)]
     if crate::config::parse_bool_flag(&std::env::var("EDGEE_REFLEX_SIMULATE").unwrap_or_default())
@@ -313,10 +313,8 @@ fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
         );
         return None;
     };
-    let (device, dtype) = match crate::reflex::SessionDevice::from_env()
-        .and_then(crate::reflex::SessionDevice::resolve)
-    {
-        Ok(Some(chosen)) => chosen,
+    match crate::reflex::SessionDevice::from_env().and_then(crate::reflex::SessionDevice::resolve) {
+        Ok(Some(_)) => {}
         Ok(None) => {
             eprintln!(
                 "  {} off ({}=off): the band asks without suggestions.",
@@ -329,12 +327,13 @@ fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
             eprintln!("  {} {e:#}", console::style("Reflex not started:").yellow());
             return None;
         }
-    };
-    let place = if device.is_cpu() { "CPU" } else { "GPU" };
-    match crate::reflex::OnDevice::start(bundle, device, dtype, gateway) {
+    }
+    match crate::reflex::OnDevice::start(bundle, gateway).await {
         Ok(reflex) => {
+            let place = reflex.device.as_deref().unwrap_or("CPU");
+            let loading = if reflex.loading { ", loading" } else { "" };
             eprintln!(
-                "  {} {} answers on this machine's {place}",
+                "  {} {} answers on this machine's {place} (shared by your sessions{loading})",
                 console::style("Reflex:").dim(),
                 reflex.run
             );

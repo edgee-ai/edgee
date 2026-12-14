@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{watch, Notify};
 
-use super::Label;
+use crate::Label;
 
 /// How many recent turns are kept.
 const KEPT: usize = 16;

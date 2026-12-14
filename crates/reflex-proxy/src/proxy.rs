@@ -20,9 +20,9 @@ use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::json;
 
-use super::session::Session;
-use super::turns::wait;
-use super::{Answer, Label};
+use crate::session::Session;
+use crate::turns::wait;
+use crate::{Answer, Label};
 
 /// Longest a turn's first request waits for Reflex's label before going without it.
 pub const LABEL_BUDGET: Duration = Duration::from_millis(100);
@@ -348,7 +348,7 @@ mod tests {
     async fn a_turns_first_request_carries_reflexs_label_and_the_tool_loop_does_not() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let gateway = gateway(seen.clone()).await;
-        let reflex = Session::ready(super::super::session::Simulated);
+        let reflex = Session::ready(crate::session::Simulated);
         let address = proxy(&gateway, reflex.clone()).await;
 
         send(&address, &turn_start()).await;
@@ -370,18 +370,18 @@ mod tests {
     /// Simulated, too slow for the budget.
     struct Slow;
 
-    impl super::super::session::Labeller for Slow {
+    impl crate::session::Labeller for Slow {
         fn run(&self) -> &str {
             "slow"
         }
 
         fn questions(&self) -> Vec<String> {
-            super::super::session::Simulated.questions()
+            crate::session::Simulated.questions()
         }
 
-        fn label(&self, ask: &super::super::Ask) -> anyhow::Result<Label> {
+        fn label(&self, ask: &crate::Ask) -> anyhow::Result<Label> {
             std::thread::sleep(LABEL_BUDGET * 3);
-            super::super::session::Simulated.label(ask)
+            crate::session::Simulated.label(ask)
         }
     }
 
