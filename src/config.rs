@@ -434,9 +434,9 @@ pub fn plugins_disabled_env_override() -> Option<bool> {
 
 /// The `EDGEE_MCP_TOOLS_DISABLED` env-var override, if set and parseable.
 ///
-/// Local kill switch for the gateway's `edgee-tools` MCP server: `1`/`true`/
+/// Local kill switch for the gateway's `edgee-mcp-gateway` MCP server: `1`/`true`/
 /// `yes`/`on` keeps it out of the launch even when the org has tools
-/// available. See `commands::launch::edgee_tools_enabled_with_org`.
+/// available. See `commands::launch::edgee_mcp_gateway_enabled_with_org`.
 pub fn mcp_tools_disabled_env_override() -> Option<bool> {
     parse_bool_flag(&std::env::var("EDGEE_MCP_TOOLS_DISABLED").ok()?)
 }

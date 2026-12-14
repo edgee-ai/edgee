@@ -47,27 +47,27 @@ fn edgee_mcp_args(token: &str, launch_id: &str) -> Vec<String> {
     args
 }
 
-/// `-c mcp_servers.edgee-tools.*` overrides for the org's MCP tools behind the
+/// `-c mcp_servers.edgee-mcp-gateway.*` overrides for the org's MCP tools behind the
 /// gateway, authenticated by the Codex API key, or none when the org has no
-/// tools for this launch (see `edgee_tools_enabled_with_org`). No
+/// tools for this launch (see `edgee_mcp_gateway_enabled_with_org`). No
 /// `enabled_tools` allowlist: the user approves each call.
-fn edgee_tools_mcp_args(
+fn edgee_mcp_gateway_args(
     org: Option<&crate::api::Organization>,
     gateway_url: &str,
     api_key: &str,
 ) -> Vec<String> {
-    if !super::edgee_tools_enabled_with_org(org) {
+    if !super::edgee_mcp_gateway_enabled_with_org(org) {
         return Vec::new();
     }
     // Bare TOML keys allow `-`, and Codex splits the `-c` path on `.` only, as
     // the `model_providers.edgee-cli.*` overrides already rely on.
-    let name = super::mcp::EDGEE_TOOLS_SERVER_NAME;
+    let name = super::mcp::EDGEE_MCP_GATEWAY_SERVER_NAME;
     let headers =
         std::collections::HashMap::from([("x-edgee-api-key".to_string(), api_key.to_string())]);
     vec![
         format!(
             "mcp_servers.{name}.url={}",
-            plugins::config::toml_string(&super::mcp::edgee_tools_url(gateway_url))
+            plugins::config::toml_string(&super::mcp::edgee_mcp_gateway_url(gateway_url))
         ),
         format!("mcp_servers.{name}.http_headers={}", plugins::config::toml_table(&headers)),
     ]
@@ -198,7 +198,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         cmd.args(["-c", &developer_instructions_arg(&session_id, repo_origin.as_deref(), &session_url)]);
     }
     // The org's MCP tools behind the gateway, independent of the gates above.
-    for arg in edgee_tools_mcp_args(org.as_ref(), &gateway_url, api_key) {
+    for arg in edgee_mcp_gateway_args(org.as_ref(), &gateway_url, api_key) {
         cmd.args(["-c", &arg]);
     }
     if let Some(skills_root) = plugin_report.skills_root.as_ref() {
@@ -325,15 +325,15 @@ mod tests {
     }
 
     #[test]
-    fn edgee_tools_args_register_the_gateway_with_the_api_key() {
+    fn edgee_mcp_gateway_args_register_the_gateway_with_the_api_key() {
         let org = org(true);
-        let args = edgee_tools_mcp_args(Some(&org), "https://gw.example/", "ek_\"123");
+        let args = edgee_mcp_gateway_args(Some(&org), "https://gw.example/", "ek_\"123");
         assert_eq!(args.len(), 2);
 
         let mut parsed = toml::Table::new();
         for arg in &args {
             let table: toml::Table = arg.parse().unwrap();
-            let server = table["mcp_servers"]["edgee-tools"].as_table().unwrap();
+            let server = table["mcp_servers"]["edgee-mcp-gateway"].as_table().unwrap();
             parsed.extend(server.clone());
         }
         assert_eq!(parsed["url"].as_str(), Some("https://gw.example/mcp"));
@@ -342,8 +342,8 @@ mod tests {
     }
 
     #[test]
-    fn edgee_tools_args_are_absent_without_org_tools() {
-        assert!(edgee_tools_mcp_args(Some(&org(false)), "https://gw.example", "ek_1").is_empty());
-        assert!(edgee_tools_mcp_args(None, "https://gw.example", "ek_1").is_empty());
+    fn edgee_mcp_gateway_args_are_absent_without_org_tools() {
+        assert!(edgee_mcp_gateway_args(Some(&org(false)), "https://gw.example", "ek_1").is_empty());
+        assert!(edgee_mcp_gateway_args(None, "https://gw.example", "ek_1").is_empty());
     }
 }

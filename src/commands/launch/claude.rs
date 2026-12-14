@@ -185,8 +185,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let token = creds.user_token.as_deref().unwrap_or("");
     let mcp_config = mcp_config(
         use_mcp.then(|| super::mcp::edgee_http_server(token, &session_id)),
-        super::edgee_tools_enabled_with_org(org.as_ref())
-            .then(|| super::mcp::edgee_tools_server(&gateway_url, api_key)),
+        super::edgee_mcp_gateway_enabled_with_org(org.as_ref())
+            .then(|| super::mcp::edgee_mcp_gateway_server(&gateway_url, api_key)),
     );
     if let Some(mcp_config) = mcp_config {
         cmd.arg(mcp_config_arg(&write_mcp_config(&mcp_config)?));
@@ -268,7 +268,7 @@ fn mcp_config_arg(config_path: &Path) -> OsString {
 
 /// Flags that wire the Edgee session-tracking MCP server into a session, on
 /// top of [`mcp_config_arg`]. Only its own tools are pre-approved: the org's
-/// `edgee-tools` are left for the user to approve.
+/// `edgee-mcp-gateway` are left for the user to approve.
 ///
 /// `--mcp-config <configs...>` and `--allowedTools <tools...>` are **variadic**
 /// in Claude Code, so they are passed as `--flag=value`. Separated by a space,
@@ -560,17 +560,17 @@ fn write_settings_file(settings: &serde_json::Value) -> Result<std::path::PathBu
 }
 
 /// The `--mcp-config` content: the session-tracking `edgee` server and the
-/// org's `edgee-tools`, each when given. `None` when there is neither.
+/// org's `edgee-mcp-gateway`, each when given. `None` when there is neither.
 fn mcp_config(
     edgee: Option<serde_json::Value>,
-    edgee_tools: Option<serde_json::Value>,
+    edgee_mcp_gateway: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
     let mut servers = serde_json::Map::new();
     if let Some(server) = edgee {
         servers.insert("edgee".to_string(), server);
     }
-    if let Some(server) = edgee_tools {
-        servers.insert(super::mcp::EDGEE_TOOLS_SERVER_NAME.to_string(), server);
+    if let Some(server) = edgee_mcp_gateway {
+        servers.insert(super::mcp::EDGEE_MCP_GATEWAY_SERVER_NAME.to_string(), server);
     }
     (!servers.is_empty()).then(|| serde_json::json!({ "mcpServers": servers }))
 }
@@ -680,28 +680,28 @@ mod tests {
     #[test]
     fn mcp_config_holds_each_enabled_server() {
         let edgee = || Some(super::super::mcp::edgee_http_server("tok", "launch"));
-        let tools = || Some(super::super::mcp::edgee_tools_server("https://gw.example/", "ek_123"));
+        let tools = || Some(super::super::mcp::edgee_mcp_gateway_server("https://gw.example/", "ek_123"));
 
         let both = mcp_config(edgee(), tools()).unwrap();
-        assert_eq!(servers(&both), ["edgee", "edgee-tools"]);
-        assert_eq!(both["mcpServers"]["edgee-tools"]["url"], "https://gw.example/mcp");
-        assert_eq!(both["mcpServers"]["edgee-tools"]["type"], "http");
-        assert_eq!(both["mcpServers"]["edgee-tools"]["headers"]["x-edgee-api-key"], "ek_123");
+        assert_eq!(servers(&both), ["edgee", "edgee-mcp-gateway"]);
+        assert_eq!(both["mcpServers"]["edgee-mcp-gateway"]["url"], "https://gw.example/mcp");
+        assert_eq!(both["mcpServers"]["edgee-mcp-gateway"]["type"], "http");
+        assert_eq!(both["mcpServers"]["edgee-mcp-gateway"]["headers"]["x-edgee-api-key"], "ek_123");
 
         assert_eq!(servers(&mcp_config(edgee(), None).unwrap()), ["edgee"]);
-        assert_eq!(servers(&mcp_config(None, tools()).unwrap()), ["edgee-tools"]);
+        assert_eq!(servers(&mcp_config(None, tools()).unwrap()), ["edgee-mcp-gateway"]);
         assert!(mcp_config(None, None).is_none());
     }
 
     // The org's tools are approved by the user, never pre-approved at launch.
     #[test]
-    fn edgee_tools_are_never_pre_approved() {
+    fn edgee_mcp_gateway_are_never_pre_approved() {
         for with_mods in [false, true] {
             let allowed = injected(None, with_mods)
                 .into_iter()
                 .find(|a| a.starts_with("--allowedTools="))
                 .unwrap();
-            assert!(!allowed.contains("edgee-tools") && !allowed.contains("edgee_tools"), "{allowed}");
+            assert!(!allowed.contains("edgee-mcp-gateway") && !allowed.contains("edgee_mcp_gateway"), "{allowed}");
         }
     }
 

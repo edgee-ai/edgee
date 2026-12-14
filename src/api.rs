@@ -213,7 +213,7 @@ pub struct Organization {
     pub skip_codex_login: bool,
     /// Whether the org has MCP tools for its members to reach through the
     /// gateway's `/mcp` endpoint. When true, Claude Code and Codex launches
-    /// register the `edgee-tools` server. Absent (older API) deserializes to
+    /// register the `edgee-mcp-gateway` server. Absent (older API) deserializes to
     /// `false` — nothing is registered.
     #[serde(default)]
     pub mcp_tools_available: bool,
@@ -1475,7 +1475,7 @@ fn check_status(resp: &reqwest::Response, action: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    // An older API without the field leaves `edgee-tools` unregistered.
+    // An older API without the field leaves `edgee-mcp-gateway` unregistered.
     #[test]
     fn organization_without_mcp_tools_field_has_none_available() {
         let org: super::Organization =
