@@ -48,17 +48,8 @@ fn edgee_mcp_args(token: &str, launch_id: &str) -> Vec<String> {
 }
 
 /// `-c mcp_servers.edgee-mcp-gateway.*` overrides for the org's MCP tools behind the
-/// gateway, authenticated by the Codex API key, or none when the org has no
-/// tools for this launch (see `edgee_mcp_gateway_enabled_with_org`). No
-/// `enabled_tools` allowlist: the user approves each call.
-fn edgee_mcp_gateway_args(
-    org: Option<&crate::api::Organization>,
-    gateway_url: &str,
-    api_key: &str,
-) -> Vec<String> {
-    if !super::edgee_mcp_gateway_enabled_with_org(org) {
-        return Vec::new();
-    }
+/// gateway. No `enabled_tools` allowlist: the user approves each call.
+fn edgee_mcp_gateway_args(gateway_url: &str, api_key: &str) -> Vec<String> {
     // Bare TOML keys allow `-`, and Codex splits the `-c` path on `.` only, as
     // the `model_providers.edgee-cli.*` overrides already rely on.
     let name = super::mcp::EDGEE_MCP_GATEWAY_SERVER_NAME;
@@ -198,8 +189,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         cmd.args(["-c", &developer_instructions_arg(&session_id, repo_origin.as_deref(), &session_url)]);
     }
     // The org's MCP tools behind the gateway, independent of the gates above.
-    for arg in edgee_mcp_gateway_args(org.as_ref(), &gateway_url, api_key) {
-        cmd.args(["-c", &arg]);
+    if let Some(key) = super::mcp::gateway_key(org.as_ref(), &creds, "codex").await {
+        for arg in edgee_mcp_gateway_args(&gateway_url, &key) {
+            cmd.args(["-c", &arg]);
+        }
     }
     if let Some(skills_root) = plugin_report.skills_root.as_ref() {
         if let Some(mirror) = plugins::codex_home_mirror() {
@@ -326,8 +319,7 @@ mod tests {
 
     #[test]
     fn edgee_mcp_gateway_args_register_the_gateway_with_the_api_key() {
-        let org = org(true);
-        let args = edgee_mcp_gateway_args(Some(&org), "https://gw.example/", "ek_\"123");
+        let args = edgee_mcp_gateway_args("https://gw.example/", "ek_\"123");
         assert_eq!(args.len(), 2);
 
         let mut parsed = toml::Table::new();
@@ -341,9 +333,18 @@ mod tests {
         assert!(!parsed.contains_key("enabled_tools"));
     }
 
-    #[test]
-    fn edgee_mcp_gateway_args_are_absent_without_org_tools() {
-        assert!(edgee_mcp_gateway_args(Some(&org(false)), "https://gw.example", "ek_1").is_empty());
-        assert!(edgee_mcp_gateway_args(None, "https://gw.example", "ek_1").is_empty());
+    #[tokio::test]
+    async fn edgee_mcp_gateway_args_are_absent_without_org_tools() {
+        let creds = crate::config::Credentials {
+            codex: Some(crate::config::ProviderConfig {
+                api_key: "ek_1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for org in [Some(org(false)), None] {
+            let key = super::super::mcp::gateway_key(org.as_ref(), &creds, "codex").await;
+            assert!(key.is_none());
+        }
     }
 }

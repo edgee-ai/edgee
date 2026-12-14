@@ -185,8 +185,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let token = creds.user_token.as_deref().unwrap_or("");
     let mcp_config = mcp_config(
         use_mcp.then(|| super::mcp::edgee_http_server(token, &session_id)),
-        super::edgee_mcp_gateway_enabled_with_org(org.as_ref())
-            .then(|| super::mcp::edgee_mcp_gateway_server(&gateway_url, api_key)),
+        super::mcp::gateway_key(org.as_ref(), &creds, "claude")
+            .await
+            .map(|key| super::mcp::edgee_mcp_gateway_server(&gateway_url, &key)),
     );
     let mcp_config_file = mcp_config.map(|c| write_mcp_config(&c)).transpose()?;
     if let Some(file) = &mcp_config_file {

@@ -1,6 +1,15 @@
 //! Shared Edgee MCP wiring for CLI agents: the server entry and the
 //! session-tracking instructions.
 
+use std::borrow::Cow;
+use std::future::Future;
+use std::time::Duration;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+use crate::commands::auth::login;
+use crate::config::Credentials;
+
 /// User authentication and launch routing context.
 pub(super) fn edgee_http_headers(token: &str, launch_id: &str) -> std::collections::HashMap<String, String> {
     std::collections::HashMap::from([
@@ -21,8 +30,121 @@ pub(super) fn edgee_http_server(token: &str, launch_id: &str) -> serde_json::Val
 /// Name of the gateway's org MCP tools server, registered next to `edgee`.
 pub(super) const EDGEE_MCP_GATEWAY_SERVER_NAME: &str = "edgee-mcp-gateway";
 
-/// The gateway's `/mcp` endpoint, serving the org's MCP tools to the agent
-/// authenticated by its `ek_` API key.
+/// An unverified launch hint only. The gateway authenticates the JWT and
+/// decides whether the caller can use private tools.
+#[derive(PartialEq, Eq)]
+enum KeyOwner {
+    Legacy,
+    Current,
+    Foreign,
+}
+
+fn key_owner(key: &str, user_id: Option<&str>) -> Option<KeyOwner> {
+    let jwt = key.strip_prefix("sk-edgee-")?;
+    let (header, rest) = jwt.split_once('.')?;
+    let (payload, signature) = rest.split_once('.')?;
+    if header.is_empty() || signature.is_empty() || signature.contains('.') {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let subject = claims.as_object()?.get("sub").and_then(|v| v.as_str());
+    Some(match subject {
+        None => KeyOwner::Legacy,
+        Some(sub) if sub.trim().is_empty() => KeyOwner::Legacy,
+        Some(sub) if user_id.is_some_and(|id| !id.is_empty() && id != sub) => KeyOwner::Foreign,
+        Some(_) => KeyOwner::Current,
+    })
+}
+
+/// Keep the model credential separate: get-or-create can return a different
+/// key. Only cache a reissue of the exact key still in the active profile.
+fn cache_reissue(
+    profile: &mut Credentials,
+    launch: &Credentials,
+    provider: &str,
+    id: &str,
+    key: &str,
+) -> bool {
+    if profile.user_token != launch.user_token || profile.org_id != launch.org_id {
+        return false;
+    }
+    let Ok(Some(current)) = login::provider_config_mut(profile, provider) else {
+        return false;
+    };
+    if id.is_empty()
+        || current.api_key_id.as_deref() != Some(id)
+        || launch.provider_api_key(provider) != Some(current.api_key.as_str())
+    {
+        return false;
+    }
+    key.clone_into(&mut current.api_key);
+    true
+}
+
+async fn select_gateway_key<'a>(
+    enabled: bool,
+    preview: bool,
+    cached: &'a str,
+    user_id: Option<&str>,
+    refresh: impl Future<Output = Option<String>>,
+) -> Option<Cow<'a, str>> {
+    if !enabled {
+        return None;
+    }
+    match key_owner(cached, user_id) {
+        Some(KeyOwner::Foreign) => return None,
+        Some(KeyOwner::Legacy) if !preview => {
+            if let Some(key) = refresh.await {
+                return Some(Cow::Owned(key));
+            }
+        }
+        _ => {}
+    }
+    // On a failed refresh the old JWT still works for shared tools.
+    Some(Cow::Borrowed(cached))
+}
+
+pub(super) async fn gateway_key<'a>(
+    org: Option<&crate::api::Organization>,
+    creds: &'a Credentials,
+    provider: &str,
+) -> Option<Cow<'a, str>> {
+    let cached = creds.provider_api_key(provider)?;
+    let user_id = creds.user_id.as_deref();
+    let refresh = async {
+        let client = crate::api::ApiClient::new(creds.user_token.as_deref()?).ok()?;
+        let assistant = login::coding_assistant_name(provider).ok()?;
+        let item = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.get_or_create_key(creds.org_id.as_deref()?, assistant),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let key = item.key?;
+        if key_owner(&key, user_id) != Some(KeyOwner::Current) {
+            return None;
+        }
+        if let Ok(mut file) = crate::config::read_file() {
+            let profile = file.profiles.get_mut(&crate::config::active_profile_name());
+            if profile.is_some_and(|p| cache_reissue(p, creds, provider, &item.id, &key)) {
+                let _ = crate::config::write_file(&file);
+            }
+        }
+        Some(key)
+    };
+    select_gateway_key(
+        super::edgee_mcp_gateway_enabled_with_org(org),
+        super::preview::enabled(),
+        cached,
+        user_id,
+        refresh,
+    )
+    .await
+}
+
+/// The gateway's `/mcp` endpoint, serving the org's MCP tools to the agent.
 pub(super) fn edgee_mcp_gateway_url(gateway_url: &str) -> String {
     format!("{}/mcp", gateway_url.trim_end_matches('/'))
 }
@@ -90,6 +212,69 @@ You MUST use the following Edgee MCP tools during this session:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn jwt(payload: &str) -> String {
+        format!("sk-edgee-e30.{}.sig", URL_SAFE_NO_PAD.encode(payload))
+    }
+
+    #[tokio::test]
+    async fn legacy_keys_refresh_for_gateway_tools_and_fall_back_to_shared_tools() {
+        let owner = jwt(r#"{"sub":"member"}"#);
+        for payload in [r#"{}"#, r#"{"sub":""}"#, r#"{"sub":" "}"#, r#"{"sub":null}"#] {
+            let cached = jwt(payload);
+            let key = select_gateway_key(true, false, &cached, Some("member"), async {
+                Some(owner.clone())
+            })
+            .await;
+            assert_eq!(key.as_deref(), Some(owner.as_str()));
+            let offline = select_gateway_key(true, false, &cached, None, async { None }).await;
+            assert_eq!(offline.as_deref(), Some(cached.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_eligible_legacy_launches_request_a_key() {
+        let legacy = jwt("{}");
+        let owner = jwt(r#"{"sub":"member"}"#);
+        let foreign = jwt(r#"{"sub":"other"}"#);
+        for (enabled, preview, cached, expected) in [
+            (false, false, legacy.as_str(), None),
+            (true, true, &legacy, Some(legacy.as_str())),
+            (true, false, &owner, Some(owner.as_str())),
+            (true, false, &foreign, None),
+            (true, false, "ek_opaque", Some("ek_opaque")),
+            (true, false, "sk-edgee-opaque", Some("sk-edgee-opaque")),
+        ] {
+            let key = select_gateway_key(enabled, preview, cached, Some("member"), async {
+                panic!("unexpected get-or-create")
+            })
+            .await;
+            assert_eq!(key.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn reissue_preserves_settings_and_never_switches_the_model_key() {
+        let launch = Credentials {
+            codex: Some(crate::config::ProviderConfig {
+                api_key: jwt("{}"),
+                api_key_id: Some("selected".into()),
+                connection: Some("api".into()),
+            }),
+            ..Default::default()
+        };
+        let mut profile = launch.clone();
+        profile.enable_mcp = Some(false);
+        let fresh = jwt(r#"{"sub":"member"}"#);
+        assert!(!cache_reissue(&mut profile, &launch, "codex", "other", &fresh));
+        assert_eq!(profile.provider_api_key("codex"), launch.provider_api_key("codex"));
+        assert!(cache_reissue(&mut profile, &launch, "codex", "selected", &fresh));
+        let codex = profile.codex.as_ref().unwrap();
+        assert_eq!(codex.api_key, fresh);
+        assert_eq!(codex.connection.as_deref(), Some("api"));
+        assert_eq!(profile.enable_mcp, Some(false));
+        assert!(!cache_reissue(&mut profile, &launch, "codex", "selected", "stale"));
+    }
 
     #[test]
     fn session_tools_run_after_the_first_response_not_before() {

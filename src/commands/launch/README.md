@@ -758,6 +758,11 @@ agent's own `x-edgee-api-key`. It is independent of the session-tracking `edgee`
 server: the member's MCP preference and `EDGEE_MCP_INJECTION_DISABLED` do not
 affect it; `EDGEE_MCP_TOOLS_DISABLED=1` turns it off locally.
 
+The first eligible launch with an older key requests an owner-signed key for
+private MCP tools. This keeps the selected model key and connection preference.
+If the refresh fails, shared tools and model requests can still use the cached
+key. `edgee print-config` never refreshes keys.
+
 - **Claude**: added to the same `mcp.json` as `edgee`; `--mcp-config=` is passed
   whenever either server is present. Never listed in `--allowedTools`: the user
   approves each call.
