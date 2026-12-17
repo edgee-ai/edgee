@@ -17,6 +17,10 @@
 [![Twitter](https://img.shields.io/twitter/follow/edgee_ai)](https://twitter.com/edgee_ai)
 </div>
 
+<img width="1584" height="396" alt="Edgee-Reflex-Models-1584x396" src="https://github.com/user-attachments/assets/27a39fed-167a-4d23-98f2-725ff1076804" />
+
+
+
 ---
 
 # Edgee CLI
@@ -349,7 +353,8 @@ edgee stats
 
 ## Features
 
-<img width="2515" height="1422" alt="illustration" src="https://github.com/user-attachments/assets/4ca2fdc1-ffe2-4f7f-8db1-4e527bb1fc4d" />
+<img width="1205" height="486" alt="Capture d’écran 2026-12-17 à 15 04 32" src="https://github.com/user-attachments/assets/309644b5-a69d-4138-a344-37cbecd0b0d8" />
+
 
 ### Routing: fallbacks and reroutes
 
