@@ -60,8 +60,9 @@ candle-core = { version = "0.11.1", optional = true }
 candle-nn = { version = "0.11.1", optional = true }
 indicatif = { version = "0.18.4", optional = true }
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
-# Its local proxy in front of the gateway (`edgee launch claude`)
-reflex-proxy = { path = "crates/reflex-proxy", optional = true }
+# The local proxy `edgee launch claude` runs while annotating, labelling turns with Reflex when
+# the `reflex` feature is on
+reflex-proxy = { path = "crates/reflex-proxy" }
 
 [target.'cfg(windows)'.dependencies]
 which = "8"
@@ -70,6 +71,6 @@ which = "8"
 default = ["self-update"]
 self-update = ["dep:self_update"]
 # `edgee reflex`: Edgee's turn classifier, run on this machine (CPU)
-reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:reflex-proxy", "dep:indicatif"]
+reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:indicatif"]
 # ...and on the Mac's GPU
 reflex-metal = ["reflex", "candle-core/metal", "candle-nn/metal"]

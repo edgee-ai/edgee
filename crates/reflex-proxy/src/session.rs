@@ -9,12 +9,16 @@
 //! 503 when Reflex could not label it (still loading, failed), or 404 when no request started a
 //! turn with that message. `POST /v1/turn/request` with `{"turnId"}` answers `{"requestId"}`,
 //! the gateway's id for the usage row of the turn's first request, once the gateway answered.
+//! `POST /v1/annotate` with `{"on"}` follows `/edgee annotate on|off`: off, the proxy stops
+//! labelling turns and stops marking the session annotated ([`Session::annotating`]).
 //!
 //! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
 //! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
 //! is not labelled. Texts are never logged.
 
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -145,12 +149,24 @@ impl Labeller for Simulated {
 }
 
 /// Reflex for a session: cheap to clone, every clone the same.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Session {
     /// What labels its turns: the model, loading or loaded.
     model: Model,
     /// The turns the proxy saw start, and their labels.
     turns: Turns,
+    /// Whether the developer annotates: `/edgee annotate on|off` in the mod switches it.
+    annotating: Arc<AtomicBool>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            model: Model::default(),
+            turns: Turns::default(),
+            annotating: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 impl Session {
@@ -169,8 +185,27 @@ impl Session {
     pub fn ready(labeller: impl Labeller) -> Self {
         Self {
             model: Model::ready(labeller),
-            turns: Turns::default(),
+            ..Self::default()
         }
+    }
+
+    /// A session without Reflex (no model installed, or it is off), `why`: its turns are still
+    /// claimed and their request ids kept, but none is labelled.
+    pub fn without_model(why: &str) -> Self {
+        Self {
+            model: Model::failed(why),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the developer annotates this session's turns. Off, the proxy neither labels a
+    /// turn nor tells the gateway the session is annotated.
+    pub fn annotating(&self) -> bool {
+        self.annotating.load(Ordering::Relaxed)
+    }
+
+    pub fn set_annotating(&self, on: bool) {
+        self.annotating.store(on, Ordering::Relaxed);
     }
 
     /// A Messages API request on its way to the gateway: the label of the turn it starts, if
@@ -215,9 +250,13 @@ impl Session {
             #[serde(rename = "turnId")]
             turn_id: String,
         }
+        #[derive(Deserialize)]
+        struct Annotate {
+            on: bool,
+        }
         let route = (request.method().clone(), request.uri().path().to_string());
         let body = match (&route.0, route.1.as_str()) {
-            (&Method::POST, "/v1/turn" | "/v1/turn/request") => {
+            (&Method::POST, "/v1/turn" | "/v1/turn/request" | "/v1/annotate") => {
                 Limited::new(request.into_body(), MAX_BODY).collect().await
             }
             _ => return Ok(reply(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))),
@@ -228,7 +267,18 @@ impl Session {
                 json!({"detail": "Request too large"}),
             ));
         };
-        let (status, body) = if route.1 == "/v1/turn" {
+        let (status, body) = if route.1 == "/v1/annotate" {
+            match serde_json::from_slice::<Annotate>(&body) {
+                Ok(annotate) => {
+                    self.set_annotating(annotate.on);
+                    (StatusCode::OK, json!({"on": annotate.on}))
+                }
+                Err(_) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail": "Expected {\"on\": true|false}"}),
+                ),
+            }
+        } else if route.1 == "/v1/turn" {
             match serde_json::from_slice::<Turn>(&body) {
                 Ok(turn) => self.turn(&turn.text, turn.turn_id.as_deref()).await,
                 Err(_) => (
@@ -424,6 +474,15 @@ mod tests {
             next["answers"]["reaction_context"]["choice"],
             "add a login page"
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_model_claims_turns_but_labels_none() {
+        let session = Session::without_model("No Reflex model installed");
+        assert!(labelled(&session, &follow_up())
+            .await
+            .unwrap_err()
+            .contains("No Reflex model installed"));
     }
 
     #[tokio::test]

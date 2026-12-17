@@ -509,6 +509,7 @@ describe("edgee", () => {
     if (reflex) {
       env = { ...env, EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock" };
       on("http.fetch", async ($: any, e: any) => {
+        if (e.url === "http://reflex/v1/annotate") return { value: { status: 200, ok: true, headers: {}, text: e.init.body } };
         const answers = await reflex(JSON.parse(e.init.body));
         return answers
           ? { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ run: "run-1", answers }) } }
@@ -679,6 +680,7 @@ describe("edgee", () => {
     const fetched: any[] = [];
     let reflexReady = true;
     on("http.fetch", ($: any, e: any) => {
+      if (e.url === "http://reflex/v1/annotate") return { value: { status: 200, ok: true, headers: {}, text: e.init.body } };
       fetched.push(e);
       if (!reflexReady) return { value: { status: 503, ok: false, headers: {}, text: '{"detail":"Reflex is loading"}' } };
       const answers = {
@@ -810,6 +812,36 @@ describe("edgee", () => {
     expect(await band.find({ type: "Text", text: /How hard/ })).toBeDefined();
     await $.command.run({ command: "edgee", args: "annotate off" } as any);
     expect(await band.find({ type: "Text", text: /How hard/ })).toBeUndefined();
+    await band.unmount();
+  });
+
+  test("annotate off tells launch's proxy, which stops Reflex and the gateway's labels", async ($, on) => {
+    const annotate: boolean[] = [];
+    const turns: string[] = [];
+    on("http.fetch", ($: any, e: any) => {
+      const body = JSON.parse(e.init.body);
+      if (e.url === "http://reflex/v1/annotate") {
+        annotate.push(body.on);
+        return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ on: body.on }) } };
+      }
+      if (e.url === "http://reflex/v1/turn") turns.push(body.turnId);
+      return { value: { status: 404, ok: false, headers: {}, text: "{}" } };
+    });
+    const { band, settle, turn } = await annotating($, on, {
+      EDGEE_SESSION_ID: "sess-1", EDGEE_ANNOTATE: "1", EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock",
+    });
+    await settle();
+    expect(annotate).toEqual([true]); // at start, the session's own setting
+    await turn("t1");
+    await settle();
+    const off = await $.command.run({ command: "edgee", args: "annotate off" } as any);
+    expect(off.text).toBe("Annotation off for this session.");
+    expect(annotate).toEqual([true, false]);
+    await turn("t2");
+    await settle();
+    expect(turns).toEqual(["t1"]); // off: the mod asks for no label either
+    await $.command.run({ command: "edgee", args: "annotate on" } as any);
+    expect(annotate).toEqual([true, false, true]);
     await band.unmount();
   });
 

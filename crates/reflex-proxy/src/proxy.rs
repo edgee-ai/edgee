@@ -7,7 +7,8 @@
 //! Only that one request of a turn waits: the tool loop's do not.
 //!
 //! It listens on 127.0.0.1 only. Claude Code sends the gateway's headers (the Edgee key among
-//! them) itself: the proxy adds only `x-edgee-reflex`, and keeps none.
+//! them) itself: the proxy adds only `x-edgee-reflex`, and `x-edgee-annotate` while the
+//! developer annotates ([`Session::annotating`]), and keeps none.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -29,6 +30,9 @@ pub const LABEL_BUDGET: Duration = Duration::from_millis(100);
 
 /// The header that carries a turn's label to the gateway.
 const REFLEX_HEADER: &str = "x-edgee-reflex";
+
+/// Marks an annotated session's requests: the gateway then labels each follow-up's reaction.
+const ANNOTATE_HEADER: &str = "x-edgee-annotate";
 
 /// The gateway's id for a request's usage row, on its response.
 const REQUEST_ID_HEADER: &str = "x-edgee-request-id";
@@ -94,16 +98,24 @@ impl Proxy {
             Ok(body) => body.to_bytes(),
             Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
         };
-        let turn = (parts.method == Method::POST && parts.uri.path() == "/v1/messages")
-            .then(|| self.reflex.observe(&body))
-            .flatten();
+        // Off (`/edgee annotate off`), nothing is labelled and the gateway is not told.
+        let annotating = self.reflex.annotating();
+        let turn =
+            (annotating && parts.method == Method::POST && parts.uri.path() == "/v1/messages")
+                .then(|| self.reflex.observe(&body))
+                .flatten();
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let mut headers = parts.headers;
         strip(&mut headers);
         headers.remove(header::HOST);
         headers.remove(header::CONTENT_LENGTH);
-        // Never the client's own: only a label Reflex gave this request.
+        // Never the client's own: only a label Reflex gave this request, and the session's
+        // annotation as the developer last set it.
         headers.remove(REFLEX_HEADER);
+        headers.remove(ANNOTATE_HEADER);
+        if annotating {
+            headers.insert(ANNOTATE_HEADER, HeaderValue::from_static("1"));
+        }
         let request = turn.as_ref().map(|(_, request)| request.clone());
         if let Some((label, _)) = turn {
             if let Some(Ok(label)) = wait(label, LABEL_BUDGET).await {
@@ -227,12 +239,14 @@ mod tests {
                         async move {
                             let key = r.headers().get("x-edgee-api-key").cloned();
                             let reflex = r.headers().get(REFLEX_HEADER).cloned();
+                            let annotate = r.headers().get(ANNOTATE_HEADER).cloned();
                             let path = r.uri().to_string();
                             let body = r.into_body().collect().await.unwrap().to_bytes();
                             seen.lock().unwrap().push(json!({
                                 "path": path,
                                 "key": key.map(|k| k.to_str().unwrap().to_string()),
                                 "reflex": reflex.map(|k| k.to_str().unwrap().to_string()),
+                                "annotate": annotate.map(|k| k.to_str().unwrap().to_string()),
                                 "body": String::from_utf8_lossy(&body),
                             }));
                             Ok::<_, Infallible>(
@@ -425,6 +439,41 @@ mod tests {
         assert_eq!(label["run"], "simulated");
         let request = ask_socket(&socket, "/v1/turn/request", json!({"turnId": "turn-1"})).await;
         assert_eq!(request["requestId"], "edgee-req-1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn annotation_off_stops_labelling_and_marking_the_session() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let reflex = Session::ready(crate::session::Simulated);
+        let address = proxy(&gateway, reflex.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reflex.sock");
+        tokio::spawn(
+            reflex
+                .clone()
+                .serve_unix(tokio::net::UnixListener::bind(&socket).unwrap()),
+        );
+
+        send(&address, &turn_start()).await;
+        let off = ask_socket(&socket, "/v1/annotate", json!({"on": false})).await;
+        assert_eq!(off["on"], false);
+        let mut next = turn_start();
+        next["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "now the footer"}));
+        send(&address, &next).await;
+        ask_socket(&socket, "/v1/annotate", json!({"on": true})).await;
+        send(&address, &next).await;
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0]["annotate"], "1");
+        assert!(seen[0]["reflex"].is_string(), "on: labelled");
+        assert_eq!(seen[1]["annotate"], Value::Null, "off: not marked");
+        assert_eq!(seen[1]["reflex"], Value::Null, "off: not labelled");
+        assert_eq!(seen[2]["annotate"], "1", "on again");
     }
 
     /// Simulated, too slow for the budget.

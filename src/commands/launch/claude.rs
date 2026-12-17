@@ -210,11 +210,34 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     }
     // The mod asks the questions; the header has the gateway label each follow-up's reaction to
     // the turn before. Without the mod there is no one to ask, so neither is set.
+    //
+    // While annotating, Claude Code's requests go to the gateway through a local proxy: it
+    // marks them annotated until `/edgee annotate off` (the mod tells it on its socket), keeps
+    // each turn's request id for the mod's answers, and with Reflex labels each turn on this
+    // machine. Without the proxy (it failed to start, or Windows), the header is fixed for the
+    // session.
+    cmd.env_remove("EDGEE_REFLEX_SOCKET");
+    #[cfg(unix)]
+    let local_proxy = if annotating {
+        start_local_proxy(&gateway_url).await
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let local_proxy: Option<()> = None;
     if annotating {
-        cmd.env("EDGEE_ANNOTATE", "1").env(
-            "ANTHROPIC_CUSTOM_HEADERS",
-            annotated_headers(&custom_headers),
-        );
+        cmd.env("EDGEE_ANNOTATE", "1");
+        #[cfg(unix)]
+        if let Some(proxy) = &local_proxy {
+            cmd.env("EDGEE_REFLEX_SOCKET", &proxy.socket)
+                .env("ANTHROPIC_BASE_URL", &proxy.base_url);
+        }
+        if local_proxy.is_none() {
+            cmd.env(
+                "ANTHROPIC_CUSTOM_HEADERS",
+                annotated_headers(&custom_headers),
+            );
+        }
     } else {
         cmd.env_remove("EDGEE_ANNOTATE");
         if annotate {
@@ -223,21 +246,6 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
                 console::style("Annotation not available:").yellow()
             );
         }
-    }
-    // Reflex on this machine: Claude Code's requests go to the gateway through a local proxy
-    // that has Reflex label each message as it is sent and hands the label on with it; the mod
-    // reads the same label on the socket, for the band's suggestions.
-    cmd.env_remove("EDGEE_REFLEX_SOCKET");
-    #[cfg(all(feature = "reflex", unix))]
-    let on_device = if annotating {
-        start_reflex(&gateway_url).await
-    } else {
-        None
-    };
-    #[cfg(all(feature = "reflex", unix))]
-    if let Some(reflex) = &on_device {
-        cmd.env("EDGEE_REFLEX_SOCKET", &reflex.socket)
-            .env("ANTHROPIC_BASE_URL", &reflex.base_url);
     }
 
     // Step 6: deliver the org's plugins. `--plugin-dir` loads a directory for
@@ -272,8 +280,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     super::print_session_stats(&creds, &session_id, "Claude").await;
 
     // `process::exit` runs no destructor: remove the session's socket folder first.
-    #[cfg(all(feature = "reflex", unix))]
-    drop(on_device);
+    drop(local_proxy);
 
     if let Some(code) = status.code() {
         std::process::exit(code);
@@ -282,27 +289,51 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     Ok(())
 }
 
+/// The annotated session's proxy to `gateway`: labelling with Reflex when this build has it and
+/// a model is installed, else without (launch says why). None when it cannot start: the session
+/// then talks to the gateway directly.
+#[cfg(unix)]
+async fn start_local_proxy(gateway: &str) -> Option<crate::local_proxy::LocalProxy> {
+    #[cfg(feature = "reflex")]
+    let why = match start_reflex(gateway).await {
+        Ok(proxy) => return Some(proxy),
+        Err(why) => why,
+    };
+    #[cfg(not(feature = "reflex"))]
+    let why = "this edgee has no Reflex".to_string();
+    match crate::local_proxy::LocalProxy::without_reflex(gateway, &why) {
+        Ok(proxy) => Some(proxy),
+        Err(e) => {
+            eprintln!(
+                "  {} {e:#}: `/edgee annotate off` will not reach the gateway this session.",
+                console::style("Annotation proxy not started:").yellow()
+            );
+            None
+        }
+    }
+}
+
 /// Labels this session's turns with Reflex's daemon, which serves the installed model to every
 /// session (started now if none runs), through the proxy to `gateway`, if there is a model.
-/// Without one Claude Code talks to the gateway directly, and launch says how to install it.
+/// Without one, why (launch says how to install it).
 #[cfg(all(feature = "reflex", unix))]
-async fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
+async fn start_reflex(gateway: &str) -> Result<crate::local_proxy::LocalProxy, String> {
     // A stand-in with fixed rules, to try annotation end to end without a model.
     #[cfg(debug_assertions)]
     if crate::config::parse_bool_flag(&std::env::var("EDGEE_REFLEX_SIMULATE").unwrap_or_default())
         == Some(true)
     {
-        return match crate::reflex::OnDevice::simulated(gateway) {
+        return match crate::reflex::simulated(gateway) {
             Ok(reflex) => {
                 eprintln!(
                     "  {} simulated (EDGEE_REFLEX_SIMULATE): fixed rules, no model",
                     console::style("Reflex:").dim()
                 );
-                Some(reflex)
+                Ok(reflex)
             }
             Err(e) => {
                 eprintln!("  {} {e:#}", console::style("Reflex not started:").yellow());
-                None
+                Err(format!("{e:#}"))
             }
         };
     }
@@ -311,7 +342,7 @@ async fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
             "  {} no model installed: the band asks without suggestions. `edgee reflex pull` installs one.",
             console::style("Reflex:").dim()
         );
-        return None;
+        return Err("No Reflex model installed".into());
     };
     match crate::reflex::SessionDevice::from_env().and_then(crate::reflex::SessionDevice::resolve) {
         Ok(Some(_)) => {}
@@ -321,30 +352,32 @@ async fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
                 console::style("Reflex:").dim(),
                 crate::reflex::SessionDevice::VARIABLE
             );
-            return None;
+            return Err(format!("Reflex is off ({}=off)", crate::reflex::SessionDevice::VARIABLE));
         }
         Err(e) => {
             eprintln!("  {} {e:#}", console::style("Reflex not started:").yellow());
-            return None;
+            return Err(format!("{e:#}"));
         }
     }
-    match crate::reflex::OnDevice::start(bundle, gateway).await {
-        Ok(reflex) => {
-            let place = reflex.device.as_deref().unwrap_or("CPU");
-            let loading = if reflex.loading { ", loading" } else { "" };
-            eprintln!(
-                "  {} {} answers on this machine's {place} (shared by your sessions{loading})",
-                console::style("Reflex:").dim(),
-                reflex.run
-            );
-            if let Some(shared) = &reflex.shared {
-                eprintln!("  {} {shared}", console::style("Reflex:").dim());
+    match crate::reflex::start(bundle, gateway).await {
+        Ok(proxy) => {
+            if let Some(reflex) = &proxy.reflex {
+                let place = reflex.device.as_deref().unwrap_or("CPU");
+                let loading = if reflex.loading { ", loading" } else { "" };
+                eprintln!(
+                    "  {} {} answers on this machine's {place} (shared by your sessions{loading})",
+                    console::style("Reflex:").dim(),
+                    reflex.run
+                );
+                if let Some(shared) = &reflex.shared {
+                    eprintln!("  {} {shared}", console::style("Reflex:").dim());
+                }
             }
-            Some(reflex)
+            Ok(proxy)
         }
         Err(e) => {
             eprintln!("  {} {e:#}", console::style("Reflex not started:").yellow());
-            None
+            Err(format!("{e:#}"))
         }
     }
 }

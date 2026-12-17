@@ -282,91 +282,37 @@ pub fn installed_in(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>>
     Ok(found)
 }
 
-/// Reflex run for one Claude Code session (`edgee launch claude`): a proxy on
-/// 127.0.0.1 that Claude Code sends its requests through to the gateway, which has Reflex label
-/// each turn they start and hands the label on with the request ([`reflex_proxy::proxy`]), and
-/// the labels for the mod on a Unix socket in a new folder only this user can open, removed with
-/// it when dropped ([`reflex_proxy::session`]). The model is Reflex's daemon's, shared by every
-/// session ([`daemon`]); a turn that starts before it is ready gets no label. Prints nothing:
-/// Claude Code owns the terminal.
+/// Reflex for one Claude Code session (`edgee launch claude`): its local proxy
+/// ([`crate::local_proxy`]) labelling each turn with Reflex's daemon serving `bundle`, started
+/// if needed and shared by every session ([`daemon`]); a turn that starts before the model is
+/// ready gets no label.
 #[cfg(unix)]
-pub struct OnDevice {
-    /// Where the mod reads turn labels: `EDGEE_REFLEX_SOCKET`.
-    pub socket: PathBuf,
-    /// Where Claude Code sends its requests: `ANTHROPIC_BASE_URL`.
-    pub base_url: String,
-    pub run: String,
-    /// Where the model runs (`GPU`, `CPU`), when the daemon said.
-    pub device: Option<String>,
-    /// The daemon's model was still loading when the session started.
-    pub loading: bool,
-    /// Why the session shares a daemon set up otherwise than it asked, if it does.
-    pub shared: Option<String>,
-    _folder: tempfile::TempDir,
-    keep_alive: Option<tokio::task::JoinHandle<()>>,
+pub async fn start(bundle: PathBuf, gateway: &str) -> Result<crate::local_proxy::LocalProxy> {
+    let lease = uuid::Uuid::new_v4().to_string();
+    let joined = daemon::ensure(&bundle, &lease, 0).await?;
+    let status = joined.status;
+    let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
+    let proxy = crate::local_proxy::LocalProxy::serve(Session::ready(remote), gateway)?;
+    let info = crate::local_proxy::ReflexInfo {
+        run: status.run.clone(),
+        device: Some(status.device.clone()),
+        loading: !status.is_ready(),
+        shared: joined.shared,
+    };
+    let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease));
+    Ok(proxy.with_reflex(info, Some(keep_alive)))
 }
 
-#[cfg(unix)]
-impl Drop for OnDevice {
-    fn drop(&mut self) {
-        if let Some(task) = self.keep_alive.take() {
-            task.abort();
-        }
-    }
-}
-
-#[cfg(unix)]
-impl OnDevice {
-    /// Labels with Reflex's daemon serving `bundle`, started if needed ([`daemon::ensure`]),
-    /// and serves the proxy to `gateway`.
-    pub async fn start(bundle: PathBuf, gateway: &str) -> Result<Self> {
-        let lease = uuid::Uuid::new_v4().to_string();
-        let joined = daemon::ensure(&bundle, &lease, 0).await?;
-        let status = joined.status;
-        let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
-        let mut on_device = Self::serve(Session::ready(remote), status.run.clone(), gateway)?;
-        on_device.device = Some(status.device.clone());
-        on_device.loading = !status.is_ready();
-        on_device.shared = joined.shared;
-        on_device.keep_alive = Some(tokio::spawn(daemon::keep_alive(bundle, lease)));
-        Ok(on_device)
-    }
-
-    /// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session end to
-    /// end without one (`EDGEE_REFLEX_SIMULATE=1`, debug builds only).
-    #[cfg(debug_assertions)]
-    pub fn simulated(gateway: &str) -> Result<Self> {
-        let session = Session::ready(reflex_proxy::session::Simulated);
-        Self::serve(session, "simulated".to_string(), gateway)
-    }
-
-    fn serve(session: Session, run: String, gateway: &str) -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
-        // Created private (tempfile's default follows the umask), before the socket exists.
-        let folder = tempfile::Builder::new()
-            .prefix("edgee-reflex-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let socket = folder.path().join("reflex.sock");
-        let listener = tokio::net::UnixListener::bind(&socket)?;
-        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        proxy_listener.set_nonblocking(true)?;
-        let base_url = format!("http://{}", proxy_listener.local_addr()?);
-        let proxy_listener = tokio::net::TcpListener::from_std(proxy_listener)?;
-        let proxy = reflex_proxy::proxy::Proxy::new(gateway, session.clone())?;
-        tokio::spawn(session.serve_unix(listener));
-        tokio::spawn(proxy.serve(proxy_listener));
-        Ok(Self {
-            socket,
-            base_url,
-            run,
-            device: None,
-            loading: false,
-            shared: None,
-            _folder: folder,
-            keep_alive: None,
-        })
-    }
+/// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session
+/// end to end without one (`EDGEE_REFLEX_SIMULATE=1`, debug builds only).
+#[cfg(all(unix, debug_assertions))]
+pub fn simulated(gateway: &str) -> Result<crate::local_proxy::LocalProxy> {
+    let session = Session::ready(reflex_proxy::session::Simulated);
+    let info = crate::local_proxy::ReflexInfo {
+        run: "simulated".into(),
+        ..Default::default()
+    };
+    Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None))
 }
 
 /// The Mac's GPU, when this build can use one (the `reflex-metal` feature).
@@ -733,30 +679,6 @@ mod tests {
             tiers: ["low", "medium", "high", "max"].map(String::from).to_vec(),
             thresholds: vec![0.2, 0.5, 0.8],
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_session_serves_from_a_private_folder_removed_after_it() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // No model: the proxy starts anyway, and turns go unlabelled.
-        let reflex = OnDevice::serve(
-            Session::default(),
-            "reflex-run".into(),
-            "http://127.0.0.1:1",
-        )
-        .unwrap();
-        assert!(reflex.base_url.starts_with("http://127.0.0.1:"));
-        assert_eq!(reflex.run, "reflex-run");
-        let folder = reflex.socket.parent().unwrap().to_path_buf();
-        assert!(reflex.socket.exists());
-        assert_eq!(
-            std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        drop(reflex);
-        assert!(!folder.exists());
     }
 
     fn exchange() -> ExchangeFormat {

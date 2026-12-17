@@ -78,6 +78,13 @@ impl Model {
         });
     }
 
+    /// A model that will not label: `why` answers every ask.
+    pub fn failed(why: &str) -> Self {
+        let model = Self::default();
+        *model.state.write().unwrap() = State::Failed(why.to_string());
+        model
+    }
+
     /// A model whose labeller is already loaded.
     pub fn ready(labeller: impl Labeller) -> Self {
         let model = Self::default();
