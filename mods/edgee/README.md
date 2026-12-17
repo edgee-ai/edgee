@@ -57,11 +57,14 @@ labels each message that starts a turn, with the exchange before it (the
 previous message and the agent's last reply) for its reaction. That request
 waits for the label at most 100 ms and carries it to the gateway in
 `x-edgee-reflex`, which stores it on the turn; the tool loop's requests never
-wait. The mod reads the same label, by its message, on a socket only this user
-can open.
+wait. The mod claims its turn on a socket only this user can open, by its turn
+id and message (two turns with the same message, such as "continue", stay two
+turns), and reads the same label, then the gateway's id for the turn's request
+(`x-edgee-request-id`, kept by the proxy).
 
 Answers go to the Edgee API (`annotateTurn`) as labels only, never text, with
-Reflex's label, keyed to the gateway's turn start (`listSessionTurns`, read for
+Reflex's label, keyed to the gateway's turn start: by the proxy's request id
+when there is one, else by the one `listSessionTurns` matched by time (read for
 its request ids only). The launch also sends
 `x-edgee-annotate: 1`, which has the gateway ask the reaction question. Without
 the Edgee MCP integration the mod does not load, and the launch says so.

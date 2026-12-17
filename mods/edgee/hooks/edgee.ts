@@ -958,17 +958,29 @@ async function startTurn($: $, turnId: string, text: string): Promise<void> {
 // work, and for a follow-up its reaction to the turn before, read with that exchange) and hands the label to
 // the gateway with the request. The mod reads the same label on that local socket, so the band's suggestions
 // are there when the turn ends. Still loading, or not there: the band asks without a suggestion.
+// Claims the turn on launch's proxy by its id (two turns with the same message are two turns there), and reads
+// its Reflex label, then the gateway's id for the turn's first request once the gateway answered it: a saved answer
+// names that request exactly instead of the API matching it by time.
 async function askReflex($: $, turnId: string, text: string): Promise<void> {
   const socketPath = await $.env.get("EDGEE_REFLEX_SOCKET");
   if (!socketPath || !text?.trim()) return;
-  const response = await $.http.fetch("http://reflex/v1/turn", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text }),
-    socketPath,
-  });
+  const ask = (path: string, body: unknown) =>
+    $.http.fetch(`http://reflex${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      socketPath,
+    });
+  const response = await ask("/v1/turn", { text, turnId });
   const label = response.ok ? parseReflexLabel(JSON.parse(response.text)) : null;
   if (label) await $.state.set({ plugin: "edgee", key: "reflexLabel", id: turnId }, label);
+  // 404: no request started the turn, so none has an id.
+  if (response.status === 404) return;
+  const request = await ask("/v1/turn/request", { turnId });
+  const requestId = request.ok ? (JSON.parse(request.text) as { requestId?: unknown }).requestId : undefined;
+  if (typeof requestId === "string" && requestId) {
+    await $.state.set({ plugin: "edgee", key: "turnRequestId", id: turnId }, requestId);
+  }
 }
 
 // The turn as the band, the pane and the saved answer show it: with Reflex on this machine's suggestions,
@@ -1116,11 +1128,14 @@ async function saveAnswers($: $, stored: EdgeeAnnotatedTurn, fields: EdgeeAnnota
   if (!sessionId) return;
   const turn = await withReflex($, stored);
   const { value: reflex } = await $.state.get({ plugin: "edgee", key: "reflexLabel", id: turn.turnId });
+  // The proxy's id names the turn's request exactly; listSessionTurns' is matched by time.
+  const { value: proxied } = await $.state.get({ plugin: "edgee", key: "turnRequestId", id: turn.turnId });
+  const requestId = typeof proxied === "string" && proxied ? proxied : turn.requestId;
   const args: Record<string, unknown> = {
     sessionId,
     turnStartedAt: new Date(turn.startedAt).toISOString(),
     modVersion: MOD_VERSION,
-    ...(turn.requestId ? { requestId: turn.requestId } : {}),
+    ...(requestId ? { requestId } : {}),
     ...(turn.aborted ? { aborted: true } : {}),
     ...(reflex
       ? {

@@ -694,7 +694,8 @@ describe("edgee", () => {
     await settle();
     // Read over the session's socket as the message was sent: the proxy labelled it on its way to the gateway.
     expect(fetched[0]).toMatchObject({ url: "http://reflex/v1/turn", init: { method: "POST", socketPath: "/tmp/edgee-reflex-x/reflex.sock" } });
-    expect(JSON.parse(fetched[0].init.body)).toEqual({ text: "work" });
+    // The mod claims its own turn: the proxy tells two turns with the same message apart.
+    expect(JSON.parse(fetched[0].init.body)).toEqual({ text: "work", turnId: "t1" });
     expect(await band.find({ type: "Text", text: /high \(Reflex\)/ })).toBeDefined();
 
     // listSessionTurns' rows also carry the gateway's labels: they are not suggestions and do not replace it.
@@ -731,10 +732,34 @@ describe("edgee", () => {
     await band.unmount();
   });
 
+  test("the proxy's request id names the turn over the one matched by time", async ($, on) => {
+    on("http.fetch", ($: any, e: any) => {
+      const body = JSON.parse(e.init.body);
+      if (e.url === "http://reflex/v1/turn/request") {
+        return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ requestId: `req-proxy-${body.turnId}` }) } };
+      }
+      const answers = { capability: { tier: "high", confidence: 0.83 } };
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ run: "run-1", answers }) } };
+    });
+    const { saved, rows, clock, band, settle, turn } = await annotating($, on, {
+      EDGEE_SESSION_ID: "sess-1", EDGEE_ANNOTATE: "1", EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock",
+    });
+    await turn("t1");
+    await settle();
+    // A quick follow-up's row, matched by time, can be the wrong turn's.
+    rows[0] = { requestId: "req-by-time" };
+    await clock.advance(3_000);
+    await settle();
+    await band.press({ key: "annot:tier:t1:medium" });
+    expect(saved.at(-1)).toMatchObject({ tier: "medium", requestId: "req-proxy-t1" });
+    await band.unmount();
+  });
+
   test("Reflex on this machine suggests a follow-up's reaction", async ($, on) => {
     const asked: any[] = [];
     on("http.fetch", ($: any, e: any) => {
       const body = JSON.parse(e.init.body);
+      if (e.url !== "http://reflex/v1/turn") return { value: { status: 404, ok: false, headers: {}, text: "{}" } };
       asked.push(body);
       // The proxy read the exchange from the request: a follow-up's label carries its reaction.
       const answers: any = { capability: { tier: "low", confidence: 0.9 }, task_type: { choice: "testing" } };
@@ -749,7 +774,7 @@ describe("edgee", () => {
     await $.turn.start({ text: "make the button bigger", turnId: "t2" } as any);
     await settle();
     // Only the message goes to the socket: the proxy has the exchange before it.
-    expect(asked).toEqual([{ text: "add a login page" }, { text: "make the button bigger" }]);
+    expect(asked).toEqual([{ text: "add a login page", turnId: "t1" }, { text: "make the button bigger", turnId: "t2" }]);
     expect(await band.find({ type: "Text", text: /refinement \(Reflex\)/ })).toBeDefined();
     await band.press({ key: "annot:reaction:t2:refinement" });
     expect(saved.at(-1)).toMatchObject({ reaction: "refinement",

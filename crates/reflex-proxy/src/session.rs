@@ -4,9 +4,11 @@
 //! exchange before it when the model reads one.
 //!
 //! The Claude Code mod reads a turn's label on a Unix socket in a private folder: `POST
-//! /v1/turn` with `{"text": ...}`, the message it saw start the turn, answers the label (`run`,
-//! `answers`), 503 when Reflex could not label it (still loading, failed), or 404 when no
-//! request started a turn with that message.
+//! /v1/turn` with `{"text", "turnId"}`, the message it saw start the turn and its own id for it,
+//! claims that turn ([`crate::turns::Turns::claim`]) and answers its label (`run`, `answers`),
+//! 503 when Reflex could not label it (still loading, failed), or 404 when no request started a
+//! turn with that message. `POST /v1/turn/request` with `{"turnId"}` answers `{"requestId"}`,
+//! the gateway's id for the usage row of the turn's first request, once the gateway answered.
 //!
 //! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
 //! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
@@ -24,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::model::Model;
-use crate::turns::{Pending, Prompt, Turns};
+use crate::turns::{Pending, Prompt, RequestId, Turns};
 use crate::{Ask, Label};
 
 /// The largest request body the mod's socket reads: a message, cut short anyway.
@@ -32,6 +34,14 @@ const MAX_BODY: usize = 1 << 20;
 
 /// How long `/v1/turn` waits for its message's request, then for its label.
 const TURN_WAIT: Duration = Duration::from_secs(60);
+
+fn reply(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("a valid response")
+}
 
 /// What Reflex reads on a message alone, and on the exchange before it.
 const MESSAGE_QUESTIONS: [&str; 2] = ["capability", "task_type"];
@@ -166,17 +176,17 @@ impl Session {
     /// A Messages API request on its way to the gateway: the label of the turn it starts, if
     /// it starts one. A new turn has Reflex label its message in the background, with the
     /// exchange before it when the model reads one; a resent request shares the first one's.
-    pub fn observe(&self, body: &[u8]) -> Option<Pending> {
+    pub fn observe(&self, body: &[u8]) -> Option<(Pending, RequestId)> {
         let prompt = Prompt::from_request(body)?;
-        let (label, sender) = self.turns.begin(prompt.clone());
-        if let Some(sender) = sender {
+        let begun = self.turns.begin(prompt.clone());
+        if let Some(sender) = begun.sender {
             let session = self.clone();
             tokio::task::spawn_blocking(move || {
                 let labelled = session.label(&prompt).map_err(|e| format!("{e:#}"));
                 let _ = sender.send(Some(labelled));
             });
         }
-        Some(label)
+        Some((begun.label, begun.request))
     }
 
     /// Serves the mod's reads of turn labels from `listener` until the task is dropped.
@@ -197,34 +207,64 @@ impl Session {
         #[derive(Deserialize)]
         struct Turn {
             text: String,
+            #[serde(default, rename = "turnId")]
+            turn_id: Option<String>,
         }
-        let (status, body) =
-            if (request.method(), request.uri().path()) == (&Method::POST, "/v1/turn") {
-                match Limited::new(request.into_body(), MAX_BODY).collect().await {
-                    Ok(body) => match serde_json::from_slice::<Turn>(&body.to_bytes()) {
-                        Ok(turn) => self.turn(&turn.text).await,
-                        Err(_) => (
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            json!({"detail": "Expected {\"text\": ...}"}),
-                        ),
-                    },
-                    Err(_) => (
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        json!({"detail": "Request too large"}),
+        #[derive(Deserialize)]
+        struct TurnRequest {
+            #[serde(rename = "turnId")]
+            turn_id: String,
+        }
+        let route = (request.method().clone(), request.uri().path().to_string());
+        let body = match (&route.0, route.1.as_str()) {
+            (&Method::POST, "/v1/turn" | "/v1/turn/request") => {
+                Limited::new(request.into_body(), MAX_BODY).collect().await
+            }
+            _ => return Ok(reply(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))),
+        };
+        let Ok(body) = body.map(|b| b.to_bytes()) else {
+            return Ok(reply(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"detail": "Request too large"}),
+            ));
+        };
+        let (status, body) = if route.1 == "/v1/turn" {
+            match serde_json::from_slice::<Turn>(&body) {
+                Ok(turn) => self.turn(&turn.text, turn.turn_id.as_deref()).await,
+                Err(_) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail": "Expected {\"text\": ..., \"turnId\": ...}"}),
+                ),
+            }
+        } else {
+            match serde_json::from_slice::<TurnRequest>(&body) {
+                Ok(turn) => match self.turns.request_id(&turn.turn_id, TURN_WAIT).await {
+                    Some(id) => (StatusCode::OK, json!({"requestId": id})),
+                    None => (
+                        StatusCode::NOT_FOUND,
+                        json!({"detail": "No request id for this turn"}),
                     ),
-                }
-            } else {
-                (StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))
-            };
-        Ok(Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body.to_string())))
-            .expect("a valid response"))
+                },
+                Err(_) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail": "Expected {\"turnId\": ...}"}),
+                ),
+            }
+        };
+        Ok(reply(status, body))
     }
 
-    async fn turn(&self, text: &str) -> (StatusCode, Value) {
-        match self.turns.label(text, TURN_WAIT).await {
+    /// The label of the mod's turn: claimed by its id ([`Turns::claim`]), or for a mod that
+    /// sends none, the newest turn with its text.
+    async fn turn(&self, text: &str, turn_id: Option<&str>) -> (StatusCode, Value) {
+        let labelled = match turn_id {
+            Some(id) => match self.turns.claim(id, text, TURN_WAIT).await {
+                Some((label, _)) => crate::turns::wait(label, TURN_WAIT).await,
+                None => None,
+            },
+            None => self.turns.label(text, TURN_WAIT).await,
+        };
+        match labelled {
             Some(Ok(label)) => (
                 StatusCode::OK,
                 serde_json::to_value(label).unwrap_or(Value::Null),
@@ -358,7 +398,7 @@ mod tests {
     }
 
     async fn labelled(session: &Session, body: &[u8]) -> Result<Label, String> {
-        let pending = session.observe(body).unwrap();
+        let (pending, _) = session.observe(body).unwrap();
         wait(pending, Duration::from_secs(5)).await.unwrap()
     }
 

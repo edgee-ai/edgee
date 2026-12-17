@@ -30,6 +30,9 @@ pub const LABEL_BUDGET: Duration = Duration::from_millis(100);
 /// The header that carries a turn's label to the gateway.
 const REFLEX_HEADER: &str = "x-edgee-reflex";
 
+/// The gateway's id for a request's usage row, on its response.
+const REQUEST_ID_HEADER: &str = "x-edgee-request-id";
+
 /// The largest request passed on: a long session with images stays far below it.
 const MAX_BODY: usize = 256 << 20;
 
@@ -101,8 +104,9 @@ impl Proxy {
         headers.remove(header::CONTENT_LENGTH);
         // Never the client's own: only a label Reflex gave this request.
         headers.remove(REFLEX_HEADER);
-        if let Some(turn) = turn {
-            if let Some(Ok(label)) = wait(turn, LABEL_BUDGET).await {
+        let request = turn.as_ref().map(|(_, request)| request.clone());
+        if let Some((label, _)) = turn {
+            if let Some(Ok(label)) = wait(label, LABEL_BUDGET).await {
                 if let Some(value) = reflex_header(&label) {
                     headers.insert(REFLEX_HEADER, value);
                 }
@@ -124,6 +128,16 @@ impl Proxy {
                 ))
             }
         };
+        // The gateway's id for the turn's usage row, for the mod's annotation.
+        if let Some(request) = request {
+            if let Some(id) = response
+                .headers()
+                .get(REQUEST_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+            {
+                request.set(id);
+            }
+        }
         let mut response: Response<reqwest::Body> = response.into();
         strip(response.headers_mut());
         Ok(response.map(|b| b.map_err(Into::into).boxed()))
@@ -225,6 +239,7 @@ mod tests {
                                 Response::builder()
                                     .status(201)
                                     .header("x-request-id", "req-1")
+                                    .header(REQUEST_ID_HEADER, "edgee-req-1")
                                     .body(Full::new(Bytes::from_static(b"event: done\n\n")))
                                     .unwrap(),
                             )
@@ -365,6 +380,51 @@ mod tests {
             "tier=low;confidence=0.75;task=frontend;reaction=correction;run=simulated"
         );
         assert_eq!(seen[1]["reflex"], Value::Null);
+    }
+
+    /// Asks the session's mod socket `path` for `body`, as the mod does.
+    #[cfg(unix)]
+    async fn ask_socket(socket: &std::path::Path, path: &str, body: Value) -> Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+        let body = body.to_string();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nhost: reflex\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_mod_gets_its_turns_label_and_the_gateways_request_id() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let reflex = Session::ready(crate::session::Simulated);
+        let address = proxy(&gateway, reflex.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reflex.sock");
+        tokio::spawn(
+            reflex
+                .clone()
+                .serve_unix(tokio::net::UnixListener::bind(&socket).unwrap()),
+        );
+
+        send(&address, &turn_start()).await;
+        let label = ask_socket(
+            &socket,
+            "/v1/turn",
+            json!({"text": "no, the button is wrong", "turnId": "turn-1"}),
+        )
+        .await;
+        assert_eq!(label["run"], "simulated");
+        let request = ask_socket(&socket, "/v1/turn/request", json!({"turnId": "turn-1"})).await;
+        assert_eq!(request["requestId"], "edgee-req-1");
     }
 
     /// Simulated, too slow for the budget.

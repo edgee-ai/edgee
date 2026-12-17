@@ -3,12 +3,19 @@
 //!
 //! The proxy reads each Messages API request: when its last message is one the developer
 //! typed (not tool results), it is a new turn, labelled once with the exchange before it. The
-//! proxy hands the label to the gateway with the request; the Claude Code mod reads it by the
-//! message's text. Texts stay in this process's memory, a few turns deep, and are never logged.
+//! proxy hands the label to the gateway with the request, and keeps the id the gateway gives
+//! the request's usage row (`x-edgee-request-id`).
+//!
+//! The Claude Code mod claims its turn with its own turn id and the message's text
+//! ([`Turns::claim`]): the oldest turn with that text no one claimed yet, that started at most
+//! [`CLAIM_GRACE`] before the mod asked, or else the next one to start. Two turns with the same
+//! message ("continue") are then two turns, each with its own label and request id, whichever of
+//! the mod and the request comes first. Texts stay in this process's memory, a few turns deep,
+//! and are never logged.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::{watch, Notify};
@@ -17,6 +24,11 @@ use crate::Label;
 
 /// How many recent turns are kept.
 const KEPT: usize = 16;
+
+/// How long before the mod claims its turn the request may have started it: Claude Code's
+/// turn start and its first request race. An older unclaimed turn is one the mod never asked
+/// for (annotation was off), never this one.
+pub const CLAIM_GRACE: Duration = Duration::from_secs(10);
 
 /// Reflex's label for a turn's message, or why there is none (still loading, failed).
 pub type Labelled = Result<Label, String>;
@@ -109,9 +121,53 @@ fn typed(message: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The gateway's id for the usage row of a turn's first request, once it answered: set once.
+#[derive(Clone)]
+pub struct RequestId(Arc<watch::Sender<Option<String>>>);
+
+impl RequestId {
+    fn new() -> Self {
+        Self(Arc::new(watch::channel(None).0))
+    }
+
+    /// Keeps `id`, unless the turn has one already (a resent request keeps the first's).
+    pub fn set(&self, id: &str) {
+        self.0.send_if_modified(|kept| {
+            if kept.is_some() {
+                return false;
+            }
+            *kept = Some(id.to_string());
+            true
+        });
+    }
+
+    /// The id, waiting at most `within` for the gateway to answer.
+    pub async fn wait(&self, within: Duration) -> Option<String> {
+        let mut id = self.0.subscribe();
+        tokio::time::timeout(within, id.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()?;
+        let kept = id.borrow().clone();
+        kept
+    }
+}
+
+/// A turn the proxy saw start.
+pub struct Begun {
+    pub label: Pending,
+    /// Takes the label, when the turn is new; None for a resent request.
+    pub sender: Option<watch::Sender<Option<Labelled>>>,
+    pub request: RequestId,
+}
+
 struct Entry {
     prompt: Prompt,
     label: Pending,
+    begun: Instant,
+    /// The mod's id for the turn, once it claimed it.
+    claimed: Option<String>,
+    request: RequestId,
 }
 
 /// The session's recent turns and their labels: cheap to clone, every clone the same.
@@ -122,28 +178,90 @@ pub struct Turns {
 }
 
 impl Turns {
-    /// The turn `prompt` starts: its label, and the sender that takes it when the turn is new.
-    /// A turn already recorded (Claude Code sent the request again) has no sender.
-    pub fn begin(&self, prompt: Prompt) -> (Pending, Option<watch::Sender<Option<Labelled>>>) {
+    /// The turn `prompt` starts: its label, the sender that takes it when the turn is new, and
+    /// where its request id goes. A turn already recorded (Claude Code sent the request again)
+    /// has no sender.
+    pub fn begin(&self, prompt: Prompt) -> Begun {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.iter().find(|e| e.prompt == prompt) {
-            return (entry.label.clone(), None);
+            return Begun {
+                label: entry.label.clone(),
+                sender: None,
+                request: entry.request.clone(),
+            };
         }
         let (sender, label) = watch::channel(None);
+        let request = RequestId::new();
         entries.push_back(Entry {
             prompt,
             label: label.clone(),
+            begun: Instant::now(),
+            claimed: None,
+            request: request.clone(),
         });
         while entries.len() > KEPT {
             entries.pop_front();
         }
         drop(entries);
         self.added.notify_waiters();
-        (label, Some(sender))
+        Begun {
+            label,
+            sender: Some(sender),
+            request,
+        }
+    }
+
+    /// The mod's turn `turn_id`, whose message is `text`: the one it claimed before, else the
+    /// oldest unclaimed turn with that text that started at most [`CLAIM_GRACE`] ago, else the
+    /// next one to start, waiting at most `within`. Its label and request id.
+    pub async fn claim(
+        &self,
+        turn_id: &str,
+        text: &str,
+        within: Duration,
+    ) -> Option<(Pending, RequestId)> {
+        let text = text.trim();
+        let asked = Instant::now();
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let added = self.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
+            {
+                let mut entries = self.entries.lock().unwrap();
+                if let Some(e) = entries
+                    .iter()
+                    .find(|e| e.claimed.as_deref() == Some(turn_id))
+                {
+                    return Some((e.label.clone(), e.request.clone()));
+                }
+                if let Some(e) = entries.iter_mut().find(|e| {
+                    e.claimed.is_none() && e.prompt.known_as(text) && e.begun + CLAIM_GRACE >= asked
+                }) {
+                    e.claimed = Some(turn_id.to_string());
+                    return Some((e.label.clone(), e.request.clone()));
+                }
+            }
+            tokio::time::timeout_at(deadline, added).await.ok()?;
+        }
+    }
+
+    /// The request id of the turn the mod claimed as `turn_id`, waiting at most `within` for
+    /// the gateway to answer; None when it claimed no such turn.
+    pub async fn request_id(&self, turn_id: &str, within: Duration) -> Option<String> {
+        let request = self
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.claimed.as_deref() == Some(turn_id))
+            .map(|e| e.request.clone())?;
+        request.wait(within).await
     }
 
     /// The label of the newest turn whose message is `text`: once its request has gone through
-    /// and Reflex has answered, waiting at most `within` for each.
+    /// and Reflex has answered, waiting at most `within` for each. For a mod that does not claim
+    /// its turns ([`Turns::claim`]).
     pub async fn label(&self, text: &str, within: Duration) -> Option<Labelled> {
         let text = text.trim();
         let deadline = tokio::time::Instant::now() + within;
@@ -274,12 +392,17 @@ mod tests {
             async move { turns.label(" go ", Duration::from_secs(5)).await }
         });
         tokio::task::yield_now().await;
-        let (_, sender) = turns.begin(prompt("go"));
-        let (resent, none) = turns.begin(prompt("go"));
-        assert!(none.is_none(), "a resent request is not labelled again");
+        let sender = turns.begin(prompt("go")).sender;
+        let resent = turns.begin(prompt("go"));
+        assert!(
+            resent.sender.is_none(),
+            "a resent request is not labelled again"
+        );
         sender.unwrap().send(Some(label())).unwrap();
         assert_eq!(reading.await.unwrap().unwrap().unwrap().run, "r");
-        assert!(wait(resent, Duration::from_millis(10)).await.is_some());
+        assert!(wait(resent.label, Duration::from_millis(10))
+            .await
+            .is_some());
     }
 
     #[tokio::test]
@@ -290,5 +413,77 @@ mod tests {
             .label("stop", Duration::from_millis(20))
             .await
             .is_none());
+    }
+
+    /// A turn whose message is `text`, after the one before it: the same text, another exchange.
+    fn again(text: &str, before: &str) -> Prompt {
+        Prompt {
+            previous: Some(before.into()),
+            ..prompt(text)
+        }
+    }
+
+    fn labelled(run: &str) -> Option<Labelled> {
+        Some(Ok(Label {
+            run: run.into(),
+            answers: Default::default(),
+            ms: 1.0,
+            tokens: 1,
+        }))
+    }
+
+    #[tokio::test]
+    async fn two_turns_with_the_same_message_are_each_their_own() {
+        let turns = Turns::default();
+        let within = Duration::from_millis(200);
+        // The first turn: its request before the mod asks.
+        let first = turns.begin(prompt("continue"));
+        first.sender.unwrap().send(labelled("first")).unwrap();
+        first.request.set("req-1");
+        let (label, request) = turns.claim("turn-1", "continue", within).await.unwrap();
+        assert_eq!(wait(label, within).await.unwrap().unwrap().run, "first");
+        assert_eq!(request.wait(within).await.as_deref(), Some("req-1"));
+
+        // The second: the mod asks before its request goes through, and gets it, not the first.
+        let claiming = tokio::spawn({
+            let turns = turns.clone();
+            async move {
+                turns
+                    .claim("turn-2", "continue", Duration::from_secs(5))
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        let second = turns.begin(again("continue", "continue"));
+        second.sender.unwrap().send(labelled("second")).unwrap();
+        second.request.set("req-2");
+        let (label, _) = claiming.await.unwrap().unwrap();
+        assert_eq!(wait(label, within).await.unwrap().unwrap().run, "second");
+        assert_eq!(
+            turns.request_id("turn-2", within).await.as_deref(),
+            Some("req-2")
+        );
+        // Asked again, each turn keeps its own.
+        assert_eq!(
+            turns.request_id("turn-1", within).await.as_deref(),
+            Some("req-1")
+        );
+        let (label, _) = turns.claim("turn-1", "continue", within).await.unwrap();
+        assert_eq!(wait(label, within).await.unwrap().unwrap().run, "first");
+    }
+
+    #[tokio::test]
+    async fn a_resent_request_keeps_the_first_request_id() {
+        let turns = Turns::default();
+        let first = turns.begin(prompt("go"));
+        first.request.set("req-1");
+        turns.begin(prompt("go")).request.set("req-2");
+        let within = Duration::from_millis(100);
+        turns.claim("t", "go", within).await.unwrap();
+        assert_eq!(
+            turns.request_id("t", within).await.as_deref(),
+            Some("req-1")
+        );
+        assert!(turns.request_id("other", within).await.is_none());
     }
 }
