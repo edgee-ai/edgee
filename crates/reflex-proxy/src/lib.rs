@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 pub mod daemon;
 pub mod model;
 pub mod proxy;
+// The mod socket is Unix only: elsewhere its handler goes unused.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod session;
 pub mod turns;
 
