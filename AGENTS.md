@@ -4,74 +4,76 @@ Context for coding agents working in this repository. `CLAUDE.md` is a symlink t
 
 ## What Edgee is
 
-> **Positioning statement (use verbatim):** Edgee is the Coding Agent Gateway for engineering teams.
-> Developers keep the tools they love. Platform teams choose the models, set the rules, and control
-> the bill.
+Edgee builds AI models that supervise AI agents, starting with coding agents.
+Edgee Cloud SAS is based in Paris and has a US subsidiary, Edgee Corporation (Delaware).
 
-Edgee is a **Coding Agent Gateway**, built in Rust by Edgee Cloud SAS (Paris) with a US subsidiary,
-Edgee Corporation (Delaware).
+### Brand signatures
 
-Edgee sits between coding agents and LLM providers as a transparent gateway. It **intercepts, routes,
-compresses, meters, and secures** every LLM request, with no code change on the agent side. It works
-with all major coding agents (Claude Code, Codex, Cursor, GitHub Copilot, OpenCode, CodeBuddy,
-Crush) and the provider plans a company already has, including Claude Team and Enterprise subscriptions — not
-just API credits.
+Use the wording, capitalization and punctuation for the relevant context.
 
-**Who it's for:** engineering organisations (typically 150+ developers) whose coding-agent bills are
-growing fast and whose leadership lacks visibility and control over token spend. Buyers are VPs of
-Engineering, CTOs, and platform teams.
+| Usage | Signature |
+| --- | --- |
+| Corporate baseline | Reflex Models for AI agents. |
+| Homepage | AI agents can reason. Now they need reflexes. |
+| Elevator pitch | We give AI agents reflexes. |
+| Mission | We build AI models that supervise AI agents. |
+| Vision | Every intelligence needs reflexes. |
+| Gateway | Own Your Intelligence. |
 
-**Core value:** cut token costs by up to 50% while giving engineering leaders full control and
-visibility over agent usage.
+Use the corporate baseline in the [README](README.md). In command help, prompts and errors,
+lead with the action the developer can take. Keep marketing copy out of terminal output.
 
-### Product pillars, in order of strategic importance
+### Reflex Models
 
-1. **Smart routing and budget management** — the moat. The routing engine can redirect requests to
-   open-weight models mid-task without quality loss. The upcoming **Strategies** system lets
-   customers define routing policies scoped to a person, a squad, or the whole organisation
-   (e.g. a $100 weekly Claude budget: at 75% consumption Opus requests reroute to Kimi K3, at 85%
-   Sonnet goes to GLM 5.2, at 100% everything routes to DeepSeek).
-2. **Team observability** — cost and usage per developer, repo, PR, model, and environment.
-3. **Token compression** — input trimming and output brevity, semantically lossless for coding
-   tasks. A strong acquisition hook, but expected to become a commodity.
+**Reflex** is the model family. **Reflex Code** is our first Reflex Model for coding agents.
+Use initial capitals for both names. A Reflex Model is designed to evaluate an agent’s progress
+while it works and help decide when to intervene.
 
-### Positioning guardrails (apply to all user-facing copy)
+- **Research preview.** Reflex Code runs locally, classifies a developer’s request by task type
+  and complexity, and interprets feedback in context. It can pass labels and a confidence score
+  to a decision system such as Edgee Gateway. Local classification does not determine where
+  the coding agent sends its model requests.
+- **Research goals.** We’re evaluating when to recommend a model switch or a change of plan.
+  The Learning Center is in development for teams that want to fine-tune Reflex Code with
+  feedback from their own workflows. Label examples of these capabilities as simulations.
+- **Access.** The CLI and Gateway work independently of the preview. Installing the CLI,
+  launching an agent or enabling a routing strategy does not grant access to Reflex Code.
+  Link to the [preview](https://www.edgee.ai/reflex-code) or the
+  [access request](https://www.edgee.ai/contact?topic=reflex) when relevant.
 
-- The category is **Coding Agent Gateway** (narrowed from "Agent Gateway" in November 2026). Keep it,
-  and never write the bare "Agent Gateway" as the category. Lead with **token cost reduction through routing and
-  control** — that's what converts and what wins POCs. Compression is a supporting feature,
-  **never the headline**.
-- **Never write "Agent Engineering Platform"** (or equivalents) in product copy. It reads as a
-  platform for *building* agents — LangChain/CrewAI territory — whereas Edgee *governs* agents. The
-  category label only broadens once the desktop app, Strategies, and skills/MCP management have
-  shipped and been adopted.
-- There is an expansion narrative — enter through cost reduction, become the control plane through
-  which every AI agent in the company operates (routing, budgets, observability, skills, MCP,
-  governance), the way Datadog expanded from infrastructure monitoring. It is **reserved** for the
-  Series A deck, the vision page, and founder talks. It does not belong in the README, the CLI, the
-  docs, or any copy you write here.
-- Roadmap items may be named as roadmap items (see README) without implying a category change.
-- Against **OpenRouter** and **LiteLLM** (the competitors seen in POCs): OpenRouter is a gateway for
-  *apps that consume LLMs*; Edgee is specialised for *coding agents*, wrapping the agent itself with zero
-  code change. Differentiators: coding-agent-specialised, token compression, observability per
-  developer/repo/PR rather than per API key, native 500-developer onboarding (seats, budgets,
-  per-squad policies), and budget-driven Strategies with mid-task rerouting.
-- Compliance facts that may be stated: SOC 2 and GDPR compliant, on-premise deployment available,
-  BYOK supported.
+### Edgee Gateway
 
-## What this repo is (and is not)
+Use **Edgee** for the company, **Edgee Gateway** for the product, **Gateway** in short labels,
+and **AI Gateway** for the category. Use this description verbatim when introducing the Gateway.
 
-This repository ships the **`edgee` CLI** — launch agents through Edgee, auth, stats, settings, and
-the local relay for GUI apps. It is the **only open-source Edgee repository** (Apache-2.0) and it
-will stay open source.
+> Edgee Gateway routes requests from coding agents to model providers. Developers keep the tools
+> they love. Platform teams choose the models, set the rules, and control the bill.
 
-It is **not** the core of Edgee's technology. The production gateway — routing, Strategies,
-compression, metering, billing, observability — is proprietary, operated by Edgee, and lives in a
-separate private repo. Self-hosting the gateway is not supported from here.
+The Gateway serves engineering teams, especially organizations with 150+ developers.
+VPs of Engineering, CTOs and platform teams need visibility into usage and control over costs.
+Developers can keep existing provider plans, including Claude Team and Enterprise subscriptions,
+use their own API keys or use Edgee credits.
 
-Practical consequence: **compression and routing logic does not live in this repo.** Tool-output
-trimming runs gateway-side in the `tool-result-trimming` crate of the gateway repo. Don't go looking
-for compression strategies under `src/` — you won't find them, and they don't belong here.
+Use **up to 50% lower token costs** for routing in a configured Gateway.
+Keep “up to” with the number. Do not attribute that figure to Reflex Code alone, the CLI,
+or a rerouting strategy.
+
+When comparing Edgee Gateway with OpenRouter or LiteLLM, show how the CLI launches existing
+coding agents without changes to project code. Use concrete examples of team policies,
+per-developer usage reporting and routing with existing provider plans.
+
+## Repository scope
+
+This repository ships the **Edgee CLI** (`edgee`), an open-source Rust binary under Apache 2.0.
+It handles agent launch, authentication, profiles, settings, session stats, aliases, the Claude
+Code mod and the local relay for desktop apps. The [contribution guide](CONTRIBUTING.md)
+describes which changes belong here.
+
+Edgee Gateway is proprietary. It runs in Edgee’s cloud or as a licensed on-premise deployment.
+Its routing, Strategies, metering, billing and observability implementations live
+in a separate private repository. Keep the CLI focused on configuration and session controls.
+The CLI license covers the code in this repository. It does not grant rights to the Gateway
+or Reflex Code model weights.
 
 **Verify the right binary is installed** (there is an unrelated package also named `edgee`):
 
@@ -96,14 +98,7 @@ Entry point: `src/main.rs`. Subcommands declared in `src/commands/mod.rs`:
   `edgee print-config`).
 - `edgee auth {login|status|list|switch}` — OAuth-style flow against the Edgee console. See
   `src/api.rs` and `src/commands/auth/`.
-- `edgee settings [claude|claude_desktop|codebuddy|codex|codex_desktop|opencode|crush|cursor|copilot]`
-  — configures compression settings for a coding-agent key against the
-  console API. On a TTY it opens the wizard; without one, or with `--json` / `--set
-  <technique>=<on|off>`, it takes the prompt-free path in `settings/headless.rs` (the show form is
-  read-only and never creates a key). The
-  provider list uses bare `copilot`, deliberately distinct from launch's `copilot-vscode`, and
-  underscored `claude_desktop`/`codex_desktop` for surfaces metered as their own backend agent.
-- `edgee stats` (visible alias `report`) — session token counts and compression savings.
+- `edgee stats` (visible alias `report`) — session token counts and routing savings.
 - `edgee statusline`: the Copilot CLI statusline. Bare it renders the line, `--wrap <cmd>` merges it
   with a statusLine of the user's own, `copilot install|uninstall` manages `~/.copilot/settings.json`
   (README's GitHub Copilot CLI statusline section). Launch re-checks the entry on every run and points
