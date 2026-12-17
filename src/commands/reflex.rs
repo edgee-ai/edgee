@@ -575,6 +575,22 @@ enum Pulled {
     AlreadyThere(PathBuf),
 }
 
+/// The model `edgee launch claude` runs when the organization runs Reflex on every session:
+/// the installed one, else Edgee's release for this machine, installed now (the launch waits
+/// for it, once).
+pub async fn install_for_launch() -> Result<PathBuf> {
+    if let Ok(bundle) = reflex::default_bundle() {
+        return Ok(bundle);
+    }
+    println!(
+        "  {} your organization runs Reflex Code: installing its model on this machine, once.",
+        style("Reflex:").dim()
+    );
+    match pull_from_edgee(&reflex::models_dir(), false).await? {
+        Pulled::Installed(dir) | Pulled::AlreadyThere(dir) => Ok(dir),
+    }
+}
+
 /// The installed bundle with exactly these files (the same names, sizes and SHA-256 in its
 /// files.json) and each of them there at its size: a pull of it would download it for nothing.
 fn installed_copy(files: &std::collections::BTreeMap<String, FileEntry>, models: &Path) -> Option<PathBuf> {

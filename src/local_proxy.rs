@@ -14,6 +14,29 @@ use std::path::PathBuf;
 use anyhow::Result;
 use reflex_proxy::session::Session;
 
+/// What the session's proxy is for: the developer annotates, the organization runs Reflex on
+/// every session, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Use {
+    /// The developer annotates the session's turns (`EDGEE_ANNOTATE`, `/edgee annotate on`).
+    pub annotating: bool,
+    /// The organization runs Reflex on every session: its turns are labelled whatever the
+    /// developer annotates.
+    pub org_reflex: bool,
+}
+
+impl Use {
+    /// `session`, set up for this use.
+    pub fn session(self, session: Session) -> Session {
+        let session = session.annotated(self.annotating);
+        if self.org_reflex {
+            session.labelling_always()
+        } else {
+            session
+        }
+    }
+}
+
 /// Reflex as a session's proxy runs it.
 #[derive(Debug, Clone, Default)]
 pub struct ReflexInfo {
@@ -74,8 +97,8 @@ impl LocalProxy {
 
     /// The proxy without Reflex, `why`: turns are claimed and their request ids kept, none
     /// labelled.
-    pub fn without_reflex(gateway: &str, why: &str) -> Result<Self> {
-        Self::serve(Session::without_model(why), gateway)
+    pub fn without_reflex(gateway: &str, why: &str, used: Use) -> Result<Self> {
+        Self::serve(used.session(Session::without_model(why)), gateway)
     }
 
     /// The same proxy, labelling with Reflex as `info` says, kept up by `keep_alive`.
@@ -97,7 +120,11 @@ mod tests {
     #[tokio::test]
     async fn a_session_serves_from_a_private_folder_removed_after_it() {
         // No model: the proxy starts anyway, and turns go unlabelled.
-        let proxy = LocalProxy::without_reflex("http://127.0.0.1:1", "no model").unwrap();
+        let used = Use {
+            annotating: true,
+            org_reflex: false,
+        };
+        let proxy = LocalProxy::without_reflex("http://127.0.0.1:1", "no model", used).unwrap();
         assert!(proxy.base_url.starts_with("http://127.0.0.1:"));
         assert!(proxy.reflex.is_none());
         let folder = proxy.socket.parent().unwrap().to_path_buf();

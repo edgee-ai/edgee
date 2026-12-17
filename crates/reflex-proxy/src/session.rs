@@ -10,7 +10,8 @@
 //! turn with that message. `POST /v1/turn/request` with `{"turnId"}` answers `{"requestId"}`,
 //! the gateway's id for the usage row of the turn's first request, once the gateway answered.
 //! `POST /v1/annotate` with `{"on"}` follows `/edgee annotate on|off`: off, the proxy stops
-//! labelling turns and stops marking the session annotated ([`Session::annotating`]).
+//! marking the session annotated ([`Session::annotating`]), and stops labelling its turns
+//! unless the organization runs Reflex on every session ([`Session::labels`]).
 //!
 //! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
 //! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
@@ -157,6 +158,9 @@ pub struct Session {
     turns: Turns,
     /// Whether the developer annotates: `/edgee annotate on|off` in the mod switches it.
     annotating: Arc<AtomicBool>,
+    /// Whether the organization runs Reflex on every session ([`Session::labelling_always`]):
+    /// its turns are labelled whether the developer annotates or not.
+    always: bool,
 }
 
 impl Default for Session {
@@ -165,6 +169,7 @@ impl Default for Session {
             model: Model::default(),
             turns: Turns::default(),
             annotating: Arc::new(AtomicBool::new(true)),
+            always: false,
         }
     }
 }
@@ -198,10 +203,32 @@ impl Session {
         }
     }
 
-    /// Whether the developer annotates this session's turns. Off, the proxy neither labels a
-    /// turn nor tells the gateway the session is annotated.
+    /// The same session, its turns labelled whether the developer annotates or not: the
+    /// organization runs Reflex on every session.
+    pub fn labelling_always(self) -> Self {
+        Self {
+            always: true,
+            ..self
+        }
+    }
+
+    /// The same session, annotated from the start or not (`on`).
+    pub fn annotated(self, on: bool) -> Self {
+        self.set_annotating(on);
+        self
+    }
+
+    /// Whether the developer annotates this session's turns. Off, the proxy does not tell the
+    /// gateway the session is annotated, and labels a turn only when the organization runs
+    /// Reflex on every session ([`Session::labels`]).
     pub fn annotating(&self) -> bool {
         self.annotating.load(Ordering::Relaxed)
+    }
+
+    /// Whether the proxy labels this session's turns: the organization runs Reflex on every
+    /// session, or the developer annotates.
+    pub fn labels(&self) -> bool {
+        self.always || self.annotating()
     }
 
     pub fn set_annotating(&self, on: bool) {

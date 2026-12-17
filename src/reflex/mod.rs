@@ -287,12 +287,17 @@ pub fn installed_in(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>>
 /// if needed and shared by every session ([`daemon`]); a turn that starts before the model is
 /// ready gets no label.
 #[cfg(unix)]
-pub async fn start(bundle: PathBuf, gateway: &str) -> Result<crate::local_proxy::LocalProxy> {
+pub async fn start(
+    bundle: PathBuf,
+    gateway: &str,
+    used: crate::local_proxy::Use,
+) -> Result<crate::local_proxy::LocalProxy> {
     let lease = uuid::Uuid::new_v4().to_string();
     let joined = daemon::ensure(&bundle, &lease, 0).await?;
     let status = joined.status;
     let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
-    let proxy = crate::local_proxy::LocalProxy::serve(Session::ready(remote), gateway)?;
+    let proxy =
+        crate::local_proxy::LocalProxy::serve(used.session(Session::ready(remote)), gateway)?;
     let info = crate::local_proxy::ReflexInfo {
         run: status.run.clone(),
         device: Some(status.device.clone()),
@@ -306,8 +311,11 @@ pub async fn start(bundle: PathBuf, gateway: &str) -> Result<crate::local_proxy:
 /// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session
 /// end to end without one (`EDGEE_REFLEX_SIMULATE=1`, debug builds only).
 #[cfg(all(unix, debug_assertions))]
-pub fn simulated(gateway: &str) -> Result<crate::local_proxy::LocalProxy> {
-    let session = Session::ready(reflex_proxy::session::Simulated);
+pub fn simulated(
+    gateway: &str,
+    used: crate::local_proxy::Use,
+) -> Result<crate::local_proxy::LocalProxy> {
+    let session = used.session(Session::ready(reflex_proxy::session::Simulated));
     let info = crate::local_proxy::ReflexInfo {
         run: "simulated".into(),
         ..Default::default()

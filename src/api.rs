@@ -1010,6 +1010,34 @@ impl ApiClient {
         resp.json().await.context("Invalid organization response")
     }
 
+    /// Whether the organization runs Reflex Code on every developer's machine
+    /// (`reflex_enabled` on `GET /v1/organizations/{org}/ai-gateway-settings`, which an admin
+    /// sets and every member reads). Absent on an older API: off.
+    #[cfg(feature = "reflex")]
+    pub async fn get_org_reflex_enabled(&self, org_id: &str) -> Result<bool> {
+        let url = format!(
+            "{}/v1/organizations/{org_id}/ai-gateway-settings",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("Failed to ask Edgee whether Reflex is on")?;
+        check_status(&resp, "read the organization's Reflex setting")?;
+        #[derive(Deserialize)]
+        struct Settings {
+            #[serde(default)]
+            reflex_enabled: bool,
+        }
+        let settings: Settings = resp
+            .json()
+            .await
+            .context("Invalid gateway settings response")?;
+        Ok(settings.reflex_enabled)
+    }
+
     /// Usage aggregate for a time window (`period`: 1h/3h/6h/24h/7d/30d). This is
     /// the account-scoped, cross-device data the console dashboard uses — unlike
     /// `edgee stats`'s local session logs.

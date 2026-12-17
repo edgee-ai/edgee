@@ -98,12 +98,13 @@ impl Proxy {
             Ok(body) => body.to_bytes(),
             Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
         };
-        // Off (`/edgee annotate off`), nothing is labelled and the gateway is not told.
+        // Off (`/edgee annotate off`), the gateway is not told, and nothing is labelled unless
+        // the organization runs Reflex on every session.
         let annotating = self.reflex.annotating();
-        let turn =
-            (annotating && parts.method == Method::POST && parts.uri.path() == "/v1/messages")
-                .then(|| self.reflex.observe(&body))
-                .flatten();
+        let labels = self.reflex.labels();
+        let turn = (labels && parts.method == Method::POST && parts.uri.path() == "/v1/messages")
+            .then(|| self.reflex.observe(&body))
+            .flatten();
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let mut headers = parts.headers;
         strip(&mut headers);
@@ -474,6 +475,20 @@ mod tests {
         assert_eq!(seen[1]["annotate"], Value::Null, "off: not marked");
         assert_eq!(seen[1]["reflex"], Value::Null, "off: not labelled");
         assert_eq!(seen[2]["annotate"], "1", "on again");
+    }
+
+    #[tokio::test]
+    async fn an_organization_running_reflex_labels_sessions_nobody_annotates() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let reflex = Session::ready(crate::session::Simulated)
+            .labelling_always()
+            .annotated(false);
+        let address = proxy(&gateway, reflex).await;
+        send(&address, &turn_start()).await;
+        let seen = seen.lock().unwrap().clone();
+        assert!(seen[0]["reflex"].is_string(), "labelled");
+        assert_eq!(seen[0]["annotate"], Value::Null, "not annotated");
     }
 
     /// Simulated, too slow for the budget.

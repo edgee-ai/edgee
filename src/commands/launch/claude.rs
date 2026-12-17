@@ -211,27 +211,36 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // The mod asks the questions; the header has the gateway label each follow-up's reaction to
     // the turn before. Without the mod there is no one to ask, so neither is set.
     //
-    // While annotating, Claude Code's requests go to the gateway through a local proxy: it
-    // marks them annotated until `/edgee annotate off` (the mod tells it on its socket), keeps
-    // each turn's request id for the mod's answers, and with Reflex labels each turn on this
-    // machine. Without the proxy (it failed to start, or Windows), the header is fixed for the
-    // session.
+    // Claude Code's requests go to the gateway through a local proxy while the developer
+    // annotates or the organization runs Reflex on every session (an admin turns it on in the
+    // console). It labels each turn with Reflex on this machine, marks the requests annotated
+    // until `/edgee annotate off` (the mod tells it on its socket), and keeps each turn's request
+    // id for the mod's answers. Without the proxy (it failed to start, or Windows), the
+    // annotation header is fixed for the session.
     cmd.env_remove("EDGEE_REFLEX_SOCKET");
+    #[cfg(all(feature = "reflex", unix))]
+    let org_reflex = org_runs_reflex(&creds).await;
+    #[cfg(all(not(feature = "reflex"), unix))]
+    let org_reflex = false;
     #[cfg(unix)]
-    let local_proxy = if annotating {
-        start_local_proxy(&gateway_url).await
+    let local_proxy = if annotating || org_reflex {
+        let used = crate::local_proxy::Use {
+            annotating,
+            org_reflex,
+        };
+        start_local_proxy(&gateway_url, used).await
     } else {
         None
     };
     #[cfg(not(unix))]
     let local_proxy: Option<()> = None;
+    #[cfg(unix)]
+    if let Some(proxy) = &local_proxy {
+        cmd.env("EDGEE_REFLEX_SOCKET", &proxy.socket)
+            .env("ANTHROPIC_BASE_URL", &proxy.base_url);
+    }
     if annotating {
         cmd.env("EDGEE_ANNOTATE", "1");
-        #[cfg(unix)]
-        if let Some(proxy) = &local_proxy {
-            cmd.env("EDGEE_REFLEX_SOCKET", &proxy.socket)
-                .env("ANTHROPIC_BASE_URL", &proxy.base_url);
-        }
         if local_proxy.is_none() {
             cmd.env(
                 "ANTHROPIC_CUSTOM_HEADERS",
@@ -280,6 +289,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     super::print_session_stats(&creds, &session_id, "Claude").await;
 
     // `process::exit` runs no destructor: remove the session's socket folder first.
+    #[cfg(unix)]
     drop(local_proxy);
 
     if let Some(code) = status.code() {
@@ -293,15 +303,22 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 /// a model is installed, else without (launch says why). None when it cannot start: the session
 /// then talks to the gateway directly.
 #[cfg(unix)]
-async fn start_local_proxy(gateway: &str) -> Option<crate::local_proxy::LocalProxy> {
+async fn start_local_proxy(
+    gateway: &str,
+    used: crate::local_proxy::Use,
+) -> Option<crate::local_proxy::LocalProxy> {
     #[cfg(feature = "reflex")]
-    let why = match start_reflex(gateway).await {
+    let why = match start_reflex(gateway, used).await {
         Ok(proxy) => return Some(proxy),
         Err(why) => why,
     };
     #[cfg(not(feature = "reflex"))]
     let why = "this edgee has no Reflex".to_string();
-    match crate::local_proxy::LocalProxy::without_reflex(gateway, &why) {
+    // Without Reflex the proxy is there for the annotation only.
+    if !used.annotating {
+        return None;
+    }
+    match crate::local_proxy::LocalProxy::without_reflex(gateway, &why, used) {
         Ok(proxy) => Some(proxy),
         Err(e) => {
             eprintln!(
@@ -313,17 +330,56 @@ async fn start_local_proxy(gateway: &str) -> Option<crate::local_proxy::LocalPro
     }
 }
 
+/// Whether the organization runs Reflex on every session: an admin's setting in the console,
+/// read fresh at each launch. Off when Edgee cannot say in time: the session starts as usual.
+#[cfg(all(feature = "reflex", unix))]
+async fn org_runs_reflex(creds: &crate::config::Credentials) -> bool {
+    let (Some(token), Some(org_id)) = (
+        creds.user_token.as_deref().filter(|t| !t.is_empty()),
+        creds.org_id.as_deref().filter(|o| !o.is_empty()),
+    ) else {
+        return false;
+    };
+    let Ok(client) = crate::api::ApiClient::new(token) else {
+        return false;
+    };
+    match tokio::time::timeout(ORG_REFLEX_TIMEOUT, client.get_org_reflex_enabled(org_id)).await {
+        Ok(Ok(on)) => on,
+        Ok(Err(e)) => {
+            eprintln!(
+                "  {} could not read your organization's setting ({e:#}): off this session.",
+                console::style("Reflex:").dim()
+            );
+            false
+        }
+        Err(_) => {
+            eprintln!(
+                "  {} Edgee did not say in time whether your organization runs it: off this session.",
+                console::style("Reflex:").dim()
+            );
+            false
+        }
+    }
+}
+
+/// How long launch waits for the organization's Reflex setting.
+#[cfg(all(feature = "reflex", unix))]
+const ORG_REFLEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Labels this session's turns with Reflex's daemon, which serves the installed model to every
 /// session (started now if none runs), through the proxy to `gateway`, if there is a model.
 /// Without one, why (launch says how to install it).
 #[cfg(all(feature = "reflex", unix))]
-async fn start_reflex(gateway: &str) -> Result<crate::local_proxy::LocalProxy, String> {
+async fn start_reflex(
+    gateway: &str,
+    used: crate::local_proxy::Use,
+) -> Result<crate::local_proxy::LocalProxy, String> {
     // A stand-in with fixed rules, to try annotation end to end without a model.
     #[cfg(debug_assertions)]
     if crate::config::parse_bool_flag(&std::env::var("EDGEE_REFLEX_SIMULATE").unwrap_or_default())
         == Some(true)
     {
-        return match crate::reflex::simulated(gateway) {
+        return match crate::reflex::simulated(gateway, used) {
             Ok(reflex) => {
                 eprintln!(
                     "  {} simulated (EDGEE_REFLEX_SIMULATE): fixed rules, no model",
@@ -337,7 +393,18 @@ async fn start_reflex(gateway: &str) -> Result<crate::local_proxy::LocalProxy, S
             }
         };
     }
-    let Ok(bundle) = crate::reflex::default_bundle() else {
+    // The organization runs Reflex: its model is installed now if need be, the launch waiting.
+    let bundle = if used.org_reflex {
+        match crate::commands::reflex::install_for_launch().await {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                eprintln!("  {} {e:#}", console::style("Reflex not installed:").yellow());
+                return Err(format!("{e:#}"));
+            }
+        }
+    } else if let Ok(bundle) = crate::reflex::default_bundle() {
+        bundle
+    } else {
         eprintln!(
             "  {} no model installed: the band asks without suggestions. `edgee reflex pull` installs one.",
             console::style("Reflex:").dim()
@@ -359,7 +426,7 @@ async fn start_reflex(gateway: &str) -> Result<crate::local_proxy::LocalProxy, S
             return Err(format!("{e:#}"));
         }
     }
-    match crate::reflex::start(bundle, gateway).await {
+    match crate::reflex::start(bundle, gateway, used).await {
         Ok(proxy) => {
             if let Some(reflex) = &proxy.reflex {
                 let place = reflex.device.as_deref().unwrap_or("CPU");
