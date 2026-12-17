@@ -274,13 +274,6 @@ pub struct ApiKeyItem {
     /// Current compression config on the key (absent when never configured).
     #[serde(default)]
     pub compression: Option<Compression>,
-    /// Models the key fails over to (empty when none configured). The on/off
-    /// state is derived from whether this list is non-empty.
-    #[serde(default)]
-    pub fallbacks: Vec<ModelRoute>,
-    /// Models the key reroutes requests to (empty when no reroute is configured).
-    #[serde(default)]
-    pub reroutes: Vec<ModelRoute>,
     /// Effective byok_only (org > squad > key resolved server-side): when true,
     /// the gateway only routes this key through the org's/user's own BYOK
     /// provider keys and rejects requests for models with no matching
@@ -304,12 +297,6 @@ pub struct Compression {
     pub tool_surface_reduction: bool,
     #[serde(default, deserialize_with = "de_bool_lenient")]
     pub output_brevity: bool,
-}
-
-/// A single model-routing entry (used by both `reroutes` and `fallbacks`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelRoute {
-    pub model: String,
 }
 
 /// One upstream provider's configuration for a catalog model.
