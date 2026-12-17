@@ -2,9 +2,13 @@
 //! machine ([`reflex_proxy::daemon`]).
 //!
 //! `edgee launch claude` starts it when none answers ([`ensure`]), in the background and on its
-//! own (its own process group, its output in `daemon.log`), and restarts it when it runs another
-//! edgee or another model than the launch would. A lock file keeps it to one per user. It stops
-//! once no session has asked it anything for [`IDLE`], or with `edgee reflex stop`.
+//! own (its own process group, its output in `daemon.log`). A lock file keeps it to one per user.
+//!
+//! Each session holds a lease on it ([`keep_alive`]). A launch that wants another edgee, model
+//! or `EDGEE_REFLEX_DEVICE` than the daemon runs replaces it only when no other session holds a
+//! lease: otherwise it shares the running one, says so, and its own heartbeat switches the daemon
+//! to what it wants once it is the last session. It stops once no session holds a lease for
+//! [`IDLE`], or with `edgee reflex stop`.
 //!
 //! Its socket, lock and log live in `<data dir>/reflex/`, a folder only this user can open.
 
@@ -20,6 +24,13 @@ use reflex_proxy::daemon::{self, About, Status, PROTOCOL};
 use reflex_proxy::model::Model;
 
 use super::{Bundle, SessionDevice};
+
+/// A session's place on the daemon: its status, and why the session shares a daemon set up
+/// otherwise than it asked, if it does.
+pub struct Joined {
+    pub status: Status,
+    pub shared: Option<String>,
+}
 
 /// How long the daemon stays up once no session has asked it anything.
 pub const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -88,6 +99,7 @@ pub async fn run() -> Result<()> {
         edgee: env!("CARGO_PKG_VERSION").to_string(),
         run: run_of(&bundle),
         device: if device.is_cpu() { "CPU" } else { "GPU" }.to_string(),
+        setting: SessionDevice::from_env()?.name().to_string(),
     };
     eprintln!(
         "Reflex daemon {}: serving {} on the {} (pid {})",
@@ -127,50 +139,130 @@ async fn take(lock: &File) -> bool {
     }
 }
 
-/// The daemon sessions label with, serving `bundle`: the one running when it is current,
-/// else a new one, started in the background. Its model may still be loading.
-pub async fn ensure(bundle: &Path) -> Result<Status> {
+/// How a daemon differs from what this launch wants (`run` on `setting`, this edgee), if it does.
+fn difference(status: &Status, run: &str, setting: &str) -> Option<String> {
+    let edgee = env!("CARGO_PKG_VERSION");
+    let mut differs = Vec::new();
+    if status.run != run {
+        differs.push(format!("{} (not {run})", status.run));
+    }
+    if status.setting != setting {
+        let theirs = if status.setting.is_empty() {
+            "?"
+        } else {
+            &status.setting
+        };
+        differs.push(format!(
+            "{}={theirs} (not {setting})",
+            SessionDevice::VARIABLE
+        ));
+    }
+    if status.edgee != edgee {
+        differs.push(format!("edgee {} (not {edgee})", status.edgee));
+    }
+    (!differs.is_empty()).then(|| differs.join(", "))
+}
+
+/// Joins the daemon that serves `bundle` as session `lease`, holding `mine` of its leases already
+/// (0 on launch, 1 when renewing): the running one when it serves what this launch wants, or
+/// when other sessions hold it (shared, never cut from under them); else a new one, started in
+/// the background. Its model may still be loading.
+pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
     let socket = socket()?;
     let run = run_of(bundle);
+    let setting = SessionDevice::from_env()?.name();
     if let Ok(status) = daemon::status(&socket).await {
-        let current = status.protocol == PROTOCOL
-            && status.edgee == env!("CARGO_PKG_VERSION")
-            && status.run == run
-            && !status.is_failed();
-        if current {
-            return Ok(status);
-        }
-        // Another edgee, another model, or a model that failed: start over.
-        let _ = daemon::shutdown(&socket).await;
-        let until = Instant::now() + LOCK_WAIT;
-        while daemon::status(&socket).await.is_ok() && Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        match decide(&status, &run, setting, mine) {
+            Decision::Join => return join(&socket, lease, None).await,
+            Decision::Share(shared) => return join(&socket, lease, Some(shared)).await,
+            Decision::Replace => replace(&socket).await,
         }
     }
     start()?;
     let until = Instant::now() + START_WAIT;
-    loop {
-        match daemon::status(&socket).await {
-            Ok(status) => return Ok(status),
-            Err(_) if Instant::now() < until => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(_) => bail!(
+    while daemon::status(&socket).await.is_err() {
+        if Instant::now() >= until {
+            bail!(
                 "Reflex's daemon did not start: see {}",
                 log().map(|l| l.display().to_string()).unwrap_or_default()
-            ),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    join(&socket, lease, None).await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// It serves what this launch wants.
+    Join,
+    /// It does not, but other sessions hold it: share it rather than cut them off (why, for
+    /// the developer).
+    Share(String),
+    /// Another protocol, a model that failed, or another setup no one else holds.
+    Replace,
+}
+
+/// What a launch wanting `run` on `setting`, and holding `mine` of its leases, does with the
+/// running daemon.
+fn decide(status: &Status, run: &str, setting: &str, mine: usize) -> Decision {
+    if status.protocol != PROTOCOL || status.is_failed() {
+        return Decision::Replace;
+    }
+    let others = status.sessions.saturating_sub(mine);
+    match difference(status, run, setting) {
+        None => Decision::Join,
+        Some(_) if others == 0 => Decision::Replace,
+        Some(differs) => {
+            let sessions = if others == 1 {
+                "another session"
+            } else {
+                "other sessions"
+            };
+            Decision::Share(format!(
+                "shared with {sessions}, which started it with {differs}; this session switches it once they end"
+            ))
         }
     }
 }
 
-/// Keeps the daemon up while a session runs: tells it the session is there every
-/// [`daemon::HEARTBEAT`], and starts a new one when none answers (it crashed, or was stopped).
-pub async fn keep_alive(bundle: PathBuf) {
+/// Takes the session's lease on the running daemon.
+async fn join(socket: &Path, lease: &str, shared: Option<String>) -> Result<Joined> {
+    Ok(Joined {
+        status: daemon::renew(socket, lease).await?,
+        shared,
+    })
+}
+
+/// Stops the running daemon and waits for it to let go of its socket.
+async fn replace(socket: &Path) {
+    let _ = daemon::shutdown(socket).await;
+    let until = Instant::now() + LOCK_WAIT;
+    while daemon::status(socket).await.is_ok() && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Holds the session's lease while it runs: renews it every [`daemon::HEARTBEAT`]; starts a
+/// new daemon when none answers (it crashed, or was stopped); and switches a daemon set up
+/// otherwise than this launch wants once this session is the last one holding it.
+pub async fn keep_alive(bundle: PathBuf, lease: String) {
     let Ok(socket) = socket() else { return };
+    let run = run_of(&bundle);
     loop {
         tokio::time::sleep(daemon::HEARTBEAT).await;
-        if daemon::status(&socket).await.is_err() {
-            let _ = ensure(&bundle).await;
+        let Ok(setting) = SessionDevice::from_env().map(SessionDevice::name) else {
+            return;
+        };
+        match daemon::renew(&socket, &lease).await {
+            Ok(status) => {
+                if decide(&status, &run, setting, 1) == Decision::Replace {
+                    let _ = ensure(&bundle, &lease, 1).await;
+                }
+            }
+            Err(_) => {
+                let _ = ensure(&bundle, &lease, 0).await;
+            }
         }
     }
 }
@@ -198,4 +290,61 @@ fn start() -> Result<()> {
         .spawn()
         .context("Starting Reflex's daemon")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(run: &str, setting: &str, sessions: usize, state: &str) -> Status {
+        Status {
+            protocol: PROTOCOL,
+            edgee: env!("CARGO_PKG_VERSION").to_string(),
+            pid: 1,
+            run: run.into(),
+            device: "GPU".into(),
+            setting: setting.into(),
+            sessions,
+            state: state.into(),
+            error: None,
+            questions: vec![],
+        }
+    }
+
+    #[test]
+    fn a_launch_joins_a_daemon_that_serves_what_it_wants() {
+        let running = status("reflex-1", "auto", 2, "ready");
+        assert_eq!(decide(&running, "reflex-1", "auto", 0), Decision::Join);
+        let loading = status("reflex-1", "auto", 0, "loading");
+        assert_eq!(decide(&loading, "reflex-1", "auto", 0), Decision::Join);
+    }
+
+    #[test]
+    fn another_setup_is_shared_while_other_sessions_hold_it() {
+        let other_model = status("reflex-1", "auto", 1, "ready");
+        let Decision::Share(why) = decide(&other_model, "reflex-2", "auto", 0) else {
+            panic!("another session holds it: never cut it off");
+        };
+        assert!(why.contains("another session"), "{why}");
+        assert!(why.contains("reflex-1 (not reflex-2)"), "{why}");
+        let other_device = status("reflex-1", "gpu", 2, "ready");
+        let Decision::Share(why) = decide(&other_device, "reflex-1", "cpu", 0) else {
+            panic!("a device setting is part of the setup");
+        };
+        assert!(why.contains("EDGEE_REFLEX_DEVICE=gpu (not cpu)"), "{why}");
+    }
+
+    #[test]
+    fn another_setup_no_one_else_holds_is_replaced() {
+        let unheld = status("reflex-1", "auto", 0, "ready");
+        assert_eq!(decide(&unheld, "reflex-2", "auto", 0), Decision::Replace);
+        // A session renewing its own lease, the last one holding it.
+        let mine = status("reflex-1", "auto", 1, "ready");
+        assert_eq!(decide(&mine, "reflex-2", "auto", 1), Decision::Replace);
+        let failed = status("reflex-1", "auto", 3, "failed");
+        assert_eq!(decide(&failed, "reflex-1", "auto", 0), Decision::Replace);
+        let mut older = status("reflex-1", "auto", 3, "ready");
+        older.protocol = PROTOCOL + 1;
+        assert_eq!(decide(&older, "reflex-1", "auto", 0), Decision::Replace);
+    }
 }

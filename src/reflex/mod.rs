@@ -300,6 +300,8 @@ pub struct OnDevice {
     pub device: Option<String>,
     /// The daemon's model was still loading when the session started.
     pub loading: bool,
+    /// Why the session shares a daemon set up otherwise than it asked, if it does.
+    pub shared: Option<String>,
     _folder: tempfile::TempDir,
     keep_alive: Option<tokio::task::JoinHandle<()>>,
 }
@@ -318,12 +320,15 @@ impl OnDevice {
     /// Labels with Reflex's daemon serving `bundle`, started if needed ([`daemon::ensure`]),
     /// and serves the proxy to `gateway`.
     pub async fn start(bundle: PathBuf, gateway: &str) -> Result<Self> {
-        let status = daemon::ensure(&bundle).await?;
+        let lease = uuid::Uuid::new_v4().to_string();
+        let joined = daemon::ensure(&bundle, &lease, 0).await?;
+        let status = joined.status;
         let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
         let mut on_device = Self::serve(Session::ready(remote), status.run.clone(), gateway)?;
         on_device.device = Some(status.device.clone());
         on_device.loading = !status.is_ready();
-        on_device.keep_alive = Some(tokio::spawn(daemon::keep_alive(bundle)));
+        on_device.shared = joined.shared;
+        on_device.keep_alive = Some(tokio::spawn(daemon::keep_alive(bundle, lease)));
         Ok(on_device)
     }
 
@@ -357,6 +362,7 @@ impl OnDevice {
             run,
             device: None,
             loading: false,
+            shared: None,
             _folder: folder,
             keep_alive: None,
         })
@@ -399,6 +405,16 @@ pub enum SessionDevice {
 
 impl SessionDevice {
     pub const VARIABLE: &'static str = "EDGEE_REFLEX_DEVICE";
+
+    /// The setting as `EDGEE_REFLEX_DEVICE` spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+            Self::Off => "off",
+        }
+    }
 
     pub fn from_env() -> Result<Self> {
         Self::parse(std::env::var(Self::VARIABLE).ok().as_deref())

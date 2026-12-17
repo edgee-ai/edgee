@@ -7,11 +7,16 @@
 //! - `GET /v1/status`: [`Status`], what it serves and whether it is ready.
 //! - `POST /v1/label` with `{"text", "previous", "reply", "questions"}`: the [`Label`], or 503
 //!   with `{"detail"}` while the model loads or when it failed.
+//! - `POST /v1/sessions` with `{"id"}`: a session's lease, taken or renewed; answers [`Status`].
 //! - `POST /v1/shutdown`: stops it.
 //!
-//! It stops by itself once nothing has asked it anything for its idle time: each session asks
-//! its status every minute ([`HEARTBEAT`]) while it runs. Texts are never logged.
+//! Each session renews its lease every [`HEARTBEAT`]; a lease lapses after [`LEASE`]. [`Status`]
+//! counts the sessions holding one, so a launch that wants another model, edgee or device knows
+//! whether replacing the daemon would cut other sessions off. The daemon stops by itself once no
+//! session holds a lease and nothing has asked it anything for its idle time. Texts are never
+//! logged.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -33,8 +38,12 @@ use crate::{Ask, Label};
 /// The protocol this build speaks: a daemon that speaks another is restarted.
 pub const PROTOCOL: u32 = 1;
 
-/// How often a session tells the daemon it is still there.
+/// How often a session renews its lease.
 pub const HEARTBEAT: Duration = Duration::from_secs(60);
+
+/// How long a lease lasts without renewal: a few missed heartbeats (a sleeping laptop, a busy
+/// machine) before the session counts as gone.
+pub const LEASE: Duration = Duration::from_secs(3 * 60);
 
 /// The largest request the daemon reads: a message and the exchange before it, cut short anyway.
 const MAX_BODY: usize = 4 << 20;
@@ -54,6 +63,8 @@ pub struct About {
     pub run: String,
     /// Where it runs: `GPU` or `CPU`.
     pub device: String,
+    /// Where it was asked to run: `EDGEE_REFLEX_DEVICE` as it started (`auto`, `gpu`, `cpu`).
+    pub setting: String,
 }
 
 /// The daemon's state, as `GET /v1/status` answers it.
@@ -64,6 +75,12 @@ pub struct Status {
     pub pid: u32,
     pub run: String,
     pub device: String,
+    /// Where it was asked to run ([`About::setting`]); empty from a daemon before leases.
+    #[serde(default)]
+    pub setting: String,
+    /// The sessions holding a lease.
+    #[serde(default)]
+    pub sessions: usize,
     /// `loading`, `ready` or `failed`.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,16 +128,25 @@ struct Daemon {
     model: Model,
     about: Arc<About>,
     last_seen: Arc<Mutex<Instant>>,
+    /// Each session's lease: when it lapses.
+    leases: Arc<Mutex<HashMap<String, Instant>>>,
     stop: Arc<Notify>,
 }
 
-/// Serves `model` on `listener` until asked to stop, or until nothing has asked it anything
-/// for `idle`.
+/// A session's lease request.
+#[derive(Debug, Serialize, Deserialize)]
+struct Lease {
+    id: String,
+}
+
+/// Serves `model` on `listener` until asked to stop, or until no session holds a lease and
+/// nothing has asked it anything for `idle`.
 pub async fn serve(model: Model, about: About, listener: tokio::net::UnixListener, idle: Duration) {
     let daemon = Daemon {
         model,
         about: Arc::new(about),
         last_seen: Arc::new(Mutex::new(Instant::now())),
+        leases: Arc::new(Mutex::new(HashMap::new())),
         stop: Arc::new(Notify::new()),
     };
     loop {
@@ -138,8 +164,12 @@ pub async fn serve(model: Model, about: About, listener: tokio::net::UnixListene
             }
             _ = daemon.stop.notified() => break,
             _ = tokio::time::sleep_until(deadline.into()) => {
-                if daemon.last_seen.lock().unwrap().elapsed() >= idle {
+                if daemon.sessions() == 0 && daemon.last_seen.lock().unwrap().elapsed() >= idle {
                     break;
+                }
+                // Held by a session: look again once the lease could have lapsed.
+                if daemon.sessions() > 0 {
+                    daemon.seen();
                 }
             }
         }
@@ -149,6 +179,21 @@ pub async fn serve(model: Model, about: About, listener: tokio::net::UnixListene
 impl Daemon {
     fn seen(&self) {
         *self.last_seen.lock().unwrap() = Instant::now();
+    }
+
+    /// The sessions holding a lease, the lapsed ones dropped.
+    fn sessions(&self) -> usize {
+        let mut leases = self.leases.lock().unwrap();
+        let now = Instant::now();
+        leases.retain(|_, until| *until > now);
+        leases.len()
+    }
+
+    fn renew(&self, id: String) {
+        self.leases
+            .lock()
+            .unwrap()
+            .insert(id, Instant::now() + LEASE);
     }
 
     async fn handle(self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -163,6 +208,24 @@ impl Daemon {
                         Err(_) => (
                             StatusCode::UNPROCESSABLE_ENTITY,
                             json!({"detail": "Expected {\"text\": ...}"}),
+                        ),
+                    },
+                    Err(_) => (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({"detail": "Request too large"}),
+                    ),
+                }
+            }
+            (&Method::POST, "/v1/sessions") => {
+                match Limited::new(request.into_body(), MAX_BODY).collect().await {
+                    Ok(body) => match serde_json::from_slice::<Lease>(&body.to_bytes()) {
+                        Ok(lease) if !lease.id.is_empty() && lease.id.len() <= 128 => {
+                            self.renew(lease.id);
+                            (StatusCode::OK, json!(self.status()))
+                        }
+                        _ => (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            json!({"detail": "Expected {\"id\": ...}"}),
                         ),
                     },
                     Err(_) => (
@@ -197,6 +260,8 @@ impl Daemon {
             pid: std::process::id(),
             run: self.about.run.clone(),
             device: self.about.device.clone(),
+            setting: self.about.setting.clone(),
+            sessions: self.sessions(),
             state: state.to_string(),
             error,
             questions: self.model.questions().unwrap_or_default(),
@@ -247,6 +312,18 @@ async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
     let response = client
         .get("http://reflex/v1/status")
         .timeout(STATUS_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(response.json().await?)
+}
+
+/// Takes or renews the lease of session `id` on the daemon on `socket`: its status, this
+/// session counted.
+pub async fn renew(socket: &Path, id: &str) -> Result<Status> {
+    let response = client(socket, STATUS_TIMEOUT)?
+        .post("http://reflex/v1/sessions")
+        .json(&Lease { id: id.to_string() })
         .send()
         .await?
         .error_for_status()?;
@@ -339,6 +416,7 @@ mod tests {
             edgee: "0.0.0-test".into(),
             run: "simulated".into(),
             device: "CPU".into(),
+            setting: "auto".into(),
         }
     }
 
@@ -394,6 +472,32 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert!(format!("{error}").contains("loading"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn sessions_hold_leases_and_keep_it_up_past_its_idle_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let served = tokio::spawn(serve(
+            Model::ready(Simulated),
+            about(),
+            listener,
+            Duration::from_millis(200),
+        ));
+        let first = renew(&socket, "a").await.unwrap();
+        assert_eq!(first.sessions, 1);
+        assert_eq!(first.setting, "auto");
+        assert_eq!(renew(&socket, "b").await.unwrap().sessions, 2);
+        assert_eq!(
+            renew(&socket, "a").await.unwrap().sessions,
+            2,
+            "a renewal is no new session"
+        );
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!served.is_finished(), "leased sessions keep it up");
+        assert_eq!(status(&socket).await.unwrap().sessions, 2);
+        served.abort();
     }
 
     #[tokio::test]

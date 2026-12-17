@@ -337,6 +337,9 @@ async fn start_reflex(gateway: &str) -> Option<crate::reflex::OnDevice> {
                 console::style("Reflex:").dim(),
                 reflex.run
             );
+            if let Some(shared) = &reflex.shared {
+                eprintln!("  {} {shared}", console::style("Reflex:").dim());
+            }
             Some(reflex)
         }
         Err(e) => {

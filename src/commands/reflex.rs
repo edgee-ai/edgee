@@ -962,8 +962,12 @@ async fn daemon_line() -> String {
                 ("failed", Some(e)) => style(format!("failed: {e}")).yellow(),
                 (state, _) => style(state.to_string()).green(),
             };
+            let sessions = match s.sessions {
+                1 => "1 session".to_string(),
+                n => format!("{n} sessions"),
+            };
             format!(
-                "{} {} on the {} · {state} · pid {} · `edgee reflex stop` stops it",
+                "{} {} on the {} · {state} · {sessions} · pid {} · `edgee reflex stop` stops it",
                 style("Daemon ·").bold(),
                 s.run,
                 s.device,
