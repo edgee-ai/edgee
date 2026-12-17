@@ -145,7 +145,7 @@ function Install-Edgee {
     Write-Host "    " -NoNewline; Write-Host "edgee auth login" -ForegroundColor Cyan -NoNewline
     Write-Host "    # authenticate with your Edgee account" -ForegroundColor DarkGray
     Write-Host "    " -NoNewline; Write-Host "edgee launch claude" -ForegroundColor Cyan -NoNewline
-    Write-Host "  # launch Claude Code with token compression" -ForegroundColor DarkGray
+    Write-Host "  # launch Claude Code" -ForegroundColor DarkGray
     Write-Host "    " -NoNewline; Write-Host "edgee --help" -ForegroundColor Cyan -NoNewline
     Write-Host "         # show all available commands" -ForegroundColor DarkGray
     Write-Host ""

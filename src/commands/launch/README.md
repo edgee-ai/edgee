@@ -7,14 +7,15 @@ Read this before adding a new agent.
 
 ## Why the catalogue matters
 
-Wrapping the agent itself — with no code change on the user's side — is Edgee's
-core differentiator against app-oriented gateways. Every target added here
-widens the surface Edgee can route, meter, and govern. The catalogue below is
-also the foundation the upcoming desktop app builds on: it will wrap the whole
-local AI stack, CLI agents and desktop apps alike, from these same definitions.
+A launch target tells the Edgee CLI how to start an installed agent and connect it to
+Edgee Gateway without changing the user’s project. For example, `edgee launch claude`
+starts Claude Code even when the Gateway routes a request to another model.
+[Reflex Code](../../../README.md#how-reflex-code-reads-a-session) runs alongside the agent
+in the research preview. It has no launch target of its own.
 
-So target names are long-lived public API. Renaming one breaks user aliases,
-desktop wrappers, scripts, and docs at once. Get the name right the first time.
+Target names are long-lived public API. Renaming one can break user aliases,
+desktop wrappers, scripts and documentation. Choose a name that will still make
+sense if the agent changes transport or the team switches model providers.
 
 ## Three layers (do not conflate them)
 
@@ -29,7 +30,7 @@ Users only see **launch targets**. Transport stays an implementation detail
 key (e.g. `copilot-vscode` today and future `copilot` CLI → provider `copilot`).
 Surfaces may instead be split into their own backend agent when their usage
 should be metered separately: `claude-desktop` is a dedicated `claude_desktop`
-agent (own key + compression), distinct from `claude` (Claude Code).
+agent (own key), distinct from `claude` (Claude Code).
 
 ## Naming convention
 
@@ -119,7 +120,7 @@ Do **not** alias a reserved bare CLI name (`copilot`) to a suffixed surface.
 | `agy-desktop` | Antigravity desktop app (macOS, Linux) | `antigravity` | Uses the same Edgee key and gateway model list as `launch agy`; `edgee relay agy-desktop` keeps the Google plan |
 | `copilot-xcode` | GitHub Copilot in Xcode's coding assistant (macOS, Xcode 27.3+) | `copilot` | Same transport and lifecycle as `copilot-desktop`; alias: `xcode-copilot` |
 | `copilot-cli` | GitHub Copilot CLI | `copilot` | Relays the `copilot` binary directly (TUI, no `--wait`) — deliberately not env-injected; see below |
-| `claude-desktop` | Claude Desktop (**Claude Code only**) | `claude_desktop` | Launches the Claude app bundle behind the relay; dedicated agent (own key + Claude compression flavor), **not** shared with `claude` (Claude Code). Routes `api.anthropic.com/v1/messages`; the app's own chat goes to `claude.ai` and is not covered — see below |
+| `claude-desktop` | Claude Desktop (**Claude Code only**) | `claude_desktop` | Launches the Claude app bundle behind the relay; dedicated agent (own key), **not** shared with `claude` (Claude Code). Routes `api.anthropic.com/v1/messages`; the app's own chat goes to `claude.ai` and is not covered — see below |
 | `codex-desktop` | ChatGPT desktop app (**Codex tab only**) | `codex` | **No relay.** Its backend is a bundled `codex app-server` reading `$CODEX_HOME/config.toml`; the Edgee provider is written there, the app is launched, and the file is restored when the app quits. See below. |
 
 ### Desktop chat apps route the coding surface, not the chat surface
@@ -249,8 +250,7 @@ is no longer short.
 
 The grace period is a timer, not a signal — we cannot observe codex reading the file.
 It polls so the single-instance handoff is caught early. If a cold start ever exceeded
-it, the app would read the reverted config and talk to OpenAI directly: no
-compression, no metering, nothing broken, but also no warning.
+it, the app would read the reverted config and talk to OpenAI directly: no metering, nothing broken, but also no warning.
 
 Restore is **surgical**, not a rollback: codex rewrites `config.toml` at runtime
 (project `trust_level`s, plugin state, `[desktop]` prefs), so the managed block is
@@ -587,7 +587,7 @@ Load-bearing details:
 - **Admin settings outrank the environment.** A machine-level `admin_settings.json`
   (`/etc/antigravity`, `/Library/Application Support/Antigravity`, `%ProgramData%\Antigravity`)
   silently overrides the variables above, so launch refuses when its `gateway.url` differs from
-  the Edgee gateway or the file is not valid JSON. An unreadable file does not block the launch.
+  the configured Edgee Gateway URL or the file is not valid JSON. An unreadable file does not block the launch.
 - **Minimum agy 1.2.15**, the first release documenting gateway mode, checked with
   `agy --version`. Documented platforms are macOS arm64 and Linux x86_64.
 - **Tier variables are not set.** `AGY_LLM_GATEWAY_TIER_PRO/_FLASH/_FLASH_LITE` are undocumented and
@@ -641,8 +641,6 @@ Load-bearing details:
     like the Copilot CA. `edgee relay agy --untrust` removes it.
   - **Windows:** refused with a pointer to `edgee launch agy`, since the relay has no trust-store
     path there.
-- **Not compressed and no brevity.** The gateway has no Gemini `contents` adapter on the relay
-  path, so the body is forwarded untouched and the usage row records brevity off.
 
 ### `agy-desktop`: Edgee models in the desktop app
 

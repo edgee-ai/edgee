@@ -9,7 +9,7 @@
   </a>
 </p>
 
-**Official Edgee CLI — route your coding agents through Edgee and take control of token spend.**
+**Reflex Models for AI agents.**
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Edgee](https://img.shields.io/badge/discord-edgee-blueviolet.svg?logo=discord)](https://www.edgee.ai/discord)
@@ -19,42 +19,58 @@
 
 ---
 
-Coding agents are the fastest-growing line item in most engineering budgets — and the least visible
-one. **Edgee is the Coding Agent Gateway for engineering teams.** Developers keep the tools they love.
+# Edgee CLI
+
+We build AI models that supervise AI agents. Our first model, [**Reflex Code**](https://www.edgee.ai/reflex-code),
+runs locally alongside coding agents. It classifies tasks, estimates their complexity, and
+interprets developer feedback. Reflex Code is in **research preview**.
+
+The **`edgee` CLI** launches the coding agents you already use and connects them to Reflex Code. Then, requests are sent to [Edgee Gateway](https://www.edgee.ai/gateway) so it can interpret Reflex instructions.
+
+Keep your tools and provider plans, apply your team’s routing rules, and see what each session costs.
+You can start using the CLI and Gateway today. Request access separately to try Reflex Code.
+
+[Install](#install) · [Quickstart](#quickstart) · [Supported agents](#supported-agents) · [Request Reflex Code access](https://www.edgee.ai/contact?topic=reflex)
+
+## How Reflex Code reads a session
+
+In this example, a developer asks for a button and then reports a payment bug.
+
+| Developer message | What Reflex Code detects |
+| --- | --- |
+| “Add a ‘Pay now’ button to the invoice page.” | A small frontend change. |
+| “That still charges the customer twice if the network retries.” | A correction. The task now involves a more complex bug in the payment handler. |
+| “That works. Now show ‘Payment received’ on the invoice.” | The developer confirms the fix and asks for a small UI change. |
+
+Reflex Code can send task labels and a confidence score to Edgee Gateway. We’re testing when
+those signals should trigger a switch to a stronger model for a difficult fix or back to a
+less expensive one for a simple edit.
+
+[Explore the session](https://www.edgee.ai/reflex-code#session) · [Read the research](https://www.edgee.ai/research)
+
+## Edgee Gateway
+
+**Own Your Intelligence.**
+
+Edgee Gateway routes requests from coding agents to model providers. Developers keep the tools they love.
 Platform teams choose the models, set the rules, and control the bill.
 
-Edgee sits between your agents and the LLM providers, and
-intercepts, routes, compresses, meters, and secures every request. No code change in your projects,
-no change to how your agents work.
-
-This repository ships the **`edgee` command-line tool**. Install it, sign in, and launch your coding
-agent — Claude Code, Codex, Cursor, VS Code + Copilot, and more. Setup takes about five minutes.
-
-The production gateway (routing, compression, metering, billing, observability) is operated by Edgee
-and is **not** built from this repo. Self-hosting is not supported here.
-
-<img width="2515" height="1422" alt="illustration" src="https://github.com/user-attachments/assets/4ca2fdc1-ffe2-4f7f-8db1-4e527bb1fc4d" />
-
-## Why Edgee
-
-- **Smart routing and budgets.** Send work to the right model for the job, with fallbacks when your
-  primary model errors or rate-limits, and reroutes to cheaper open-weight models when it doesn't
-  need to be expensive — mid-task, without losing quality.
-- **Visibility your finance team will ask for.** Token cost and usage tracked per developer, repo,
-  PR, model, and environment — not per anonymous API key.
-- **Token compression.** Tool outputs (file listings, build logs, test results, …) are trimmed
-  gateway-side before they reach the model. Same answers, leaner context, smaller bill.
-- **Drop-in for coding agents.** `edgee launch claude` (or `edgee alias`) points your agent at
-  Edgee. Works with the provider plans you already have, including Claude Team and Enterprise
-  subscriptions — not just API credits.
-- **Rust-native CLI.** Fast install, small footprint, macOS, Linux, and Windows.
-
-Together that's up to **50% off your token bill**, with the control and reporting engineering
-leaders need to keep agent adoption growing without the spend growing with it.
+Combining Reflex + routing in Edgee Gateway can reduce token costs by **up to 50%**.
+You can use existing provider subscriptions, including Claude Team and Enterprise, bring your own
+API keys, or use Edgee credits.
 
 ---
 
 ## Install
+
+The Edgee CLI is a single Rust binary for macOS, Linux, and Windows. You can connect an installed
+coding agent to Edgee Gateway without changing your project’s code.
+
+**Coding Agent**
+
+```
+Install the Edgee CLI using edgee.ai/install.md
+```
 
 **macOS / Linux (curl)**
 
@@ -94,24 +110,14 @@ Open the displayed URL, enter the code from your terminal, and authorize the CLI
 The code expires after 10 minutes. SSH sessions use this flow automatically,
 including when authentication starts during `edgee launch`. No port forwarding is needed.
 
-Session listings, history, session links and Edgee MCP use the coding agent's
-native session ID when available. The CLI reserves an Edgee launch ID before the
-agent starts; startup links use explicit `/launch-sessions/{id}` aliases once usage
-associates them with native IDs. Later `/sessions/{id}` links use the API-returned
-`session_id`. Resuming the same native ID groups launches; resetting to a new native ID starts a separate visible
-session. Native IDs are opaque and encoded as one URL path segment.
+With Claude Code installed, open a project and start your first session through Edgee Gateway.
 
-Usage arrives asynchronously. If Edgee MCP reports that a native session is not
-available yet, retry after usage arrives; never replace a known native ID with the
-launch ID. Only agents without a native ID use the Edgee ID as their visible
-session identity. Internal gateway routing and budgets still use the launch ID when
-present; native-only traffic routes by its native ID. Every injected Edgee MCP
-transport preserves user-token authentication and sends `X-Edgee-Launch-Id` with
-the actual launch ID, allowing resumed-session controls to target the current run.
+```bash
+edgee launch claude
+```
 
-The injected MCP prompt asks agents to update the session name as the task becomes
-clearer or changes, but skip the call if the proposed name matches the last name
-successfully set for that conversation.
+When you finish, run `edgee stats` to check usage. For Codex, Cursor, Copilot, and other tools,
+see [Supported agents](#supported-agents).
 
 ---
 
@@ -258,8 +264,7 @@ Place these options **before the agent name**. Pass-through mode is On for 60 mi
 `--passthrough-duration` accepts 1–1440 minutes, with no automatic renewal. It cannot be
 combined with `--reroute`.
 
-With Pass-through mode On, traffic stays through Edgee, but compression, brevity injection,
-tool-surface reduction, model reroutes and alternate-provider fallback stop. Authentication,
+With Pass-through mode On, traffic stays through Edgee, but model reroutes and alternate-provider fallback stop. Authentication,
 security, budgets and usage accounting remain active. Existing bounded retries
 to the same destination remain possible. Stored settings and reroutes are retained
 and take effect again after expiry or when Pass-through mode is turned off.
@@ -344,61 +349,53 @@ edgee stats
 
 ## Features
 
+<img width="2515" height="1422" alt="illustration" src="https://github.com/user-attachments/assets/4ca2fdc1-ffe2-4f7f-8db1-4e527bb1fc4d" />
+
 ### Routing: fallbacks and reroutes
 
 Use **Strategies** in the [Edgee console](https://www.edgee.ai) to route matching requests
 to another model or choose fallback models for provider errors and rate limits. Assign
 the strategy to the people, squads, organization, or keys it should cover.
 
-### Token compression
-
-Edgee's compression engine analyses tool outputs and removes noise before they enter the LLM
-context. Compression runs on the **gateway**, the CLI routes your agent there. 
-From the model's perspective the workflow is unchanged, the prompts are just leaner.
-
-Configure compression for a coding-agent key from the CLI:
-
-```bash
-edgee settings           # pick an agent
-edgee settings claude    # go straight to one agent's key
-```
-
-Scripts, CI and coding agents can skip the wizard. Without a terminal, or with `--json` or `--set`,
-`edgee settings` never prompts:
-
-```bash
-edgee settings claude --json                                  # print the current state
-edgee settings claude --set output-brevity=on --set tool-result-trimming=off
-```
-
-The techniques are `tool-result-trimming`, `tool-surface-reduction` and `output-brevity`. `--set`
-changes only the techniques it names, in one API call, and re-running it is a no-op. The JSON has
-an `inherited` flag per technique: `true` means the key stores no value of its own and follows the
-organization or squad. Exit codes: `0` success (including a no-op), `2` usage error, `1` runtime
-error.
-
 ### Usage tracking
 
-Real-time visibility into token consumption and compression savings per session, via `edgee stats`
+Real-time visibility into token consumption and routing savings per session, via `edgee stats`
 and the Claude Code mod. Team-wide cost and usage reporting lives in the
 [Edgee console](https://www.edgee.ai).
+
+### Session identity and MCP
+
+Session listings, history, session links and Edgee MCP use the coding agent's
+native session ID when available. The CLI reserves an Edgee launch ID before the
+agent starts; startup links use explicit `/launch-sessions/{id}` aliases once usage
+associates them with native IDs. Later `/sessions/{id}` links use the API-returned
+`session_id`. Resuming the same native ID groups launches; resetting to a new native ID starts a separate visible
+session. Native IDs are opaque and encoded as one URL path segment.
+
+Usage arrives asynchronously. If Edgee MCP reports that a native session is not
+available yet, retry after usage arrives; never replace a known native ID with the
+launch ID. Only agents without a native ID use the Edgee ID as their visible
+session identity. Internal gateway routing and budgets still use the launch ID when
+present; native-only traffic routes by its native ID. Every injected Edgee MCP
+transport preserves user-token authentication and sends `X-Edgee-Launch-Id` with
+the actual launch ID, allowing resumed-session controls to target the current run.
+
+The injected MCP prompt asks agents to update the session name as the task becomes
+clearer or changes, but skip the call if the proposed name matches the last name
+successfully set for that conversation.
 
 ---
 
 ## Roadmap
 
-What's coming next, in the order it matters to us:
-
-- **Strategies** — budget-driven routing policies scoped to a person, a squad, or the whole
-  organisation. Set a weekly budget and the rules that kick in as it's consumed: at 75%, reroute
-  expensive models to a cheaper open-weight one; at 100%, route everything to your cost floor.
-- **Desktop app** — a single Edgee app to launch and monitor your whole local AI stack, CLI agents
-  and desktop apps alike, without going through the terminal.
-- **Skills and MCP management** — deploy and govern skills and MCP servers across every agent in an
-  organisation, from one place.
-
-Together these extend what a gateway can do for an engineering organisation: more of your agents
-routed through Edgee, more of your spend under policy, more of your usage visible.
+- **Reflex Code** — Explore when a change in task complexity or developer feedback should
+  trigger a model recommendation within the team’s routing rules.
+- **[Edgee Learning Center](https://www.edgee.ai/learning-center)** — Give teams a way to fine-tune
+  Reflex Code for their codebase using feedback, test results, and code reviews they choose to share.
+- **Routing strategies** — Extend budget controls so teams can change which models handle requests
+  as a weekly budget fills up.
+- **Desktop app** — Launch and monitor terminal agents and desktop apps from one place.
+- **Skills and MCP management** — Deploy and manage skills and MCP servers across an organization.
 
 ---
 
@@ -530,24 +527,9 @@ This repo is a single Rust binary crate (`edgee-cli`, binary name `edgee`).
 | `src/commands/alias/` | Shell aliases, PATH shims, desktop app wrappers |
 | `src/commands/relay/` | Local MITM relay powering the app launch targets |
 
-The gateway itself — routing, compression, metering, billing, observability — is a separate,
-Edgee-operated service and is not part of this repository.
-
----
-
-## Acknowledgments
-
-The token trimming engine in the Edgee gateway is derived from [RTK](https://github.com/rtk-ai/rtk), created by
-[Patrick Szymkowiak](https://github.com/pszymkowiak) and contributors at rtk-ai Labs. RTK pioneered
-local tool-output compression for AI coding assistants; we extended that work for gateway-side
-compression at scale.
-
-RTK is licensed under the Apache License 2.0. All derived files retain the original copyright notice
-and are individually marked with a modification history, in the repository where they live.
-
-If you're looking for a local-first compression tool,
-[check out RTK directly](https://github.com/rtk-ai/rtk) — it's excellent for individual developer
-workflows.
+The Apache 2.0 license covers the CLI in this repository. Edgee Gateway is a separate proprietary
+service available in Edgee’s cloud or as a licensed [on-premise deployment](https://www.edgee.ai/on-premise).
+Access to the Reflex Code research preview requires a [separate request](https://www.edgee.ai/contact?topic=reflex).
 
 ---
 
@@ -582,9 +564,9 @@ See [GitHub's setup guide](https://docs.github.com/en/code-security/how-tos/secu
 
 ---
 
-Edgee is built by Edgee Cloud SAS (Paris) and Edgee Corporation (Delaware). Edgee is SOC 2
-and GDPR compliant, supports BYOK, and is available on-premise. Talk to us at
-[edgee.ai](https://www.edgee.ai).
+Edgee is built by Edgee Cloud SAS (Paris) and Edgee Corporation (Delaware).
+Edgee is SOC 2 and GDPR compliant. [Talk to an engineer](https://www.edgee.ai/contact) about
+deploying Edgee Gateway in your organization.
 
 ### GitHub Copilot app
 

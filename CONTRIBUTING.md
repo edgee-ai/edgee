@@ -1,23 +1,23 @@
-# Contributing to Edgee
+# Contributing to the Edgee CLI
 
-Thank you for considering a contribution. This CLI is Apache 2.0 licensed and open source, and we
-welcome bug reports, feature requests, and pull requests.
+We welcome bug reports, feature requests and pull requests for the [Edgee CLI](README.md).
+The CLI is open source under the [Apache 2.0 license](LICENSE).
 
-## Scope: what belongs in this repo
+## Scope of this repository
 
-This repository ships the **`edgee` command-line tool** — launching coding agents through Edgee,
-authentication, profiles, settings, session stats, the Claude Code mod, and the local relay
-for GUI apps. It is the only open-source Edgee repository, and it will stay open source.
+The CLI launches coding agents through Edgee Gateway. You can build and contribute to the CLI
+without access to the Reflex Code research preview.
 
-The **gateway** — routing, Strategies, token compression, metering, billing, observability — is a
-separate, Edgee-operated service and is not built from this repo. If your idea is about how requests
-are routed or compressed, it belongs there, not here. Self-hosting the gateway is not supported.
+- **CLI contributions** include new launch targets, authentication, profiles, settings, session
+  stats, aliases, the Claude Code mod, the local relay, platform fixes and documentation.
+- **Edgee Gateway** applies routing, fallbacks and other policies. The CLI exposes controls
+  for these features. The underlying implementation lives in a separate proprietary service
+  available in Edgee’s cloud or as a licensed [on-premise deployment](https://www.edgee.ai/on-premise).
+- **[Reflex Code](https://www.edgee.ai/reflex-code)** is Edgee’s first Reflex Model for coding agents.
+  It classifies tasks and interprets developer feedback locally. Model training and weights are
+  outside the scope of this repository.
 
-Good contributions here: new launch targets, platform fixes (especially Windows and Linux), better
-CLI ergonomics and error messages, Claude Code mod and alias improvements, docs.
-
-[`AGENTS.md`](AGENTS.md) has the fuller picture: product context, CLI surface, repo map, and
-conventions. It's worth a read before your first PR.
+See [AGENTS.md](AGENTS.md) for product context, the CLI surface, the repository map and conventions.
 
 ## Prerequisites
 
