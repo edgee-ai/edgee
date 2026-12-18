@@ -68,9 +68,10 @@ reflex-proxy = { path = "crates/reflex-proxy" }
 which = "8"
 
 [features]
-default = ["self-update"]
+default = ["self-update", "reflex"]
 self-update = ["dep:self_update"]
-# `edgee reflex`: Edgee's turn classifier, run on this machine (CPU)
+# `edgee reflex`: Edgee's turn classifier, run on this machine (CPU). On by default; Unix only:
+# Windows builds with `--no-default-features --features self-update`.
 reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:indicatif"]
 # ...and on the Mac's GPU
 reflex-metal = ["reflex", "candle-core/metal", "candle-nn/metal"]
