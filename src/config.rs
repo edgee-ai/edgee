@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use etcetera::AppStrategy as _;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -297,17 +297,20 @@ pub fn write_file(file: &CredentialsFile) -> Result<()> {
     file.version = Some(CURRENT_VERSION);
     let path = credentials_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
     }
     let content = toml::to_string_pretty(&file)?;
     let tmp_path = path.with_extension("tmp");
-    fs::write(&tmp_path, &content)?;
+    fs::write(&tmp_path, &content)
+        .with_context(|| format!("could not write {}", tmp_path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("could not set permissions on {}", tmp_path.display()))?;
     }
-    fs::rename(&tmp_path, &path)?;
+    fs::rename(&tmp_path, &path).with_context(|| format!("could not write {}", path.display()))?;
     Ok(())
 }
 
