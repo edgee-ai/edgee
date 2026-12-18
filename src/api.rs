@@ -29,6 +29,30 @@ pub struct ApiClient {
     base_url: String,
 }
 
+/// A Reflex release Edgee publishes, as `GET /v1/reflex/models` gives it: the files to install,
+/// each with its size and SHA-256 and a link that downloads it for a while.
+#[cfg(feature = "reflex")]
+#[derive(Debug, Deserialize)]
+pub struct ReflexRelease {
+    pub name: String,
+    pub version: String,
+    pub run: String,
+    pub format: u32,
+    pub architecture: String,
+    pub files: Vec<ReflexFile>,
+}
+
+#[cfg(feature = "reflex")]
+#[derive(Debug, Deserialize)]
+pub struct ReflexFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Absent when only checking which release it is.
+    #[serde(default)]
+    pub url: String,
+}
+
 /// Latest recorded request. Missing routing flags mean unknown, never false.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct LastRequest {
@@ -908,6 +932,48 @@ impl ApiClient {
         Ok(client)
     }
 
+    /// The newest Reflex release for `device` that a runtime reading bundle `format` can run
+    /// (`GET /v1/reflex/models`), with a link per file to download it, or without links when
+    /// only checking which it is; None when Edgee has none for it yet. A server without the
+    /// endpoint (404) is an error naming it: it is not "no model".
+    #[cfg(feature = "reflex")]
+    pub async fn get_reflex_release(
+        &self,
+        device: &str,
+        format: u32,
+        links: bool,
+    ) -> Result<Option<ReflexRelease>> {
+        // `device` and `format` are plain words and digits: nothing to escape.
+        let check = if links { "" } else { "&check=1" };
+        let url = format!(
+            "{}/v1/reflex/models?device={device}&format={format}{check}",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("Failed to ask Edgee for the Reflex model")?;
+        match resp.status().as_u16() {
+            404 => anyhow::bail!(
+                "{} does not offer Reflex downloads yet. To use another Edgee, pick its profile: `edgee -p <profile> reflex …`.",
+                self.base_url
+            ),
+            503 => anyhow::bail!("Reflex downloads are unavailable right now. Try again later."),
+            _ => check_status(&resp, "download the Reflex model")?,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            release: Option<ReflexRelease>,
+        }
+        let answer: Answer = resp
+            .json()
+            .await
+            .context("Invalid Reflex release response")?;
+        Ok(answer.release)
+    }
+
     pub async fn list_organizations(&self) -> Result<Vec<Organization>> {
         let url = format!("{}/v1/organizations", self.base_url);
         let resp = self
@@ -935,6 +1001,34 @@ impl ApiClient {
             .context("Failed to fetch organization")?;
         check_status(&resp, "fetch organization")?;
         resp.json().await.context("Invalid organization response")
+    }
+
+    /// Whether the organization runs Reflex Code on every developer's machine
+    /// (`reflex_enabled` on `GET /v1/organizations/{org}/ai-gateway-settings`, which an admin
+    /// sets and every member reads). Absent on an older API: off.
+    #[cfg(feature = "reflex")]
+    pub async fn get_org_reflex_enabled(&self, org_id: &str) -> Result<bool> {
+        let url = format!(
+            "{}/v1/organizations/{org_id}/ai-gateway-settings",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("Failed to ask Edgee whether Reflex is on")?;
+        check_status(&resp, "read the organization's Reflex setting")?;
+        #[derive(Deserialize)]
+        struct Settings {
+            #[serde(default)]
+            reflex_enabled: bool,
+        }
+        let settings: Settings = resp
+            .json()
+            .await
+            .context("Invalid gateway settings response")?;
+        Ok(settings.reflex_enabled)
     }
 
     /// Usage aggregate for a time window (`period`: 1h/3h/6h/24h/7d/30d). This is

@@ -32,6 +32,10 @@ pub struct Profile {
     /// Whether to enable Edgee MCP integration (GitHub repo detection, session naming, PR tracking).
     /// When false, no MCP config or system prompt is injected into the coding assistant.
     pub enable_mcp: Option<bool>,
+    /// Whether `edgee launch claude` annotates its turns: the Edgee mod asks how hard each turn
+    /// was, its kind of work and the reaction to it. Off when unset; `annotate = true` turns it
+    /// on, and `EDGEE_ANNOTATE` overrides it.
+    pub annotate: Option<bool>,
     /// Passphrase for this profile's E2EE debug-log encryption. Overridden by
     /// `EDGEE_DEBUG_LOG_E2EE_PASSPHRASE`
     pub debug_log_e2ee_passphrase: Option<String>,
@@ -405,7 +409,7 @@ pub fn gateway_url_profile_override() -> Option<String> {
 /// Parses a boolean flag from an env-var value. Returns `None` for anything
 /// unrecognized (including an empty value) so a stray or malformed export is
 /// ignored rather than silently read as one of the two states.
-fn parse_bool_flag(raw: &str) -> Option<bool> {
+pub(crate) fn parse_bool_flag(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
@@ -445,6 +449,12 @@ pub fn mcp_tools_disabled_env_override() -> Option<bool> {
 /// (`EDGEE_MODS_DISABLED=1`). See `commands::launch::claude_mods`.
 pub fn mods_disabled_env_override() -> Option<bool> {
     parse_bool_flag(&std::env::var("EDGEE_MODS_DISABLED").ok()?)
+}
+
+/// The `EDGEE_ANNOTATE` env-var override of the profile's `annotate`, if set and parseable.
+/// See `commands::launch::claude`.
+pub fn annotate_env_override() -> Option<bool> {
+    parse_bool_flag(&std::env::var("EDGEE_ANNOTATE").ok()?)
 }
 
 /// The `EDGEE_SKIP_AGENT_LOGIN` env-var override, if set and parseable.

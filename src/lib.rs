@@ -15,6 +15,10 @@ pub mod commands;
 pub mod config;
 pub mod crypto;
 pub mod git;
+#[cfg(unix)]
+pub mod local_proxy;
+#[cfg(feature = "reflex")]
+pub mod reflex;
 #[cfg(feature = "self-update")]
 pub mod version_check;
 

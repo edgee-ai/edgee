@@ -14,6 +14,7 @@ configures. It identifies the session using `EDGEE_SESSION_ID`.
 /edgee off                         route normally again
 /edgee panel                       open and focus the side pane
 /edgee minimize                    fold the pane into one line above the prompt
+/edgee annotate [on|off]           open the annotation pane, or switch annotation mode
 ```
 
 `<model>` matches an exact id (`qwen/qwen3-coder-next`), a bare name
@@ -24,6 +25,56 @@ the request's own reasoning controls pass through. The gateway rejects an
 effort the target model does not support. While a reroute is active, the
 pane's header and the minimized band show `⇄ <model> until HH:MM`, with the
 pinned effort when there is one.
+
+## Annotation mode
+
+`EDGEE_ANNOTATE=1 edgee launch claude` (or `annotate = true` in the profile)
+has the mod ask, above the prompt, what each turn was:
+
+- when a turn ends: how hard it was (low, medium, high, max), then its kind of
+  work (debugging, frontend, …);
+- when you send the next message: what that message says about the turn
+  before (approval, refinement, correction, abandon, question, new task, other).
+
+It is off by default. `EDGEE_ANNOTATE=0` turns it off for one launch even when
+the profile turns it on, and `/edgee annotate on|off` switches it for the
+current session.
+
+Each question marks what Reflex, running on this machine, suggested, e.g.
+`medium (Reflex)`: the difficulty and kind of work of your message, and for a
+follow-up its reaction, judged with the exchange before it. Reflex is the only
+source of suggestions: while it loads, or without a model installed, the band
+asks without one. The kind of work offers its three likeliest values on 1–3
+(Reflex's top three, else the ones you pick most) and the full list on 4 (`more…`); they
+are fixed when the question comes up, so a label arriving later never moves
+them. A digit answers while the prompt is empty, `0` skips, and nothing ever
+blocks the prompt. Each answer shows what it saved in a toast: a message that
+starts with a number, typed in an empty prompt, answers the band instead. `/edgee annotate` opens a pane listing the session's turns, where a
+picker sets or fixes any answer: ↑↓ choose, Enter saves, Tab moves to the next
+question or turn, Esc goes back to the prompt. Opened from the band's `more…`,
+the pane closes on the pick.
+
+With a Reflex model installed, the launch points Claude Code at a proxy on
+127.0.0.1 that passes every request on to the gateway: on the way, Reflex
+labels each message that starts a turn, with the exchange before it (the
+previous message and the agent's last reply) for its reaction. That request
+waits for the label at most 100 ms and carries it to the gateway in
+`x-edgee-reflex`, which stores it on the turn; the tool loop's requests never
+wait. The mod claims its turn on a socket only this user can open, by its turn
+id and message (two turns with the same message, such as "continue", stay two
+turns), and reads the same label, then the gateway's id for the turn's request
+(`x-edgee-request-id`, kept by the proxy).
+
+Answers go to the Edgee API (`annotateTurn`) as labels only, never text, with
+Reflex's label, keyed to the gateway's turn start: by the proxy's request id
+when there is one, else by the one `listSessionTurns` matched by time (read for
+its request ids only). The annotated session's requests also carry
+`x-edgee-annotate: 1`, which has the gateway ask the reaction question. The
+local proxy runs whenever the session is annotated, with or without a Reflex
+model, and sets that header itself: `/edgee annotate off` tells it on the
+socket, and from the next request on it neither labels turns with Reflex nor
+marks them annotated; `/edgee annotate on` turns both back on. Without
+the Edgee MCP integration the mod does not load, and the launch says so.
 
 ## Requests pane
 

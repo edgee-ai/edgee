@@ -59,9 +59,9 @@ const EDGEE_MOD: Mod = Mod {
 };
 
 /// The tools `edgee` calls on the Edgee MCP server, pre-allowed so the
-/// pane's first pick does not stop on a permission prompt.
+/// pane's first pick, or an annotation answer, does not stop on a permission prompt.
 pub(super) const EDGEE_MOD_TOOLS: &str =
-    "mcp__edgee__listSessionModels,mcp__edgee__setSessionReroute,mcp__edgee__clearSessionReroute";
+    "mcp__edgee__listSessionModels,mcp__edgee__setSessionReroute,mcp__edgee__clearSessionReroute,mcp__edgee__listSessionTurns,mcp__edgee__annotateTurn";
 
 /// Writes the bundled mods and returns their directories for `--plugin-dir`.
 ///
