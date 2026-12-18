@@ -58,7 +58,7 @@ With a Reflex model installed, the launch points Claude Code at a proxy on
 127.0.0.1 that passes every request on to the gateway: on the way, Reflex
 labels each message that starts a turn, with the exchange before it (the
 previous message and the agent's last reply) for its reaction. That request
-waits for the label at most 100 ms and carries it to the gateway in
+waits for the label at most 3 s and carries it to the gateway in
 `x-edgee-reflex`, which stores it on the turn; the tool loop's requests never
 wait. The mod claims its turn on a socket only this user can open, by its turn
 id and message (two turns with the same message, such as "continue", stay two
