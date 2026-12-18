@@ -575,8 +575,12 @@ enum Pulled {
     AlreadyThere(PathBuf),
 }
 
+/// The Hugging Face repo `edgee launch claude` installs Reflex Code from when the organization
+/// runs Reflex on every session: downloaded directly, without the Edgee API.
+const LAUNCH_SOURCE: &str = "hf://edgee/reflex-code";
+
 /// The model `edgee launch claude` runs when the organization runs Reflex on every session:
-/// the installed one, else Edgee's release for this machine, installed now (the launch waits
+/// the installed one, else Reflex Code from [`LAUNCH_SOURCE`], installed now (the launch waits
 /// for it, once).
 pub async fn install_for_launch() -> Result<PathBuf> {
     if let Ok(bundle) = reflex::default_bundle() {
@@ -586,7 +590,7 @@ pub async fn install_for_launch() -> Result<PathBuf> {
         "  {} your organization runs Reflex Code: installing its model on this machine, once.",
         style("Reflex:").dim()
     );
-    match pull_from_edgee(&reflex::models_dir(), false).await? {
+    match pull(LAUNCH_SOURCE, &reflex::models_dir(), false).await? {
         Pulled::Installed(dir) | Pulled::AlreadyThere(dir) => Ok(dir),
     }
 }
