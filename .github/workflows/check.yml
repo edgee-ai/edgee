@@ -24,7 +24,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           targets: x86_64-pc-windows-msvc
-      - run: cargo check --target x86_64-pc-windows-msvc
+      # Reflex (a default feature) is Unix only: Windows builds without it.
+      - run: cargo check --target x86_64-pc-windows-msvc --no-default-features --features self-update
 
   fmt:
     name: cargo fmt
@@ -49,10 +50,9 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
 
-  # Reflex (`edgee reflex`, launch's local proxy) is behind the `reflex` feature, which the jobs
-  # above leave out.
+  # Reflex (`edgee reflex`, launch's local proxy): its model tests, and its own crate.
   reflex:
-    name: reflex (clippy + tests)
+    name: reflex (tests)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -61,8 +61,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           components: clippy
-      - run: cargo clippy --all-targets --features reflex -- -D warnings
-      - run: "cargo test --features reflex --lib reflex::"
+      - run: "cargo test --lib reflex::"
       # The local proxy, its sessions and Reflex's daemon: their own crate.
       - run: cargo test -p reflex-proxy
 
