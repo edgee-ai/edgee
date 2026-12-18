@@ -749,6 +749,27 @@ and placed before the user's args. Verified against Copilot CLI 1.0.90:
 - **Statusline**: checked on every launch in `~/.copilot/settings.json`, and
   pointed at this binary through `EDGEE_BIN`. See `statusline/copilot.rs`.
 
+## `edgee-mcp-gateway` — the org's MCP tools on `claude` and `codex`
+
+When the org reports `mcp_tools_available`, `claude` and `codex` launches also
+register an HTTP MCP server named `edgee-mcp-gateway` at `<gateway_url>/mcp` (the
+same gateway URL the launch routes model traffic to), authenticated with the
+agent's own `x-edgee-api-key`. It is independent of the session-tracking `edgee`
+server: the member's MCP preference and `EDGEE_MCP_INJECTION_DISABLED` do not
+affect it; `EDGEE_MCP_TOOLS_DISABLED=1` turns it off locally.
+
+The first eligible launch with an older key requests an owner-signed key for
+private MCP tools. This keeps the selected model key and connection preference.
+If the refresh fails, shared tools and model requests can still use the cached
+key. `edgee print-config` never refreshes keys.
+
+- **Claude**: `--mcp-config=` points to a private per-launch file in `mcp-configs/`
+  when either server is present. Edgee removes it when Claude exits. Gateway
+  tools are not listed in `--allowedTools`: the user approves each call.
+- **Codex**: `-c mcp_servers.edgee-mcp-gateway.url=…` and
+  `-c mcp_servers.edgee-mcp-gateway.http_headers={"x-edgee-api-key"=…}`, with no
+  `enabled_tools` restriction.
+
 ## Planned targets (same rules)
 
 | Target | Product | Likely provider | Likely transport |

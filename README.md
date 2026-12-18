@@ -346,11 +346,9 @@ edgee stats
 
 ### Routing: fallbacks and reroutes
 
-Configure a coding-agent key in the [Edgee console](https://www.edgee.ai) to use another model
-as a **fallback** (when the usual model errors or is rate-limited) or a **reroute** (every request).
-
-Routing runs on the gateway, so it applies to every request from that key regardless of which
-machine or agent surface it came from.
+Use **Strategies** in the [Edgee console](https://www.edgee.ai) to route matching requests
+to another model or choose fallback models for provider errors and rate limits. Assign
+the strategy to the people, squads, organization, or keys it should cover.
 
 ### Token compression
 

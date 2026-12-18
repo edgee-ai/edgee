@@ -685,7 +685,7 @@ pub(crate) fn coding_assistant_name(provider: &str) -> Result<&'static str> {
     }
 }
 
-fn provider_config_mut<'a>(
+pub(in crate::commands) fn provider_config_mut<'a>(
     creds: &'a mut crate::config::Credentials,
     provider: &str,
 ) -> Result<&'a mut Option<crate::config::ProviderConfig>> {

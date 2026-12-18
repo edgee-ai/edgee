@@ -47,6 +47,25 @@ fn edgee_mcp_args(token: &str, launch_id: &str) -> Vec<String> {
     args
 }
 
+/// `-c mcp_servers.edgee-mcp-gateway.*` overrides for the org's MCP tools behind the
+/// gateway. No `enabled_tools` allowlist: the user approves each call.
+fn edgee_mcp_gateway_args(gateway_url: &str, api_key: &str) -> Vec<String> {
+    // Bare TOML keys allow `-`, and Codex splits the `-c` path on `.` only, as
+    // the `model_providers.edgee-cli.*` overrides already rely on.
+    let name = super::mcp::EDGEE_MCP_GATEWAY_SERVER_NAME;
+    let headers = std::collections::HashMap::from([(
+        super::mcp::GATEWAY_KEY_HEADER.to_string(),
+        api_key.to_string(),
+    )]);
+    vec![
+        format!(
+            "mcp_servers.{name}.url={}",
+            plugins::config::toml_string(&super::mcp::edgee_mcp_gateway_url(gateway_url))
+        ),
+        format!("mcp_servers.{name}.http_headers={}", plugins::config::toml_table(&headers)),
+    ]
+}
+
 /// Add session guidance without replacing Codex's built-in model instructions.
 /// Like our provider overrides, this replaces the corresponding config value;
 /// an explicit user `-c developer_instructions=...` passed later takes precedence.
@@ -171,6 +190,12 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         let session_url = super::mcp::session_url(&creds, &session_id)?;
         cmd.args(["-c", &developer_instructions_arg(&session_id, repo_origin.as_deref(), &session_url)]);
     }
+    // The org's MCP tools behind the gateway, independent of the gates above.
+    if let Some(key) = super::mcp::gateway_key(org.as_ref(), &creds, "codex").await {
+        for arg in edgee_mcp_gateway_args(&gateway_url, &key) {
+            cmd.args(["-c", &arg]);
+        }
+    }
     if let Some(skills_root) = plugin_report.skills_root.as_ref() {
         if let Some(mirror) = plugins::codex_home_mirror() {
             let source = plugins::codex_home_source();
@@ -282,5 +307,21 @@ mod tests {
         assert!(headers.contains(r#"\""#));
         assert!(headers.contains(r"\n"));
         assert!(!headers.contains('\n'));
+    }
+
+    #[test]
+    fn edgee_mcp_gateway_args_register_the_gateway_with_the_api_key() {
+        let args = edgee_mcp_gateway_args("https://gw.example/", "ek_\"123");
+        assert_eq!(args.len(), 2);
+
+        let mut parsed = toml::Table::new();
+        for arg in &args {
+            let table: toml::Table = arg.parse().unwrap();
+            let server = table["mcp_servers"]["edgee-mcp-gateway"].as_table().unwrap();
+            parsed.extend(server.clone());
+        }
+        assert_eq!(parsed["url"].as_str(), Some("https://gw.example/mcp"));
+        assert_eq!(parsed["http_headers"]["x-edgee-api-key"].as_str(), Some("ek_\"123"));
+        assert!(!parsed.contains_key("enabled_tools"));
     }
 }
