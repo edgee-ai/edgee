@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ use tokio::sync::Notify;
 
 use crate::model::{Model, Readiness};
 use crate::session::Labeller;
-use crate::{Ask, Label};
+use crate::{Answer, Ask, Label};
 
 /// The protocol this build speaks: a daemon that speaks another is restarted.
 pub const PROTOCOL: u32 = 1;
@@ -269,6 +270,8 @@ impl Daemon {
     }
 
     async fn label(&self, ask: AskBody) -> (StatusCode, Value) {
+        let started = Instant::now();
+        let exchange = ask.previous.is_some() || ask.reply.is_some();
         let model = self.model.clone();
         let labelled = tokio::task::spawn_blocking(move || {
             model.label(&Ask {
@@ -279,21 +282,61 @@ impl Daemon {
             })
         })
         .await;
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
         match labelled {
-            Ok(Ok(label)) => (
-                StatusCode::OK,
-                serde_json::to_value(label).unwrap_or(Value::Null),
-            ),
-            Ok(Err(e)) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"detail": format!("{e:#}")}),
-            ),
-            Err(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"detail": "Reflex crashed labelling the message"}),
-            ),
+            Ok(Ok(label)) => {
+                eprintln!("{}", format_label(&label, exchange, wall_ms));
+                (
+                    StatusCode::OK,
+                    serde_json::to_value(label).unwrap_or(Value::Null),
+                )
+            }
+            Ok(Err(e)) => {
+                eprintln!("Reflex daemon: label 503 (wall {wall_ms:.0}ms): {e:#}");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"detail": format!("{e:#}")}),
+                )
+            }
+            Err(_) => {
+                eprintln!("Reflex daemon: label 500 (wall {wall_ms:.0}ms): crashed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"detail": "Reflex crashed labelling the message"}),
+                )
+            }
         }
     }
+}
+
+/// One log line for a labelled request: costs and answers only, never message text.
+fn format_label(label: &Label, exchange: bool, wall_ms: f64) -> String {
+    let kind = if exchange { " [exchange]" } else { "" };
+    let mut line = format!(
+        "Reflex daemon: label {} tok in {:.0}ms (wall {wall_ms:.0}ms){kind}:",
+        label.tokens, label.ms
+    );
+    for (name, answer) in &label.answers {
+        match answer {
+            Answer::Capability {
+                tier,
+                score,
+                confidence,
+                ..
+            } => {
+                let _ = write!(
+                    line,
+                    " {name}={tier}(score={score:.2}, conf={confidence:.2})"
+                );
+            }
+            Answer::Choice {
+                choice, confidence, ..
+            } => {
+                let _ = write!(line, " {name}={choice}({confidence:.2})");
+            }
+        }
+    }
+    line
 }
 
 fn client(socket: &Path, timeout: Duration) -> Result<reqwest::Client> {
