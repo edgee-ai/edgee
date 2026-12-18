@@ -1,8 +1,11 @@
-# edgee
+# Edgee for Claude Code
 
-A Claude Code mod that picks the model serving the current session through the
-Edgee gateway. It calls the session reroute tools of the Edgee MCP server that
-`edgee launch claude` injects, with the session id from `EDGEE_SESSION_ID`.
+Use the `/edgee` command to choose which model handles your current Claude Code session.
+[Edgee Gateway](https://www.edgee.ai/gateway) applies the temporary reroute within your team’s
+rules. You choose the model manually. This works without access to the Reflex Code research preview.
+
+The mod calls the session reroute tools on the Edgee MCP server that `edgee launch claude`
+configures. It identifies the session using `EDGEE_SESSION_ID`.
 
 ```
 /edgee                             show the active reroute
@@ -88,10 +91,9 @@ one until the window is wide enough. It shows:
   the gateway confirms;
 - session totals: requests, input, cached and output tokens;
 - a Unicode donut chart of session cost savings, with estimated total saved,
-  percentage cost reduction, and a green/purple/gray legend for compression,
-  routing, and remaining cost. It stacks below the breakdown in narrow panes;
-- session savings in USD: estimated rerouting savings and compression savings
-  (input compression plus output brevity), refreshed every 30 seconds and after
+  percentage cost reduction, and a purple/gray legend for routing and remaining cost.
+  It stacks below the breakdown in narrow panes;
+- session savings in USD: estimated rerouting savings, refreshed every 30 seconds and after
   each main-agent turn. `—` means unavailable; a failed refresh marks the last
   known amounts as stale;
 - per served model: request count and tokens;
@@ -116,7 +118,7 @@ Esc minimizes it too and hands the keyboard back to the prompt.
 
 Minimized, the pane closes and one line above the prompt stands in for it:
 where requests go (`● direct`, or `⇄ <model> until HH:MM`), the last model
-served, rerouting/compression savings, and the session's requests, tokens and
+served, rerouting savings, and the session's requests, tokens and
 cache hit (as space permits). Its `[+]` button, or
 `/edgee panel`, brings the pane back. The choice is remembered: subsequent
 sessions restore the last minimized or expanded state.

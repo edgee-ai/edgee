@@ -1,7 +1,13 @@
-# How Edgee wraps coding agents
+# How the Edgee CLI wraps coding agents
 
 **Status:** reference document, kept in sync with `src/commands/launch/` and `src/commands/relay/`.
 **Audience:** engineers working on launch targets, and anyone answering technical questions about how interception works.
+
+The CLI connects coding agents to Edgee Gateway, which routes model requests according to
+team policies. The transports below work independently of the
+[Reflex Code research preview](../README.md#how-reflex-code-reads-a-session).
+In the preview, Reflex Code classifies tasks locally. The agent’s requests still travel
+through the configured transport.
 
 This document answers six questions, mechanism by mechanism, with links to each vendor's own
 documentation. The [FAQ](#faq) answers them in this order:
@@ -15,11 +21,10 @@ documentation. The [FAQ](#faq) answers them in this order:
 
 The short answer is in two parts.
 
-**For the CLI agents, which are the large majority of usage, Edgee sets the configuration variables
-the vendors themselves publish for exactly this purpose.** There is no binary patching, no code
-injection, no credential extraction, no reverse-engineered API.
+**For most terminal agents, the Edgee CLI sets configuration variables documented by the vendor.**
+There is no binary patching, no code injection, no credential extraction, no reverse-engineered API.
 
-For Copilot in VS Code, Claude Desktop, and Cursor Plan mode, Edgee runs a **local, opt-in, scoped
+For Copilot in VS Code, Claude Desktop, and Cursor Plan mode, the Edgee CLI runs a **local, opt-in, scoped
 MITM relay**. `edgee launch cursor` instead uses Cursor's documented OpenAI-compatible BYOK path.
 Relay posture is stated plainly in [Transport C](#transport-c-local-relay) and in
 [Fragility](#fragility-what-a-vendor-update-can-break).
@@ -28,9 +33,9 @@ Relay posture is stated plainly in [Transport C](#transport-c-local-relay) and i
 
 ## The three transports
 
-Every launch target uses exactly one of three transports. Nothing else exists in this repository.
+Each launch target uses one of the following transports to connect to Edgee Gateway.
 
-| Transport | What Edgee does | Targets | Vendor-documented? |
+| Transport | What the CLI does | Targets | Vendor-documented? |
 | --- | --- | --- | --- |
 | **A. Environment / config injection** | Sets documented env vars or CLI config flags on the child process only | `claude`, `codex`, `opencode`, `codebuddy`, `crush`, `kimi`, `kilo`, `pi` | **Yes**, with one caveat. Each variable below links to the vendor's own docs; `KIMI_CODE_CUSTOM_HEADERS` is announced in Kimi's release notes but missing from its reference page |
 | **B. Config-file patch** | Writes provider settings into the app's own configuration | `omp`, `cursor`, `codex-desktop` | **Partly.** The config keys are documented; patching another app's storage is our own pattern |
@@ -103,7 +108,7 @@ the respect that matters here: whether the gateway also supplies a credential.
 
 **Edgee sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS`, and no credential variable at
 all** — not `ANTHROPIC_API_KEY`, not `ANTHROPIC_AUTH_TOKEN`, not `apiKeyHelper`. The
-`x-edgee-api-key` header is a *custom* header addressed to the Edgee gateway; it is not an Anthropic
+`x-edgee-api-key` header is a *custom* header addressed to Edgee Gateway. It is not an Anthropic
 credential, and Claude Code does not treat it as one. So the user's own claude.ai OAuth login stays
 the active credential, the request is billed to their subscription, and their usage limits apply.
 That is precisely the second configuration Anthropic describes above.
@@ -416,7 +421,7 @@ the handoff. Four specifics matter:
 - A backup is taken, and recovered on the next run if a crash strands the patch.
 - `auth.json` is **never** read or modified.
 - Worst case, if the grace period is ever too short, the app reads the reverted config and talks to
-  OpenAI directly. No compression, no metering, nothing broken, but also no warning.
+  OpenAI directly. No metering, nothing broken, but also no warning.
 
 The config keys themselves are documented. Writing them into another application's config file is
 our own pattern, and it is the most invasive thing Edgee does short of the relay. It is time-boxed
@@ -667,8 +672,8 @@ against each.
 | Clause | Where | Our position |
 | --- | --- | --- |
 | "You may not share your Account login information, Anthropic API key, or Account credentials with anyone else" / "You may not share your account credentials or make your account available to anyone else" | Anthropic §2; OpenAI ToU, *Registration* | No credential is shared. One user authenticates with their own credential, on their own machine, for their own use. It transits the gateway inside the request their own client initiates, and Edgee neither extracts, stores nor replays it. Anthropic's [gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol) specifies what a gateway must do with exactly this traffic: a vendor that writes that spec is not treating transit as making an account available to someone else |
-| "Modify, copy, lease, sell or distribute any of our Services"; no reselling the Services; "buy, sell, or transfer API keys from, to, or with a third party" | OpenAI ToU, *What you cannot do*; Anthropic §3; OpenAI Services Agreement §3.3(g) | Edgee sells no model access. Customers arrive with their own subscription or their own provider keys, and what they pay Edgee for is the gateway itself: routing, compression, metering and governance. No provider credential is minted, brokered or transferred, on either the consumer or the API path |
-| "circumvent any rate limits or restrictions or bypass any protective measures or safety mitigations"; "violate or circumvent Usage Limits or otherwise configure the Services to avoid Usage Limits" | OpenAI ToU + Services Agreement §3.3(h)–(i); Anthropic §3–§4 | Nothing is circumvented. Because the user's own credential stays active, the provider enforces their quota exactly as before. Compression *reduces* consumption against that same cap, and budget rerouting means the request is not sent to that provider at all — declining to consume a service is not evading its limits. Note that both texts frame this prohibition as a species of interfering with or disrupting the Services |
+| "Modify, copy, lease, sell or distribute any of our Services"; no reselling the Services; "buy, sell, or transfer API keys from, to, or with a third party" | OpenAI ToU, *What you cannot do*; Anthropic §3; OpenAI Services Agreement §3.3(g) | Edgee sells no model access. Customers arrive with their own subscription or their own provider keys, and what they pay Edgee for is the gateway itself: routing, metering and governance. No provider credential is minted, brokered or transferred, on either the consumer or the API path |
+| "circumvent any rate limits or restrictions or bypass any protective measures or safety mitigations"; "violate or circumvent Usage Limits or otherwise configure the Services to avoid Usage Limits" | OpenAI ToU + Services Agreement §3.3(h)–(i); Anthropic §3–§4 | Nothing is circumvented. Because the user's own credential stays active, the provider enforces their quota exactly as before. Budget rerouting means the request is not sent to that provider at all — declining to consume a service is not evading its limits. Note that both texts frame this prohibition as a species of interfering with or disrupting the Services |
 | "Automatically or programmatically extract data or Output" | OpenAI ToU, *What you cannot do* | Metering counts tokens; it does not retain Output. Debug logs are opt-in and encrypted to a public key that the CLI derives from the user's own passphrase and then discards the private half of ([`src/crypto.rs`](../src/crypto.rs)). The passphrase never reaches Edgee, so the ciphertext is undecryptable by us. No Output corpus is accumulated, and none is used for training — which is the clause this one sits next to |
 | "access the Services through automated or non-human means" outside an API key or where explicitly allowed | Anthropic §3(7) | The client is Claude Code, Anthropic's own product, explicitly supported on subscription plans. Edgee originates no traffic; it forwards what the user's agent sends |
 | No reverse engineering, decompiling, or discovering underlying components | Anthropic §3(3); OpenAI ToU + Services Agreement §3.3(d) | Transports A and B use published configuration surfaces only. Transport C reads a proprietary wire protocol as it crosses a proxy running on the user's own machine, which is observation of one's own traffic rather than decompilation or model extraction. It remains the mechanism least anchored in a documented contract |
@@ -745,9 +750,8 @@ work identically and are unaffected, so the business does not depend on any sing
 **No.** There is no partnership, endorsement, certification or private API with Anthropic, OpenAI,
 GitHub, Cursor, or any other vendor named in this document.
 
-What is true, and strong enough on its own: Edgee uses the vendors' own published gateway and
-provider configuration surfaces, and Anthropic publishes a formal protocol contract for exactly the
-class of product Edgee is.
+Where available, the CLI uses the vendor’s documented settings to connect to Edgee Gateway.
+For example, Anthropic documents how to configure Claude Code with an LLM gateway.
 
 ---
 
