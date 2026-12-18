@@ -936,8 +936,12 @@ Keep the terminal running until the IDE quits. Live Copilot validation is pendin
 `edgee relay pi` and `edgee relay omp` run the original CLI behind the relay,
 using its existing configuration and provider credentials, including GitHub
 Copilot. Both use the `pi` Edgee key for passthrough and intercept the Copilot hosts in addition
-to the standard inference hosts. They do not inject Pi's Edgee extension or
-write OMP provider blocks. Select and sign in to GitHub Copilot in the agent.
+to the standard inference hosts. They write no provider blocks. They load the
+`pi-edgee` extension (the same pinned release and override as `edgee launch pi|omp`)
+with a launch context listing the intercepted hosts in `relayHosts`: it registers
+no provider and shows the Edgee statusline and session metadata for the agent's
+models served from those hosts. A pi-edgee the user loads themselves is left alone
+and gets no context. Select and sign in to GitHub Copilot in the agent.
 
 Pi and OMP each reserve an available port; `--port` overrides either.
 `--no-launch` runs just the proxy and prints its address for an externally started client.
@@ -951,3 +955,7 @@ through the Codex pipeline using the `codex` Edgee key. The subscription bearer
 token is preserved. These requests receive a `codex/edgee-relay` User-Agent
 prefix so the gateway selects subscription handling, with the original agent
 identity retained as a suffix. Copilot calls continue to use upstream passthrough.
+
+Pi's OpenAI provider with "Sign in with ChatGPT" (or an OpenAI API key) calls
+`api.openai.com/v1/responses`. That is not the Codex endpoint: it uses upstream
+passthrough on the `pi` key, and the gateway records ChatGPT tokens as plan usage.

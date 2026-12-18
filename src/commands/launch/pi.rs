@@ -41,9 +41,10 @@ use super::util;
 use super::util::extension::{DebugHeaders, LaunchContext, CONTEXT_ENV, CONTRACT_VERSION};
 use crate::commands::util::plugins;
 
-/// npm release of `pi-edgee` that implements [`CONTRACT_VERSION`]. A CLI
-/// release must not pin a version that is not published yet.
-const PI_EDGEE_SPEC: &str = "npm:pi-edgee@0.3.2";
+/// npm release of `pi-edgee` that implements [`CONTRACT_VERSION`], and from
+/// `0.4.0` the relay mode (`relayHosts`). A CLI release must not pin a version
+/// that is not published yet.
+const PI_EDGEE_SPEC: &str = "npm:pi-edgee@0.4.0";
 
 /// Local checkout or alternative spec to load instead of [`PI_EDGEE_SPEC`].
 const EXTENSION_OVERRIDE_ENV: &str = "EDGEE_PI_EXTENSION";
@@ -255,6 +256,21 @@ fn extension_plan(
     }
 }
 
+/// `-e <spec>` loading pi-edgee under `edgee relay pi`. Empty when the user loads
+/// their own copy: it is left alone and gets no relay context.
+pub(crate) fn relay_extension_args(args: &[String]) -> Vec<String> {
+    let spec_override = std::env::var(EXTENSION_OVERRIDE_ENV).ok();
+    extension_plan(
+        agent_dir().as_deref(),
+        home_dir().as_deref(),
+        args,
+        spec_override.as_deref(),
+    )
+    .inject
+    .map(|spec| vec!["-e".to_string(), spec])
+    .unwrap_or_default()
+}
+
 /// What [`cleanup_legacy_providers`] did, for the caller to report.
 #[derive(Debug, PartialEq, Eq)]
 enum LegacyCleanup {
@@ -442,6 +458,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         mcp_disabled: super::mcp_injection_disabled_with_org(org.as_ref()),
         debug_headers,
         agent: None,
+        relay_hosts: None,
     };
 
     let agent_dir = agent_dir();

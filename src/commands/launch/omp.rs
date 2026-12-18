@@ -70,10 +70,10 @@ const API_KEY_ENV: &str = "EDGEE_API_KEY";
 const SESSION_ID_ENV: &str = "EDGEE_SESSION_ID";
 
 /// npm package and release of the companion extension. `0.3.1` is the first
-/// release with `agent: "omp"` support; a CLI release must not pin a version
-/// that is not published yet.
+/// release with `agent: "omp"` support, `0.4.0` the first with the relay mode
+/// (`relayHosts`); a CLI release must not pin a version that is not published yet.
 const EXTENSION_PACKAGE: &str = "pi-edgee";
-const EXTENSION_VERSION: &str = "0.3.2";
+const EXTENSION_VERSION: &str = "0.4.0";
 
 /// Local checkout of the extension to load instead of the pinned release.
 const EXTENSION_OVERRIDE_ENV: &str = "EDGEE_PI_EXTENSION";
@@ -187,6 +187,45 @@ fn extension_plan(
 /// argument that follows it.
 fn extension_flag(dir: &Path) -> String {
     format!("--extension={}", dir.to_string_lossy())
+}
+
+/// The pi-edgee companion to load, or `None` when the user loads their own copy or
+/// the pinned release could not be fetched. Both are additive, so a missing
+/// extension is reported and never blocks the launch.
+async fn companion_dir(args: &[String]) -> Option<PathBuf> {
+    let plan = extension_plan(
+        agent_dir().as_deref(),
+        args,
+        std::env::var(EXTENSION_OVERRIDE_ENV).ok().as_deref(),
+    );
+    match plan {
+        ExtensionPlan::UserOwned => None,
+        ExtensionPlan::Local(dir) => Some(dir),
+        ExtensionPlan::Release => {
+            match util::extension::ensure_npm_package(EXTENSION_PACKAGE, EXTENSION_VERSION).await {
+                Ok(dir) => Some(dir),
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        format!(
+                            "Could not load the Edgee extension, launching without the statusline and session tracking: {e:#}"
+                        )
+                        .yellow()
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// `--extension=<dir>` loading pi-edgee under `edgee relay omp`. Empty when the
+/// user loads their own copy (left alone, no relay context) or the fetch failed.
+pub(crate) async fn relay_extension_args(args: &[String]) -> Vec<String> {
+    companion_dir(args)
+        .await
+        .map(|dir| vec![extension_flag(&dir)])
+        .unwrap_or_default()
 }
 
 fn plugin_args(report: &plugins::sync::SyncReport) -> Vec<String> {
@@ -517,32 +556,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         super::mcp::print_injection_skipped();
     }
 
-    // Statusline and session metadata come from the pi-edgee companion. Both
-    // are additive, so a missing extension never blocks the launch.
-    let plan = extension_plan(
-        agent_dir().as_deref(),
-        &opts.args,
-        std::env::var(EXTENSION_OVERRIDE_ENV).ok().as_deref(),
-    );
-    let extension_dir = match plan {
-        ExtensionPlan::UserOwned => None,
-        ExtensionPlan::Local(dir) => Some(dir),
-        ExtensionPlan::Release => {
-            match util::extension::ensure_npm_package(EXTENSION_PACKAGE, EXTENSION_VERSION).await {
-                Ok(dir) => Some(dir),
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        format!(
-                            "Could not load the Edgee extension, launching without the statusline and session tracking: {e:#}"
-                        )
-                        .yellow()
-                    );
-                    None
-                }
-            }
-        }
-    };
+    // Statusline and session metadata come from the pi-edgee companion.
+    let extension_dir = companion_dir(&opts.args).await;
     let context = match &extension_dir {
         Some(_) => Some(LaunchContext {
             version: CONTRACT_VERSION,
@@ -567,6 +582,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             // The provider in models.yml already carries the debug headers.
             debug_headers: None,
             agent: Some("omp"),
+            relay_hosts: None,
         }),
         None => None,
     };

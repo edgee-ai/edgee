@@ -61,6 +61,11 @@ pub struct LaunchContext {
     /// session metadata only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<&'static str>,
+    /// Set by `edgee relay pi|omp`: the hosts whose inference the relay forwards to
+    /// Edgee. The agent keeps its own providers, so the extension registers none and
+    /// shows Edgee status for models served from these hosts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_hosts: Option<Vec<&'static str>>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +73,41 @@ pub struct LaunchContext {
 pub struct DebugHeaders {
     pub pubkey: String,
     pub salt: String,
+}
+
+/// Context for `edgee relay pi|omp`: the relay's session on the `pi` key and the
+/// hosts it forwards. No debug headers: the relay's proxy adds them to every
+/// forwarded request itself.
+pub async fn relay_context(
+    creds: &crate::config::Credentials,
+    session_id: &str,
+    gateway_url: &str,
+    agent: Option<&'static str>,
+    relay_hosts: Vec<&'static str>,
+) -> Result<LaunchContext> {
+    let pi = creds.pi.as_ref().context("Missing Pi credentials")?;
+    let org = crate::commands::launch::fetch_active_org(creds).await;
+    Ok(LaunchContext {
+        version: CONTRACT_VERSION,
+        session_id: session_id.to_string(),
+        api_key: pi.api_key.clone(),
+        api_key_id: pi.api_key_id.clone(),
+        user_token: creds
+            .user_token
+            .clone()
+            .context("Missing Edgee user token")?,
+        org_id: creds.org_id.clone().context("No Edgee organization selected")?,
+        org_slug: creds.org_slug.clone().unwrap_or_default(),
+        org_name: org.as_ref().map(|o| o.name.clone()),
+        gateway_url: gateway_url.to_string(),
+        console_url: crate::config::console_base_url(),
+        console_api_url: crate::config::console_api_base_url(),
+        mcp_url: crate::config::mcp_base_url(),
+        mcp_disabled: crate::commands::launch::mcp_injection_disabled_with_org(org.as_ref()),
+        debug_headers: None,
+        agent,
+        relay_hosts: Some(relay_hosts),
+    })
 }
 
 /// Root of the extension cache (`~/.edgee/extensions`).
@@ -275,6 +315,7 @@ mod tests {
                 salt: "salt".into(),
             }),
             agent,
+            relay_hosts: None,
         }
     }
 
@@ -296,6 +337,19 @@ mod tests {
         assert!(json.get("debugHeaders").is_none());
         assert!(json.get("apiKeyId").is_none());
         assert!(json.get("agent").is_none());
+        assert!(json.get("relayHosts").is_none());
+    }
+
+    #[test]
+    fn relay_context_lists_the_forwarded_hosts() {
+        let mut context = sample_context(false, Some("omp"));
+        context.relay_hosts = Some(vec!["api.openai.com", "githubcopilot.com"]);
+        let json = serde_json::to_value(context).unwrap();
+        assert_eq!(
+            json["relayHosts"],
+            serde_json::json!(["api.openai.com", "githubcopilot.com"])
+        );
+        assert_eq!(json["agent"], "omp");
     }
 
     #[test]
