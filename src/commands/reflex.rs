@@ -338,6 +338,7 @@ async fn pull_runtime(force: bool) {
     let Some(wanted) = runtime::wanted() else { return };
     let (ok, bad) = (style("✓").green(), style("✗").red());
     let existing = runtime::installed_for(wanted.backend);
+    let had_one = existing.is_some();
     let runtime = match existing.filter(|_| !force) {
         Some(runtime) => runtime,
         None => {
@@ -373,7 +374,8 @@ async fn pull_runtime(force: bool) {
                     runtime
                 }
                 Err(e) => {
-                    println!("  {bad} The GPU runtime wasn't installed: {e:#}. Sessions use the CPU.");
+                    let then = if had_one { "The one installed before stays" } else { "Sessions use the CPU" };
+                    println!("  {bad} The GPU runtime wasn't installed: {e:#}. {then}.");
                     return;
                 }
             }
