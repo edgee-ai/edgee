@@ -541,7 +541,7 @@ async fn launch_gateway(
 
     // Step 4: agy has no model discovery in gateway mode, so hand it the list.
     // Through the local Reflex proxy when the organization runs Reflex on every session.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "antigravity", &gateway_url).await;
     let launch_env = gateway_mode_env(&creds, reflex.base_url(), &api_key, &session_id, wire).await?;
 
     let mut cmd = std::process::Command::new(binary);

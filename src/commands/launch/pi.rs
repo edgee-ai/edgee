@@ -440,7 +440,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             salt: values.salt,
         });
     // Through the local Reflex proxy when the organization runs Reflex on every session.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "pi", &gateway_url).await;
     let context = LaunchContext {
         version: CONTRACT_VERSION,
         session_id: session_id.clone(),

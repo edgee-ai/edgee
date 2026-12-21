@@ -562,7 +562,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let binary = util::resolve_binary("opencode");
     let version = detect_config_version(&binary);
     // Through the local Reflex proxy when the organization runs Reflex on every session.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "opencode", &gateway_url).await;
     let (provider_key, edgee_provider) = match version {
         ConfigVersion::V1 => (
             "provider",

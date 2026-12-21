@@ -149,7 +149,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     }
 
     // Through the local Reflex proxy when the organization runs Reflex on every session.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "deepseek", &gateway_url).await;
     let overlay = serde_yaml::to_string(&build_patch(
         reflex.base_url(),
         model,

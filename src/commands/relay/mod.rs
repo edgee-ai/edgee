@@ -410,7 +410,7 @@ async fn run_with_reroute(
     // every session; it lives as long as the relay. Ctrl-C while its model installs stops the
     // relay: the partial download is a temporary folder, removed when the install is dropped.
     let reflex = tokio::select! {
-        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &gateway_url) => reflex,
+        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &provider, &gateway_url) => reflex,
         _ = tokio::signal::ctrl_c() => std::process::exit(130),
     };
     let mut gateway = build_gateway_target(

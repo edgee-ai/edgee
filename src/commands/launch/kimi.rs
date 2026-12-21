@@ -294,7 +294,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // of the others are read; set with a required one missing, kimi fails fast
     // at startup rather than silently talking to Moonshot.
     // Through the local Reflex proxy when the organization runs Reflex on every session.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "kimi", &gateway_url).await;
     let mut cmd = std::process::Command::new(util::resolve_binary("kimi"));
     cmd.env("KIMI_MODEL_NAME", resolve_model())
         .env("KIMI_MODEL_API_KEY", api_key)

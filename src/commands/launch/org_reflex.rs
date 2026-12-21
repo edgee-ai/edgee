@@ -22,13 +22,14 @@ pub(crate) struct OrgProxy {
 }
 
 impl OrgProxy {
-    /// Starts the proxy to `gateway` when the organization runs Reflex. `edgee print-config`
+    /// Starts the proxy to `gateway` when the organization runs Reflex for this launch's
+    /// `provider` key (a [`crate::config::Profile::provider`] name). `edgee print-config`
     /// starts nothing: it says so in its notes instead.
-    pub(crate) async fn start(creds: &crate::config::Credentials, gateway: &str) -> Self {
+    pub(crate) async fn start(creds: &crate::config::Credentials, provider: &str, gateway: &str) -> Self {
         let gateway = gateway.trim_end_matches('/').to_string();
         #[cfg(all(feature = "reflex", unix))]
         {
-            let (org_reflex, sources) = org_runs_reflex(creds).await;
+            let (org_reflex, sources) = org_runs_reflex(creds, provider).await;
             if !org_reflex {
                 return Self::direct(gateway);
             }
@@ -47,7 +48,7 @@ impl OrgProxy {
         }
         #[cfg(not(all(feature = "reflex", unix)))]
         {
-            let _ = creds;
+            let _ = (creds, provider);
             Self::direct(gateway)
         }
     }
@@ -108,11 +109,15 @@ pub(crate) async fn start_local_proxy(
     }
 }
 
-/// Whether the organization runs Reflex on every session (an admin's setting in the console,
-/// read fresh at each launch), and where Edgee says to install its model from, per bundle format. Off when Edgee
-/// cannot say in time: the session starts as usual.
+/// Whether the organization runs Reflex for this launch (an admin's setting in the console, for
+/// the whole org or for squads, members and keys, read fresh at each launch with the key of
+/// `provider` this launch uses), and where Edgee says to install its model from, per bundle
+/// format. Off when Edgee cannot say in time: the session starts as usual.
 #[cfg(all(feature = "reflex", unix))]
-pub(crate) async fn org_runs_reflex(creds: &crate::config::Credentials) -> (bool, Option<crate::api::ReflexSources>) {
+pub(crate) async fn org_runs_reflex(
+    creds: &crate::config::Credentials,
+    provider: &str,
+) -> (bool, Option<crate::api::ReflexSources>) {
     let (Some(token), Some(org_id)) = (
         creds.user_token.as_deref().filter(|t| !t.is_empty()),
         creds.org_id.as_deref().filter(|o| !o.is_empty()),
@@ -122,7 +127,8 @@ pub(crate) async fn org_runs_reflex(creds: &crate::config::Credentials) -> (bool
     let Ok(client) = crate::api::ApiClient::new(token) else {
         return (false, None);
     };
-    match tokio::time::timeout(ORG_REFLEX_TIMEOUT, client.get_org_reflex(org_id)).await {
+    let key_id = creds.provider(provider).and_then(|p| p.api_key_id.as_deref());
+    match tokio::time::timeout(ORG_REFLEX_TIMEOUT, client.get_org_reflex(org_id, key_id)).await {
         Ok(Ok(org)) => (org.enabled, org.model_sources),
         Ok(Err(e)) => {
             eprintln!(
@@ -133,7 +139,7 @@ pub(crate) async fn org_runs_reflex(creds: &crate::config::Credentials) -> (bool
         }
         Err(_) => {
             eprintln!(
-                "  {} Edgee did not say in time whether your organization runs it: off this session.",
+                "  {} Edgee did not say in time whether your organization runs it for you: off this session.",
                 console::style("Reflex:").dim()
             );
             (false, None)

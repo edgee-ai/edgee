@@ -636,7 +636,7 @@ async fn edgee_source() -> Result<String> {
     ) else {
         return source_for_this_edgee(None);
     };
-    let org = ApiClient::new(token)?.get_org_reflex(org_id).await?;
+    let org = ApiClient::new(token)?.get_org_reflex(org_id, None).await?;
     source_for_this_edgee(org.model_sources.as_ref())
 }
 
