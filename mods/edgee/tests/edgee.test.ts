@@ -815,7 +815,7 @@ describe("edgee", () => {
     await band.unmount();
   });
 
-  test("annotate off tells launch's proxy, which stops Reflex and the gateway's labels", async ($, on) => {
+  test("annotate off tells launch's proxy to stop marking requests annotated", async ($, on) => {
     const annotate: boolean[] = [];
     const turns: string[] = [];
     on("http.fetch", ($: any, e: any) => {
