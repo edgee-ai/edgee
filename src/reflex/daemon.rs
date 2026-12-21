@@ -40,6 +40,10 @@ pub const IDLE: Duration = Duration::from_secs(15 * 60);
 /// How long a launch waits for a daemon it started to answer.
 const START_WAIT: Duration = Duration::from_secs(10);
 
+/// When a session first checks the daemon: soon, so a model that fails to load on the GPU
+/// leaves it for the CPU within seconds. Then every [`daemon::HEARTBEAT`].
+const FIRST_CHECK: Duration = Duration::from_secs(10);
+
 /// How long a launch waits for the daemon it replaces to let go of its socket.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
@@ -114,17 +118,19 @@ fn difference(status: &Status, run: &str, setting: &str) -> Option<String> {
 /// Joins the daemon that serves `bundle` as session `lease`, holding `mine` of its leases already
 /// (0 on launch, 1 when renewing): the running one when it serves what this launch wants, or
 /// when other sessions hold it (shared, never cut from under them); else a new one, started in
-/// the background. Its model may still be loading.
-pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
+/// the background. Its model may still be loading. A `new_session` also tries a GPU runtime
+/// left aside for a reason that may pass.
+pub async fn ensure(bundle: &Path, lease: &str, mine: usize, new_session: bool) -> Result<Joined> {
     let socket = socket()?;
     let run = run_of(bundle);
     let session = SessionDevice::from_env()?;
     let setting = session.name();
     if let Ok(status) = daemon::status(&socket).await {
         if status.is_failed() && is_runtime(&status.device) {
-            // A GPU runtime whose model would not load there: edgee's own daemon from now on.
+            // A GPU runtime whose model would not load there: edgee's own daemon instead.
             if let Some(runtime) = runtime::find() {
-                runtime.mark_failed(status.error.as_deref().unwrap_or("its model did not load"));
+                let said = status.error.as_deref().unwrap_or("its model did not load");
+                runtime.mark_failed(&runtime::explain(said));
             }
         }
         match decide(&status, &run, setting, mine) {
@@ -134,7 +140,8 @@ pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
         }
     }
     let mut fallback = None;
-    if let Some(runtime) = runtime::find().filter(|_| runtime::allowed(session)) {
+    let usable = |runtime: &Runtime| runtime::allowed(session) && runtime.usable(new_session);
+    if let Some(runtime) = runtime::find().filter(usable) {
         match start_runtime(&runtime, bundle, session).await {
             Ok(()) => {
                 runtime.clear_failure();
@@ -142,8 +149,13 @@ pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
             }
             Err(why) => {
                 runtime.mark_failed(&why);
+                let then = if runtime::passing(&why) {
+                    "this edgee's own daemon serves this session, the next one tries the GPU again"
+                } else {
+                    "this edgee's own daemon serves it"
+                };
                 fallback = Some(format!(
-                    "the {} runtime didn't start ({why}): this edgee's own daemon serves it",
+                    "the {} runtime didn't start ({why}): {then}",
                     runtime.backend
                 ));
             }
@@ -194,7 +206,7 @@ async fn start_runtime(
         }
         if Instant::now() >= until {
             let _ = child.kill();
-            return Err(format!("it didn't answer in {} s", START_WAIT.as_secs()));
+            return Err(runtime::too_slow(START_WAIT));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -263,19 +275,21 @@ async fn replace(socket: &Path) {
 pub async fn keep_alive(bundle: PathBuf, lease: String) {
     let Ok(socket) = socket() else { return };
     let run = run_of(&bundle);
+    let mut wait = FIRST_CHECK;
     loop {
-        tokio::time::sleep(daemon::HEARTBEAT).await;
+        tokio::time::sleep(wait).await;
+        wait = daemon::HEARTBEAT;
         let Ok(setting) = SessionDevice::from_env().map(SessionDevice::name) else {
             return;
         };
         match daemon::renew(&socket, &lease).await {
             Ok(status) => {
                 if decide(&status, &run, setting, 1) == Decision::Replace {
-                    let _ = ensure(&bundle, &lease, 1).await;
+                    let _ = ensure(&bundle, &lease, 1, false).await;
                 }
             }
             Err(_) => {
-                let _ = ensure(&bundle, &lease, 0).await;
+                let _ = ensure(&bundle, &lease, 0, false).await;
             }
         }
     }

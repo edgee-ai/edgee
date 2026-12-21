@@ -5,8 +5,9 @@
 //! Sessions start it in place of edgee's own daemon ([`super::daemon`]) when one is installed
 //! for this edgee's version and `EDGEE_REFLEX_DEVICE` allows a GPU. When it cannot start, or its
 //! model does not load on the GPU, the CLI notes why in the runtime's folder (`failed`) and runs
-//! its own daemon instead, until the runtime is installed again or `edgee reflex check` sees it
-//! work.
+//! its own daemon instead. A failure that may pass (the GPU full or held by another program)
+//! leaves the runtime aside for the rest of the session: the next session tries it again. Any
+//! other keeps it aside until it is installed again or `edgee reflex check` sees it work.
 //!
 //! The runtime needs NVIDIA's driver, which only the developer can install, and the CUDA 12
 //! libraries it calls (cuBLAS, cuRAND, the CUDA runtime), which a driver alone doesn't bring. A
@@ -330,8 +331,8 @@ pub fn dir() -> Result<PathBuf> {
     Ok(super::daemon::dir()?.join("runtimes"))
 }
 
-/// The runtime sessions start, if any: [`VARIABLE`] when set, else one installed for this edgee
-/// that has not failed.
+/// The GPU runtime, if any: [`VARIABLE`] when set, else the one installed for this edgee, failed
+/// or not ([`Runtime::usable`] says whether a session may start it).
 pub fn find() -> Option<Runtime> {
     if let Some(binary) = std::env::var_os(VARIABLE) {
         return Some(Runtime {
@@ -340,10 +341,7 @@ pub fn find() -> Option<Runtime> {
             folder: None,
         });
     }
-    installed()
-        .into_iter()
-        .map(|(runtime, _)| runtime)
-        .find(|runtime| runtime.failure().is_none())
+    installed().into_iter().map(|(runtime, _)| runtime).next()
 }
 
 /// Whether sessions set up as `setting` may use a GPU runtime.
@@ -393,6 +391,13 @@ impl Runtime {
         std::fs::read_to_string(folder.join("failed"))
             .ok()
             .map(|why| why.trim().to_string())
+    }
+
+    /// Whether a session may start it: it hasn't failed, or it failed for a reason that may
+    /// pass and this is a new session.
+    pub fn usable(&self, new_session: bool) -> bool {
+        self.failure()
+            .is_none_or(|why| new_session && passing(&why))
     }
 
     /// Notes that it failed, so sessions use edgee's own daemon until it works again.
@@ -486,11 +491,43 @@ impl std::fmt::Display for MissingLibrary {
 
 impl std::error::Error for MissingLibrary {}
 
-/// What a runtime's failure to start means, for the developer: a CUDA library that isn't
-/// installed, or the last thing it said.
+/// Why a runtime failed when its GPU had no memory left: other programs filled it.
+const OUT_OF_MEMORY: &str = "the GPU is out of memory: other programs are using it";
+
+/// Why a runtime failed when another program held its GPU (in exclusive mode).
+const BUSY: &str = "the GPU is busy: another program holds it";
+
+/// Why a runtime failed when it didn't answer in time: a loaded machine.
+pub fn too_slow(waited: std::time::Duration) -> String {
+    format!("it didn't answer in {} s", waited.as_secs())
+}
+
+/// Whether a runtime's failure may pass: its GPU full or held by another program, or a start
+/// slower than a launch waits.
+pub fn passing(why: &str) -> bool {
+    why.starts_with(OUT_OF_MEMORY)
+        || why.starts_with(BUSY)
+        || why.starts_with("it didn't answer in")
+}
+
+/// What a runtime's failure means, for the developer: a CUDA library that isn't installed, a GPU
+/// other programs fill or hold, or the last thing it said.
 pub fn explain(output: &str) -> String {
     if let Some(library) = missing_library(output) {
         return MissingLibrary(library.to_string()).to_string();
+    }
+    let said = output.to_lowercase();
+    if ["out of memory", "out_of_memory", "alloc_failed"]
+        .iter()
+        .any(|cause| said.contains(cause))
+    {
+        return OUT_OF_MEMORY.to_string();
+    }
+    if ["busy or unavailable", "devices_unavailable"]
+        .iter()
+        .any(|cause| said.contains(cause))
+    {
+        return BUSY.to_string();
     }
     output
         .lines()
@@ -563,6 +600,34 @@ mod tests {
         assert_eq!(runtime.failure().as_deref(), Some("no GPU"));
         runtime.clear_failure();
         assert!(runtime.failure().is_none());
+    }
+
+    #[test]
+    fn a_full_or_busy_gpu_is_tried_again_by_the_next_session_only() {
+        let oom = "Reflex daemon: starting\nError: No NVIDIA GPU this runtime can use\n\nCaused by:\n    DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")\n";
+        assert_eq!(explain(oom), OUT_OF_MEMORY);
+        let busy = "DriverError(CUDA_ERROR_DEVICES_UNAVAILABLE, \"CUDA-capable device(s) is/are busy or unavailable\")";
+        assert_eq!(explain(busy), BUSY);
+        assert!(passing(&explain(oom)) && passing(&explain(busy)));
+        assert!(passing(&too_slow(std::time::Duration::from_secs(10))));
+        let missing =
+            "error while loading shared libraries: libcublas.so.12: cannot open shared object file";
+        assert!(!passing(&explain(missing)));
+        assert!(!passing("Error: No NVIDIA GPU this runtime can use"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime {
+            backend: "cuda".into(),
+            binary: dir.path().join(BINARY),
+            folder: Some(dir.path().to_path_buf()),
+        };
+        assert!(runtime.usable(false));
+        runtime.mark_failed(&explain(oom));
+        assert!(runtime.usable(true) && !runtime.usable(false));
+        runtime.mark_failed(&explain(missing));
+        assert!(!runtime.usable(true) && !runtime.usable(false));
+        runtime.clear_failure();
+        assert!(runtime.usable(false));
     }
 
     #[test]

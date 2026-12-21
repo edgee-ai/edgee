@@ -94,7 +94,7 @@ pub async fn start(
     used: crate::local_proxy::Use,
 ) -> Result<crate::local_proxy::LocalProxy> {
     let lease = uuid::Uuid::new_v4().to_string();
-    let joined = daemon::ensure(&bundle, &lease, 0).await?;
+    let joined = daemon::ensure(&bundle, &lease, 0, true).await?;
     let status = joined.status;
     let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
     let proxy =

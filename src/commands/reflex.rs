@@ -482,8 +482,7 @@ fn quick_test(dir: &Path) -> Result<()> {
                     .map(|(_, s)| format!(": about {s:.2} s per message on its {}", report.device))
                     .unwrap_or_default();
                 println!("  {} Works on this machine{speed}", style("✓").green());
-                println!("  {} {}", style("✓").green(), session_setup());
-                println!("\n  Next: `EDGEE_ANNOTATE=1 edgee launch claude` uses it.");
+                print_session_setup();
                 return Ok(());
             }
         }
@@ -507,12 +506,7 @@ fn quick_test(dir: &Path) -> Result<()> {
                 .map(|(_, s)| format!(": about {s:.2} s per message on its {place}"))
                 .unwrap_or_default();
             println!("  {} Works on this machine{speed}", style("✓").green());
-            println!("  {} {}", style("✓").green(), session_setup());
-            println!(
-                "    {}",
-                style("Change it with EDGEE_REFLEX_DEVICE=gpu, cpu or off · `edgee reflex check` compares the GPU and the CPU").dim()
-            );
-            println!("\n  Next: `EDGEE_ANNOTATE=1 edgee launch claude` uses it.");
+            print_session_setup();
             Ok(())
         }
         _ => {
@@ -932,7 +926,17 @@ fn copy(from: &Path, to: &Path, bar: &ProgressBar) -> Result<String> {
 #[cfg(unix)]
 fn gpu_runtime() -> Option<reflex::runtime::Runtime> {
     let setting = reflex::SessionDevice::from_env().ok()?;
-    reflex::runtime::find().filter(|_| reflex::runtime::allowed(setting))
+    reflex::runtime::find().filter(|runtime| reflex::runtime::allowed(setting) && runtime.usable(true))
+}
+
+/// Where sessions run the model, how to change it, and what to run next: the end of an install.
+fn print_session_setup() {
+    println!("  {} {}", style("✓").green(), session_setup());
+    println!(
+        "    {}",
+        style("Change it with EDGEE_REFLEX_DEVICE=gpu, cpu or off · `edgee reflex check` compares the GPU and the CPU").dim()
+    );
+    println!("\n  Next: `EDGEE_ANNOTATE=1 edgee launch claude` uses it.");
 }
 
 /// How sessions run Reflex on this machine, and why, as a sentence.
@@ -1156,6 +1160,11 @@ fn runtime_lines() -> Vec<String> {
                 let libs = if runtime::installed_libs().is_some() { ", with Edgee's copy of the CUDA libraries" } else { "" };
                 format!("{label} {} for this edgee ({}{libs}) · sessions use it for the GPU", record.backend, record.target)
             }
+            Some(why) if runtime::passing(&why) => format!(
+                "{label} {} · {} · the next Claude Code session tries it again",
+                record.backend,
+                style(format!("not used for now: {why}")).yellow()
+            ),
             Some(why) => format!(
                 "{label} {} · {} · `edgee reflex check` tries it again",
                 record.backend,
