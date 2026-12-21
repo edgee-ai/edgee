@@ -48,9 +48,12 @@ enum Action {
         /// A bundle folder, the URL of one, or hf://owner/repo[@revision]
         /// (default: the model Edgee names for this edgee)
         source: Option<String>,
-        /// Download it even if this exact model is already installed
+        /// Download it even if this exact model is already installed (and the GPU runtime too)
         #[arg(long)]
         force: bool,
+        /// Don't install the runtime for this machine's NVIDIA GPU
+        #[arg(long)]
+        no_runtime: bool,
     },
     /// Show the installed Reflex models, which one sessions use, where it runs, and whether
     /// Edgee names another
@@ -83,11 +86,17 @@ enum Action {
 
 pub async fn run(opts: Options) -> Result<()> {
     match opts.action {
-        Action::Pull { source, force } => {
+        Action::Pull { source, force, no_runtime } => {
             let pulled = match source {
                 Some(source) => pull(&source, &reflex::models_dir(), force).await?,
                 None => pull(&edgee_source().await?, &reflex::models_dir(), force).await?,
             };
+            #[cfg(unix)]
+            if !no_runtime {
+                pull_runtime(force).await;
+            }
+            #[cfg(not(unix))]
+            let _ = no_runtime;
             match pulled {
                 Pulled::Installed(dest) => quick_test(&dest),
                 Pulled::AlreadyThere(dir) => {
@@ -318,9 +327,94 @@ fn recommend(gpu: Option<&Trial>, cpu: &Trial, session: reflex::SessionDevice) -
     }
 }
 
+/// The runtime for this machine's NVIDIA GPU, if it has one: downloaded from this edgee's
+/// release (unless already installed and `force` is off), checked against its SHA-256, then
+/// asked whether it can use the GPU. A runtime that can't (CUDA's libraries missing, most
+/// often) stays installed, noted as failed with what to do, and sessions use the CPU: the model
+/// itself is installed either way.
+#[cfg(unix)]
+async fn pull_runtime(force: bool) {
+    use reflex::runtime;
+    let Some(wanted) = runtime::wanted() else { return };
+    let (ok, bad) = (style("✓").green(), style("✗").red());
+    let existing = runtime::installed_for(wanted.backend);
+    let runtime = match existing.filter(|_| !force) {
+        Some(runtime) => runtime,
+        None => {
+            let bar = ProgressBar::new(0);
+            bar.set_style(
+                ProgressStyle::with_template("  {spinner:.141} Downloading the CUDA runtime  {bytes}/{total_bytes}")
+                    .expect("a valid template"),
+            );
+            bar.enable_steady_tick(std::time::Duration::from_millis(100));
+            let dir = match runtime::dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    println!("  {bad} The GPU runtime wasn't installed: {e:#}");
+                    return;
+                }
+            };
+            let installed = runtime::install(&dir, &wanted, |total, chunk| {
+                if let Some(total) = total {
+                    bar.set_length(total);
+                }
+                bar.inc(chunk);
+            })
+            .await;
+            let size = bar.position();
+            bar.finish_and_clear();
+            match installed {
+                Ok(runtime) => {
+                    println!(
+                        "  {ok} Downloaded the runtime for {} ({}), checked against its SHA-256",
+                        wanted.gpu,
+                        DecimalBytes(size)
+                    );
+                    runtime
+                }
+                Err(e) => {
+                    println!("  {bad} The GPU runtime wasn't installed: {e:#}. Sessions use the CPU.");
+                    return;
+                }
+            }
+        }
+    };
+    match runtime.probe() {
+        Ok(probe) if probe.ok => {
+            runtime.clear_failure();
+            println!("  {ok} The CUDA runtime runs on this machine's GPU");
+        }
+        Ok(probe) => {
+            let why = probe.error.unwrap_or_else(|| "it found no GPU to use".into());
+            runtime.mark_failed(&why);
+            println!("  {bad} The CUDA runtime can't use the GPU yet: {why}. Sessions use the CPU until `edgee reflex check` sees it work.");
+        }
+        Err(e) => {
+            let why = format!("{e:#}");
+            runtime.mark_failed(&why);
+            println!("  {bad} The CUDA runtime can't run here yet: {why}. Sessions use the CPU until `edgee reflex check` sees it work.");
+        }
+    }
+}
+
 /// After an install: the model on the device sessions use, on three reference messages, in a
 /// few seconds, so a broken download or an unsuited machine shows at once.
 fn quick_test(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(runtime) = gpu_runtime() {
+        if let Ok(report) = runtime.check(dir) {
+            if let Some(e) = report.evaluation.filter(|e| e.correct()) {
+                let speed = e
+                    .typical()
+                    .map(|(_, s)| format!(": about {s:.2} s per message on its {}", report.device))
+                    .unwrap_or_default();
+                println!("  {} Works on this machine{speed}", style("✓").green());
+                println!("  {} {}", style("✓").green(), session_setup());
+                println!("\n  Next: `EDGEE_ANNOTATE=1 edgee launch claude` uses it.");
+                return Ok(());
+            }
+        }
+    }
     let (device, dtype) = reflex::SessionDevice::from_env()?
         .resolve()
         .ok()
@@ -761,6 +855,13 @@ fn copy(from: &Path, to: &Path, bar: &ProgressBar) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// The GPU runtime sessions start, when one works and the setting allows a GPU.
+#[cfg(unix)]
+fn gpu_runtime() -> Option<reflex::runtime::Runtime> {
+    let setting = reflex::SessionDevice::from_env().ok()?;
+    reflex::runtime::find().filter(|_| reflex::runtime::allowed(setting))
+}
+
 /// How sessions run Reflex on this machine, and why, as a sentence.
 fn session_setup() -> String {
     use reflex::SessionDevice;
@@ -775,10 +876,17 @@ fn session_setup() -> String {
         SessionDevice::Cpu => format!("{var}=cpu"),
         SessionDevice::Off => return format!("Sessions don't run it: {var}=off, no annotation suggestions"),
     };
+    #[cfg(unix)]
+    if let Some(runtime) = gpu_runtime() {
+        return format!(
+            "Sessions run it on the GPU, through the {} runtime, in float16 ({why})",
+            runtime.backend
+        );
+    }
     match setting.resolve() {
         Ok(Some((device, dtype))) => format!(
-            "Sessions run it on {}, in {} ({why})",
-            if device.is_cpu() { "the CPU" } else { "the GPU (Metal)" },
+            "Sessions run it on the {}, in {} ({why})",
+            reflex::device_name(&device),
             dtype_name(dtype)
         ),
         Ok(None) => format!("Sessions don't run it: {var}=off"),

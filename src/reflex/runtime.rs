@@ -14,6 +14,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use reflex_runtime::{CheckReport, Probe};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 use super::SessionDevice;
 
@@ -22,6 +23,149 @@ pub const VARIABLE: &str = "EDGEE_REFLEX_RUNTIME";
 
 /// The runtime's binary, in its folder.
 pub const BINARY: &str = "edgee-reflex-runtime";
+
+/// Where Edgee publishes runtimes: assets of its GitHub releases, `<base>/v<version>/<asset>`.
+pub const RELEASES: &str = "https://github.com/edgee-ai/edgee/releases/download";
+
+/// Another place to download runtimes from, laid out the same way: for trying one before it's
+/// published.
+pub const RELEASES_VARIABLE: &str = "EDGEE_REFLEX_RUNTIME_RELEASES";
+
+/// A runtime Edgee publishes that this machine can use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wanted {
+    pub backend: &'static str,
+    pub target: &'static str,
+    /// The GPU, as the driver names it (with its version), when it says.
+    pub gpu: String,
+}
+
+/// The runtime for this machine, if Edgee publishes one: CUDA on Linux x86_64 with NVIDIA's
+/// driver loaded. A Mac's GPU needs none: edgee runs Metal itself.
+pub fn wanted() -> Option<Wanted> {
+    if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
+        return None;
+    }
+    if !Path::new("/proc/driver/nvidia/version").exists() {
+        return None;
+    }
+    let gpu = Command::new("nvidia-smi")
+        .args(["--query-gpu=name,driver_version", "--format=csv,noheader"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.lines().next().map(|line| match line.split_once(", ") {
+                Some((name, driver)) => format!("{name}, driver {driver}"),
+                None => line.to_string(),
+            })
+        })
+        .unwrap_or_else(|| "an NVIDIA GPU".to_string());
+    Some(Wanted {
+        backend: "cuda",
+        target: "x86_64-unknown-linux-gnu",
+        gpu,
+    })
+}
+
+/// The release asset of the runtime for `backend` on `target`.
+pub fn asset(backend: &str, target: &str) -> String {
+    format!("{BINARY}-{backend}.{target}")
+}
+
+/// Where this edgee's release keeps `asset`.
+pub fn url(asset: &str) -> String {
+    let base = std::env::var(RELEASES_VARIABLE).unwrap_or_else(|_| RELEASES.to_string());
+    format!(
+        "{}/v{}/{asset}",
+        base.trim_end_matches('/'),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// Downloads the runtime for `wanted` from this edgee's release into `dir`, checks it against
+/// the release's SHA-256, and puts it in place with its `runtime.json`. `progress` hears the
+/// download's size, then each chunk. Replaces a runtime installed before, failed or not.
+pub async fn install(
+    dir: &Path,
+    wanted: &Wanted,
+    mut progress: impl FnMut(Option<u64>, u64),
+) -> Result<Runtime> {
+    let asset = asset(wanted.backend, wanted.target);
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let expected = client
+        .get(url(&format!("{asset}.sha256")))
+        .send()
+        .await?
+        .error_for_status()
+        .with_context(|| {
+            format!(
+                "Edgee publishes no {} runtime for this edgee",
+                wanted.backend
+            )
+        })?
+        .text()
+        .await?;
+    let expected = expected
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    std::fs::create_dir_all(dir)?;
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".staging-{}-", wanted.backend))
+        .tempdir_in(dir)?;
+    let binary = staging.path().join(BINARY);
+    let mut response = client.get(url(&asset)).send().await?.error_for_status()?;
+    progress(response.content_length(), 0);
+    let mut file = std::fs::File::create(&binary)?;
+    let mut hasher = sha2::Sha256::new();
+    while let Some(chunk) = response.chunk().await? {
+        use std::io::Write;
+        hasher.update(&chunk);
+        file.write_all(&chunk)?;
+        progress(None, chunk.len() as u64);
+    }
+    drop(file);
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        bail!("The {asset} download doesn't match the release's SHA-256: not installed");
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let record = Installed {
+        backend: wanted.backend.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        target: wanted.target.to_string(),
+    };
+    std::fs::write(
+        staging.path().join("runtime.json"),
+        serde_json::to_string_pretty(&record)?,
+    )?;
+    let folder = dir.join(wanted.backend);
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder)?;
+    }
+    std::fs::rename(staging.keep(), &folder)?;
+    Ok(Runtime {
+        backend: record.backend,
+        binary: folder.join(BINARY),
+        folder: Some(folder),
+    })
+}
+
+/// The runtime installed for this edgee's version for `backend`, failed or not.
+pub fn installed_for(backend: &str) -> Option<Runtime> {
+    installed()
+        .into_iter()
+        .map(|(runtime, _)| runtime)
+        .find(|runtime| runtime.backend == backend)
+}
 
 /// `runtime.json`: what was installed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,6 +390,22 @@ mod tests {
         assert_eq!(runtime.failure().as_deref(), Some("no GPU"));
         runtime.clear_failure();
         assert!(runtime.failure().is_none());
+    }
+
+    #[test]
+    fn runtimes_are_release_assets_named_like_the_cli() {
+        assert_eq!(
+            asset("cuda", "x86_64-unknown-linux-gnu"),
+            "edgee-reflex-runtime-cuda.x86_64-unknown-linux-gnu"
+        );
+        let at = url("edgee-reflex-runtime-cuda.x86_64-unknown-linux-gnu");
+        assert!(
+            at.ends_with(&format!(
+                "/v{}/edgee-reflex-runtime-cuda.x86_64-unknown-linux-gnu",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{at}"
+        );
     }
 
     #[test]
