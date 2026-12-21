@@ -29,6 +29,20 @@ pub struct ApiClient {
     base_url: String,
 }
 
+/// The organization's Reflex setting, as `GET /v1/organizations/{org}/ai-gateway-settings`
+/// gives it.
+#[cfg(feature = "reflex")]
+#[derive(Debug, Default, Deserialize)]
+pub struct OrgReflex {
+    /// Reflex Code runs on every session.
+    #[serde(default, rename = "reflex_enabled")]
+    pub enabled: bool,
+    /// Where to install the model from (`hf://owner/repo[@revision]` or an https URL), so it
+    /// moves without a CLI release. Absent on an older API.
+    #[serde(default, rename = "reflex_model_source")]
+    pub model_source: Option<String>,
+}
+
 /// A Reflex release Edgee publishes, as `GET /v1/reflex/models` gives it: the files to install,
 /// each with its size and SHA-256 and a link that downloads it for a while.
 #[cfg(feature = "reflex")]
@@ -1003,11 +1017,12 @@ impl ApiClient {
         resp.json().await.context("Invalid organization response")
     }
 
-    /// Whether the organization runs Reflex Code on every developer's machine
-    /// (`reflex_enabled` on `GET /v1/organizations/{org}/ai-gateway-settings`, which an admin
-    /// sets and every member reads). Absent on an older API: off.
+    /// Whether the organization runs Reflex Code on every developer's machine, and where to
+    /// install it from (`reflex_enabled` and `reflex_model_source` on
+    /// `GET /v1/organizations/{org}/ai-gateway-settings`, which an admin sets and every member
+    /// reads). Absent on an older API: off, and the CLI's own source.
     #[cfg(feature = "reflex")]
-    pub async fn get_org_reflex_enabled(&self, org_id: &str) -> Result<bool> {
+    pub async fn get_org_reflex(&self, org_id: &str) -> Result<OrgReflex> {
         let url = format!(
             "{}/v1/organizations/{org_id}/ai-gateway-settings",
             self.base_url
@@ -1019,16 +1034,9 @@ impl ApiClient {
             .await
             .context("Failed to ask Edgee whether Reflex is on")?;
         check_status(&resp, "read the organization's Reflex setting")?;
-        #[derive(Deserialize)]
-        struct Settings {
-            #[serde(default)]
-            reflex_enabled: bool,
-        }
-        let settings: Settings = resp
-            .json()
+        resp.json()
             .await
-            .context("Invalid gateway settings response")?;
-        Ok(settings.reflex_enabled)
+            .context("Invalid gateway settings response")
     }
 
     /// Usage aggregate for a time window (`period`: 1h/3h/6h/24h/7d/30d). This is

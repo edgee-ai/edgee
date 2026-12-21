@@ -227,16 +227,16 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // annotation header is fixed for the session.
     cmd.env_remove("EDGEE_REFLEX_SOCKET");
     #[cfg(all(feature = "reflex", unix))]
-    let org_reflex = org_runs_reflex(&creds).await;
+    let (org_reflex, reflex_source) = org_runs_reflex(&creds).await;
     #[cfg(all(not(feature = "reflex"), unix))]
-    let org_reflex = false;
+    let (org_reflex, reflex_source) = (false, None::<String>);
     #[cfg(unix)]
     let local_proxy = if annotating || org_reflex {
         let used = crate::local_proxy::Use {
             annotating,
             org_reflex,
         };
-        start_local_proxy(&gateway_url, used).await
+        start_local_proxy(&gateway_url, used, reflex_source.as_deref()).await
     } else {
         None
     };
@@ -317,14 +317,18 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 async fn start_local_proxy(
     gateway: &str,
     used: crate::local_proxy::Use,
+    reflex_source: Option<&str>,
 ) -> Option<crate::local_proxy::LocalProxy> {
     #[cfg(feature = "reflex")]
-    let why = match start_reflex(gateway, used).await {
+    let why = match start_reflex(gateway, used, reflex_source).await {
         Ok(proxy) => return Some(proxy),
         Err(why) => why,
     };
     #[cfg(not(feature = "reflex"))]
-    let why = "this edgee has no Reflex".to_string();
+    let why = {
+        let _ = reflex_source;
+        "this edgee has no Reflex".to_string()
+    };
     // Without Reflex the proxy is there for the annotation only.
     if !used.annotating {
         return None;
@@ -341,34 +345,35 @@ async fn start_local_proxy(
     }
 }
 
-/// Whether the organization runs Reflex on every session: an admin's setting in the console,
-/// read fresh at each launch. Off when Edgee cannot say in time: the session starts as usual.
+/// Whether the organization runs Reflex on every session (an admin's setting in the console,
+/// read fresh at each launch), and where Edgee says to install its model from. Off when Edgee
+/// cannot say in time: the session starts as usual.
 #[cfg(all(feature = "reflex", unix))]
-async fn org_runs_reflex(creds: &crate::config::Credentials) -> bool {
+async fn org_runs_reflex(creds: &crate::config::Credentials) -> (bool, Option<String>) {
     let (Some(token), Some(org_id)) = (
         creds.user_token.as_deref().filter(|t| !t.is_empty()),
         creds.org_id.as_deref().filter(|o| !o.is_empty()),
     ) else {
-        return false;
+        return (false, None);
     };
     let Ok(client) = crate::api::ApiClient::new(token) else {
-        return false;
+        return (false, None);
     };
-    match tokio::time::timeout(ORG_REFLEX_TIMEOUT, client.get_org_reflex_enabled(org_id)).await {
-        Ok(Ok(on)) => on,
+    match tokio::time::timeout(ORG_REFLEX_TIMEOUT, client.get_org_reflex(org_id)).await {
+        Ok(Ok(org)) => (org.enabled, org.model_source.filter(|s| !s.is_empty())),
         Ok(Err(e)) => {
             eprintln!(
                 "  {} could not read your organization's setting ({e:#}): off this session.",
                 console::style("Reflex:").dim()
             );
-            false
+            (false, None)
         }
         Err(_) => {
             eprintln!(
                 "  {} Edgee did not say in time whether your organization runs it: off this session.",
                 console::style("Reflex:").dim()
             );
-            false
+            (false, None)
         }
     }
 }
@@ -384,6 +389,7 @@ const ORG_REFLEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 async fn start_reflex(
     gateway: &str,
     used: crate::local_proxy::Use,
+    source: Option<&str>,
 ) -> Result<crate::local_proxy::LocalProxy, String> {
     // A stand-in with fixed rules, to try annotation end to end without a model.
     #[cfg(debug_assertions)]
@@ -406,7 +412,7 @@ async fn start_reflex(
     }
     // The organization runs Reflex: its model is installed now if need be, the launch waiting.
     let bundle = if used.org_reflex {
-        match crate::commands::reflex::install_for_launch().await {
+        match crate::commands::reflex::install_for_launch(source).await {
             Ok(bundle) => bundle,
             Err(e) => {
                 eprintln!("  {} {e:#}", console::style("Reflex not installed:").yellow());

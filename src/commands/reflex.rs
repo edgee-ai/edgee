@@ -575,14 +575,14 @@ enum Pulled {
     AlreadyThere(PathBuf),
 }
 
-/// The Hugging Face repo `edgee launch claude` installs Reflex Code from when the organization
-/// runs Reflex on every session: downloaded directly, without the Edgee API.
+/// Where `edgee launch claude` installs Reflex Code from when the organization runs Reflex on
+/// every session and Edgee names no source (an older API): downloaded directly.
 const LAUNCH_SOURCE: &str = "hf://edgee/reflex-code";
 
 /// The model `edgee launch claude` runs when the organization runs Reflex on every session:
-/// the installed one, else Reflex Code from [`LAUNCH_SOURCE`], installed now (the launch waits
-/// for it, once).
-pub async fn install_for_launch() -> Result<PathBuf> {
+/// the installed one, else Reflex Code from `source` (Edgee's, so the model moves without a CLI
+/// release; [`LAUNCH_SOURCE`] when it names none), installed now (the launch waits for it, once).
+pub async fn install_for_launch(source: Option<&str>) -> Result<PathBuf> {
     if let Ok(bundle) = reflex::default_bundle() {
         return Ok(bundle);
     }
@@ -590,8 +590,19 @@ pub async fn install_for_launch() -> Result<PathBuf> {
         "  {} your organization runs Reflex Code: installing its model on this machine, once.",
         style("Reflex:").dim()
     );
-    match pull(LAUNCH_SOURCE, &reflex::models_dir(), false).await? {
+    let source = launch_source(source)?;
+    match pull(source, &reflex::models_dir(), false).await? {
         Pulled::Installed(dir) | Pulled::AlreadyThere(dir) => Ok(dir),
+    }
+}
+
+/// The source a launch installs from: Edgee's when it names one, a Hugging Face repo or an https
+/// URL only (never a folder on this machine or plain http), else [`LAUNCH_SOURCE`].
+fn launch_source(source: Option<&str>) -> Result<&str> {
+    match source {
+        None => Ok(LAUNCH_SOURCE),
+        Some(s) if s.starts_with("hf://") || s.starts_with("https://") => Ok(s),
+        Some(s) => bail!("Edgee names an unsupported Reflex source: {s} (expected hf:// or https://)"),
     }
 }
 
@@ -1131,6 +1142,16 @@ mod tests {
         assert!(!models.path().join("run-1").exists());
         // The staging folder is gone too.
         assert_eq!(std::fs::read_dir(models.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn launch_installs_from_edgee_source_or_hugging_face() {
+        assert_eq!(launch_source(None).unwrap(), LAUNCH_SOURCE);
+        assert_eq!(launch_source(Some("hf://edgee/reflex-code@v2")).unwrap(), "hf://edgee/reflex-code@v2");
+        assert_eq!(launch_source(Some("https://models.example.com/reflex")).unwrap(), "https://models.example.com/reflex");
+        for refused in ["/tmp/bundle", "http://models.example.com/reflex", "file:///tmp"] {
+            assert!(launch_source(Some(refused)).is_err(), "{refused}");
+        }
     }
 
     #[test]
