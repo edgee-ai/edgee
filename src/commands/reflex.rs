@@ -25,14 +25,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use candle_core::{DType, Device};
 use console::style;
 use indicatif::{DecimalBytes, ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::ApiClient;
-use crate::reflex::{self, Bundle};
+use crate::reflex::{self, Bundle, DType, Device};
 
 #[derive(Debug, clap::Parser)]
 pub struct Options {

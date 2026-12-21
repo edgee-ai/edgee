@@ -63,6 +63,10 @@ jobs:
       - run: "cargo test --lib reflex::"
       # The local proxy, its sessions and Reflex's daemon: their own crate.
       - run: cargo test -p reflex-proxy
+      # Reflex Code's model (backbone, head, bundle format): its own crate, shared with the GPU
+      # runtime.
+      - run: cargo clippy --all-targets -p reflex-model -- -D warnings
+      - run: cargo test -p reflex-model
 
   machete:
     name: cargo machete
