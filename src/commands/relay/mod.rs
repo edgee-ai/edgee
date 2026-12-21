@@ -112,6 +112,10 @@ fn is_provider_cli(agent: &str) -> bool {
     matches!(agent, "opencode" | "pi" | "omp")
 }
 
+fn uses_pi_edgee(agent: &str) -> bool {
+    matches!(agent, "pi" | "omp")
+}
+
 /// Whether this relay target can produce GitHub Copilot traffic. Provider CLIs are
 /// included because Copilot may be selected in the user's existing config.
 fn intercepts_copilot_hosts(agent: &str) -> bool {
@@ -151,6 +155,12 @@ fn extra_intercept_hosts(agent: &str) -> &'static [&'static str] {
     } else {
         &[]
     }
+}
+
+fn intercepted_hosts(agent: &str) -> Vec<&'static str> {
+    let mut hosts = handler::INFERENCE_HOSTS.to_vec();
+    hosts.extend(extra_intercept_hosts(agent));
+    hosts
 }
 
 /// True for GUI editors relayed as passthrough providers (VS Code Copilot,
@@ -396,7 +406,7 @@ async fn run_with_reroute(
     }
 
     if preview::enabled() {
-        return preview_relay(&agent, &opts.extra_args, &gateway, &session_id, &org_slug).await;
+        return preview_relay(&agent, &opts.extra_args, &gateway, &session_id, &org_slug, &creds, &gateway_url).await;
     }
 
     let spec = ca_spec(&agent);
@@ -611,6 +621,8 @@ async fn run_with_reroute(
             (extras, Some(session))
         } else if is_agy(&agent) {
             (agy_extras(&cert_pem)?, None)
+        } else if uses_pi_edgee(&agent) {
+            (pi_edgee_extras(&agent, &creds, &session_id, &gateway_url, &opts.extra_args).await?, None)
         } else {
             (AgentExtras::default(), None)
         };
@@ -819,6 +831,8 @@ async fn preview_relay(
     gateway: &GatewayTarget,
     session_id: &str,
     org_slug: &str,
+    creds: &crate::config::Credentials,
+    base_url: &str,
 ) -> Result<()> {
     let spec = ca_spec(agent);
     let dir = crate::config::relay_ca_dir();
@@ -839,8 +853,7 @@ async fn preview_relay(
         }
     };
 
-    let mut hosts: Vec<&str> = handler::INFERENCE_HOSTS.to_vec();
-    hosts.extend(extra_intercept_hosts(agent));
+    let hosts = intercepted_hosts(agent);
     preview::note(format!(
         "Transport: a local relay proxy on 127.0.0.1:{} decrypts HTTPS to {} and blind-tunnels every other host.",
         preview::RELAY_PORT,
@@ -889,6 +902,8 @@ async fn preview_relay(
             crate::commands::launch::copilot_cli::prepare(session_id, false).await?.0
         } else if is_agy(agent) || is_agy_desktop(agent) {
             agy_extras(&cert_pem)?
+        } else if uses_pi_edgee(agent) {
+            pi_edgee_extras(agent, creds, session_id, base_url, extra_args).await?
         } else {
             AgentExtras::default()
         };
@@ -905,6 +920,40 @@ async fn preview_relay(
         &extras,
     )?;
     preview::emit_tokio(&cmd)
+}
+
+/// pi-edgee with a relay context, so the agent's relayed models get the Edgee statusline.
+async fn pi_edgee_extras(
+    agent: &str,
+    creds: &crate::config::Credentials,
+    session_id: &str,
+    gateway_url: &str,
+    user_args: &[String],
+) -> Result<AgentExtras> {
+    let omp = agent == "omp";
+    let args = if omp {
+        crate::commands::launch::omp::relay_extension_args(user_args).await
+    } else {
+        crate::commands::launch::pi::relay_extension_args(user_args)
+    };
+    if args.is_empty() {
+        return Ok(AgentExtras::default());
+    }
+    let context = crate::commands::launch::util::extension::relay_context(
+        creds,
+        session_id,
+        gateway_url,
+        omp.then_some("omp"),
+        intercepted_hosts(agent),
+    )
+    .await?;
+    Ok(AgentExtras {
+        args: args.into_iter().map(OsString::from).collect(),
+        env: vec![(
+            crate::commands::launch::util::extension::CONTEXT_ENV,
+            serde_json::to_string(&context)?.into(),
+        )],
+    })
 }
 
 /// Go ignores `NODE_EXTRA_CA_CERTS`. On Linux the CA goes alone in its own
