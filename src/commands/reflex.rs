@@ -775,7 +775,7 @@ fn session_cell() -> String {
     match setting.resolve() {
         Ok(Some((device, dtype))) => format!(
             "{} · {}{why}",
-            if device.is_cpu() { "CPU" } else { "GPU (Metal)" },
+            reflex::device_name(&device),
             dtype_name(dtype)
         ),
         Ok(None) => format!("off, set by {var}=off"),

@@ -1,0 +1,29 @@
+[package]
+name = "reflex-runtime"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+homepage = "https://www.edgee.cloud"
+repository = "https://github.com/edgee-ai/edgee"
+description = "Reflex Code's daemon: the library the Edgee CLI runs it with, and `edgee-reflex-runtime`, a build of it for GPUs the CLI's own build leaves out"
+publish = false
+
+[[bin]]
+name = "edgee-reflex-runtime"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.102"
+clap = { version = "4.6.1", features = ["derive"] }
+reflex-model = { path = "../reflex-model" }
+reflex-proxy = { path = "../reflex-proxy" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "time"] }
+
+[features]
+# NVIDIA GPUs: the runtime `edgee reflex pull` installs on a machine with one
+cuda = ["reflex-model/cuda"]
+# The Mac's GPU: for trying the runtime on a Mac (the CLI runs Metal itself)
+metal = ["reflex-model/metal"]

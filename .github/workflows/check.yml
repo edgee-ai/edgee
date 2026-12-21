@@ -65,8 +65,8 @@ jobs:
       - run: cargo test -p reflex-proxy
       # Reflex Code's model (backbone, head, bundle format): its own crate, shared with the GPU
       # runtime.
-      - run: cargo clippy --all-targets -p reflex-model -- -D warnings
-      - run: cargo test -p reflex-model
+      - run: cargo clippy --all-targets -p reflex-model -p reflex-runtime -- -D warnings
+      - run: cargo test -p reflex-model -p reflex-runtime
 
   machete:
     name: cargo machete
