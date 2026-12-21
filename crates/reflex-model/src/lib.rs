@@ -12,6 +12,7 @@
 mod encode;
 mod head;
 mod qwen3;
+pub mod reference;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -231,6 +232,17 @@ pub fn gpu() -> Option<Device> {
         return Some(device);
     }
     None
+}
+
+/// What a device is called in messages: `CPU`, `GPU (Metal)` or `GPU (CUDA)`.
+pub fn device_name(device: &Device) -> &'static str {
+    if device.is_cuda() {
+        "GPU (CUDA)"
+    } else if device.is_metal() {
+        "GPU (Metal)"
+    } else {
+        "CPU"
+    }
 }
 
 /// The best device this build can use: the GPU when there is one, else the CPU.

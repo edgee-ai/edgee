@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::ApiClient;
+use crate::reflex::reference::{self, Evaluation, Reference, Sample};
 use crate::reflex::{self, Bundle, DType, Device};
 
 #[derive(Debug, clap::Parser)]
@@ -117,155 +118,48 @@ pub async fn run(opts: Options) -> Result<()> {
     }
 }
 
-#[derive(Deserialize)]
-struct Reference {
-    samples: Vec<Sample>,
-    /// Made-up exchanges, for the questions that read one (bundles since reflex-lite 0.2.1).
-    #[serde(default)]
-    exchanges: Vec<Sample>,
-}
-
-#[derive(Deserialize)]
-struct Sample {
-    text: String,
-    #[serde(default)]
-    previous: Option<String>,
-    #[serde(default)]
-    reply: Option<String>,
-    input_ids: Vec<u32>,
-    position_ids: Vec<u32>,
-    readouts: Vec<u32>,
-    groups: Vec<usize>,
-    float32_cpu: Vec<Vec<f32>>,
-}
-
 /// How a model ran on one device: whether it answers as the exported model does, and how fast.
 struct Trial {
-    device: Device,
+    /// The device as messages call it: `CPU`, `GPU (Metal)`, `GPU (CUDA)`.
+    name: String,
+    cpu: bool,
     dtype: DType,
-    /// The reference messages tried, and what came of them; Err when it could not run at all.
+    /// What came of the reference messages; Err when it could not run at all.
     outcome: Result<Evaluation>,
 }
 
-struct Evaluation {
-    samples: usize,
-    mismatched: usize,
-    worst: f32,
-    picks: usize,
-    total_picks: usize,
-    tolerance: f32,
-    /// The messages' (tokens, ms), exchanges left out.
-    timings: Vec<(usize, f64)>,
-}
-
-impl Evaluation {
-    /// Laid out as trained, and within the precision's error of the exported answers (any pick
-    /// that differs then is a near tie).
-    fn correct(&self) -> bool {
-        self.mismatched == 0 && self.worst <= self.tolerance
-    }
-
-    /// The median message under 1,000 tokens: (tokens, seconds).
-    fn typical(&self) -> Option<(usize, f64)> {
-        let mut short: Vec<(usize, f64)> = self.timings.iter().copied().filter(|(n, _)| *n < 1000).collect();
-        short.sort_by(|a, b| a.1.total_cmp(&b.1));
-        short.get(short.len() / 2).map(|&(n, ms)| (n, ms / 1000.0))
-    }
-
-    /// The longest message, if one is over 1,000 tokens: (tokens, seconds).
-    fn long(&self) -> Option<(usize, f64)> {
-        self.timings
-            .iter()
-            .filter(|(n, _)| *n >= 1000)
-            .max_by_key(|(n, _)| *n)
-            .map(|&(n, ms)| (n, ms / 1000.0))
-    }
-}
-
-fn read_reference(dir: &Path) -> Result<Reference> {
-    serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).context("Reading reference.json")?)
-        .context("Reading reference.json")
-}
-
-/// The reference messages, each with whether it is an exchange.
-fn reference_samples(reference: &Reference) -> Vec<(bool, &Sample)> {
-    let messages = reference.samples.iter().map(|s| (false, s));
-    messages.chain(reference.exchanges.iter().map(|s| (true, s))).collect()
-}
-
 /// Loads the bundle on `device` in `dtype` and answers `samples`, under a spinner.
-fn trial(place: &'static str, dir: &Path, device: Device, dtype: DType, samples: &[(bool, &Sample)], details: bool) -> Trial {
+fn trial(dir: &Path, device: Device, dtype: DType, samples: &[(bool, &Sample)], details: bool) -> Trial {
+    let name = reflex::device_name(&device);
     let spinner = ProgressBar::new_spinner();
     spinner.set_style(ProgressStyle::with_template("  {spinner:.141} {msg}").expect("a valid template"));
-    spinner.set_message(format!("Testing on the {place}…"));
+    spinner.set_message(format!("Testing on the {name}…"));
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
-    let outcome = Bundle::load(dir, &device, dtype)
-        .and_then(|bundle| evaluate(&bundle, samples, dtype, details.then_some(&spinner)));
+    let outcome = Bundle::load(dir, &device, dtype).and_then(|bundle| reference::evaluate(&bundle, samples, dtype));
     spinner.finish_and_clear();
-    Trial { device, dtype, outcome }
+    if details {
+        if let Ok(e) = &outcome {
+            print_details(e);
+        }
+    }
+    Trial { name: name.to_string(), cpu: device.is_cpu(), dtype, outcome }
 }
 
-/// Answers each sample and compares with the exported model: the layout exactly, the
-/// probabilities to the precision's error. With `details`, a line per sample.
-fn evaluate(bundle: &Bundle, samples: &[(bool, &Sample)], dtype: DType, details: Option<&ProgressBar>) -> Result<Evaluation> {
-    let mut e = Evaluation {
-        samples: samples.len(),
-        mismatched: 0,
-        worst: 0.0,
-        picks: 0,
-        total_picks: 0,
-        // Float32 matches the exporter to rounding; 16 bits round every layer.
-        tolerance: if dtype == DType::F32 { 1e-3 } else { 5e-2 },
-        timings: Vec::new(),
-    };
-    let mut lines = Vec::new();
-    for (is_exchange, sample) in samples {
-        let encoded = if *is_exchange {
-            bundle.encode_exchange(sample.previous.as_deref(), sample.reply.as_deref(), &sample.text)?
-        } else {
-            bundle.encode(&sample.text)?
-        };
-        let same_layout = encoded.input_ids == sample.input_ids
-            && encoded.position_ids == sample.position_ids
-            && encoded.readouts == sample.readouts
-            && encoded.groups == sample.groups;
-        if !same_layout {
-            e.mismatched += 1;
-        }
-        let started = Instant::now();
-        let p = bundle.probabilities(&encoded)?;
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        if !is_exchange {
-            e.timings.push((encoded.len(), ms));
-        }
-        let gap = max_diff(&p, &sample.float32_cpu);
-        e.worst = e.worst.max(gap);
-        let same = p
-            .iter()
-            .zip(&sample.float32_cpu)
-            .filter(|(mine, theirs)| argmax(mine) == argmax(theirs))
-            .count();
-        e.picks += same;
-        e.total_picks += p.len();
-        lines.push(format!(
+/// A line per reference message: its size, whether it is laid out as trained, how far its
+/// answers are from the exported model's, its top answers, and its time.
+fn print_details(e: &Evaluation) {
+    println!("      {:>6}  {:>9}  {:>10}  {:>6}  {:>7}", "tokens", "layout", "gap", "picks", "ms");
+    for r in &e.results {
+        println!(
             "      {:>6}  {:>9}  {:>10.6}  {:>6}  {:>7.0}{}",
-            encoded.len(),
-            if same_layout { "same" } else { "DIFFERENT" },
-            gap,
-            format!("{same}/{}", p.len()),
-            ms,
-            if *is_exchange { "  exchange" } else { "" }
-        ));
+            r.tokens,
+            if r.same_layout { "same" } else { "DIFFERENT" },
+            r.gap,
+            format!("{}/{}", r.same_picks, r.picks),
+            r.ms,
+            if r.exchange { "  exchange" } else { "" }
+        );
     }
-    if let Some(spinner) = details {
-        spinner.suspend(|| {
-            println!("      {:>6}  {:>9}  {:>10}  {:>6}  {:>7}", "tokens", "layout", "gap", "picks", "ms");
-            for line in &lines {
-                println!("{line}");
-            }
-        });
-    }
-    Ok(e)
 }
 
 /// Tests the model on this machine's GPU (as sessions run it, in float16) and CPU (in float32,
@@ -276,38 +170,29 @@ fn check(model: Option<PathBuf>, details: bool) -> Result<()> {
         None => reflex::default_bundle()?,
     };
     let manifest = reflex::Manifest::read(&dir)?;
-    let reference = read_reference(&dir)?;
-    let all = reference_samples(&reference);
-    // Three messages and an exchange: enough to see the CPU is right and how fast it is.
-    let few: Vec<(bool, &Sample)> = all
-        .iter()
-        .filter(|(exchange, _)| !exchange)
-        .take(3)
-        .chain(all.iter().filter(|(exchange, _)| *exchange).take(1))
-        .copied()
-        .collect();
+    let reference = Reference::read(&dir)?;
+    let (all, few) = (reference.all(), reference.few());
     println!("  Checking {} on this machine\n", style(model_name(&manifest)).bold());
 
     let session = reflex::SessionDevice::from_env()?;
     let mut trials = Vec::new();
     if let Some(gpu) = reflex::gpu() {
         if details {
-            println!("  GPU (Metal), float16");
+            println!("  {}, float16", reflex::device_name(&gpu));
         }
-        trials.push(trial("GPU", &dir, gpu, DType::F16, &all, details));
+        trials.push(trial(&dir, gpu, DType::F16, &all, details));
     }
     if details {
         println!("  CPU, float32");
     }
-    trials.push(trial("CPU", &dir, Device::Cpu, DType::F32, &few, details));
+    trials.push(trial(&dir, Device::Cpu, DType::F32, &few, details));
     if details {
         println!("      gap: the largest difference from the exported model's float32 answers.\n");
     }
 
     let (ok, bad) = (style("✓").green(), style("✗").red());
     for trial in &trials {
-        let name = if trial.device.is_cpu() { "CPU" } else { "GPU (Metal)" };
-        println!("  {} · {}", style(name).bold(), style(dtype_name(trial.dtype)).dim());
+        println!("  {} · {}", style(&trial.name).bold(), style(dtype_name(trial.dtype)).dim());
         match &trial.outcome {
             Err(error) => println!("    {bad} Could not run: {error:#}"),
             Ok(e) => {
@@ -338,8 +223,8 @@ fn check(model: Option<PathBuf>, details: bool) -> Result<()> {
         }
     }
 
-    let gpu = trials.iter().find(|t| !t.device.is_cpu());
-    let cpu = trials.iter().find(|t| t.device.is_cpu()).expect("the CPU is always tried");
+    let gpu = trials.iter().find(|t| !t.cpu);
+    let cpu = trials.iter().find(|t| t.cpu).expect("the CPU is always tried");
     let (advice, works) = recommend(gpu, cpu, session);
     println!("\n  {} {advice}", style("Recommendation:").bold());
     if !details {
@@ -403,10 +288,9 @@ fn quick_test(dir: &Path) -> Result<()> {
             let dtype = reflex::session_dtype(&device);
             (device, dtype)
         });
-    let reference = read_reference(dir)?;
-    let samples: Vec<(bool, &Sample)> = reference.samples.iter().take(3).map(|s| (false, s)).collect();
+    let reference = Reference::read(dir)?;
     let place = if device.is_cpu() { "CPU" } else { "GPU" };
-    let trial = trial(place, dir, device, dtype, &samples, false);
+    let trial = trial(dir, device, dtype, &reference.first(3), false);
     match &trial.outcome {
         Ok(e) if e.correct() => {
             let speed = e
@@ -438,17 +322,6 @@ fn dtype_name(dtype: DType) -> &'static str {
         DType::BF16 => "bfloat16",
         _ => "float32",
     }
-}
-
-fn max_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
-    a.iter()
-        .zip(b)
-        .flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
-        .fold(0.0, f32::max)
-}
-
-fn argmax(p: &[f32]) -> usize {
-    (0..p.len()).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap_or(0)
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -1444,6 +1317,18 @@ mod tests {
     }
 
     fn evaluation(correct: bool, timings: Vec<(usize, f64)>) -> Evaluation {
+        let results = timings
+            .iter()
+            .map(|&(tokens, ms)| reference::SampleResult {
+                tokens,
+                same_layout: true,
+                gap: 0.0,
+                same_picks: 1,
+                picks: 1,
+                ms,
+                exchange: false,
+            })
+            .collect();
         Evaluation {
             samples: timings.len(),
             mismatched: 0,
@@ -1451,13 +1336,14 @@ mod tests {
             picks: 3,
             total_picks: 3,
             tolerance: 1e-3,
-            timings,
+            results,
         }
     }
 
     fn ran(correct: bool, ms: f64) -> Trial {
         Trial {
-            device: Device::Cpu,
+            name: "CPU".into(),
+            cpu: true,
             dtype: DType::F32,
             outcome: Ok(evaluation(correct, vec![(470, ms), (480, ms), (490, ms)])),
         }

@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 pub use reflex_model::{
-    best_device, gpu, is_run_name, session_dtype, Answer, Ask, Bundle, DType, Device, Encoded,
-    Label, Manifest, Question, Reads, FORMAT,
+    best_device, device_name, gpu, is_run_name, reference, session_dtype, Answer, Ask, Bundle,
+    DType, Device, Encoded, Label, Manifest, Question, Reads, FORMAT,
 };
 #[cfg(unix)]
 use reflex_proxy::session::Session;
