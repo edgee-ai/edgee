@@ -1,13 +1,15 @@
 //! `edgee reflex`: Reflex, Edgee's turn classifier, on this machine. Only in builds with the
 //! `reflex` feature (`reflex-metal` for a Mac's GPU).
 //!
-//! - `pull` installs the Reflex release Edgee publishes for this machine (its GPU, else its
-//!   CPU): the Edgee API, with this profile's login, names it with a link per file and each
-//!   file's SHA-256. `pull <bundle>` installs a bundle from a folder, an http(s) URL or a
-//!   Hugging Face repo (`hf://owner/repo[@revision]`), checking every file against the
-//!   bundle's `files.json`. Nothing is ever downloaded unless asked.
+//! - `pull` installs Reflex Code, the bundle Edgee names for the bundle format this edgee reads
+//!   (`reflex_model_sources` in the organization's settings; a pinned Hugging Face revision when
+//!   logged out or on an older API). `pull <bundle>` installs a bundle from a folder, an http(s)
+//!   URL or a Hugging Face repo (`hf://owner/repo[@revision]`). Either way, the bundle's
+//!   `reflex.json` is read first, so one this edgee cannot read is refused before its download,
+//!   and every file is checked against the bundle's `files.json`. Nothing is ever downloaded
+//!   unless asked.
 //! - `status` lists the installed models, which one sessions use, where it runs, and whether
-//!   Edgee has a newer one for this machine. `rm <run>` removes one.
+//!   Edgee names another. `rm <run>` removes one.
 //! - `check` tests the installed model on this machine: the bundle's reference messages,
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
@@ -40,18 +42,18 @@ pub struct Options {
 
 #[derive(Debug, clap::Subcommand)]
 enum Action {
-    /// Install the Reflex model Edgee publishes for this machine, or a bundle from a folder,
-    /// an http(s) URL or a Hugging Face repo
+    /// Install the Reflex model Edgee names, or a bundle from a folder, an http(s) URL or a
+    /// Hugging Face repo
     Pull {
         /// A bundle folder, the URL of one, or hf://owner/repo[@revision]
-        /// (default: Edgee's model for this machine, with your Edgee login)
+        /// (default: the model Edgee names for this edgee)
         source: Option<String>,
         /// Download it even if this exact model is already installed
         #[arg(long)]
         force: bool,
     },
     /// Show the installed Reflex models, which one sessions use, where it runs, and whether
-    /// Edgee has a newer one for this machine
+    /// Edgee names another
     Status,
     /// Remove an installed Reflex model
     Rm {
@@ -84,7 +86,7 @@ pub async fn run(opts: Options) -> Result<()> {
         Action::Pull { source, force } => {
             let pulled = match source {
                 Some(source) => pull(&source, &reflex::models_dir(), force).await?,
-                None => pull_from_edgee(&reflex::models_dir(), force).await?,
+                None => pull(&edgee_source().await?, &reflex::models_dir(), force).await?,
             };
             match pulled {
                 Pulled::Installed(dest) => quick_test(&dest),
@@ -456,13 +458,11 @@ struct FileEntry {
     sha256: String,
 }
 
-/// Where a bundle's files are: a folder, a base URL with the token, if any, its host takes, or
-/// a link per file (Edgee's, signed: they need no token).
+/// Where a bundle's files are: a folder, or a base URL with the token, if any, its host takes.
 #[derive(Debug, PartialEq)]
 enum Source {
     Folder(PathBuf),
     Remote { base: String, token: Option<String> },
-    Links(std::collections::BTreeMap<String, String>),
 }
 
 impl Source {
@@ -498,7 +498,7 @@ impl Source {
             Source::Folder(dir) => {
                 std::fs::read(dir.join(name)).with_context(|| format!("Reading {name} from {}", dir.display()))
             }
-            Source::Remote { .. } | Source::Links(_) => {
+            Source::Remote { .. } => {
                 Ok(self.get(name).await?.bytes().await?.to_vec())
             }
         }
@@ -508,7 +508,7 @@ impl Source {
     async fn fetch(&self, name: &str, target: &Path, bar: &ProgressBar) -> Result<String> {
         match self {
             Source::Folder(dir) => copy(&dir.join(name), target, bar),
-            Source::Remote { .. } | Source::Links(_) => {
+            Source::Remote { .. } => {
                 let mut response = self.get(name).await?;
                 let mut file = std::fs::File::create(target)?;
                 let mut hasher = Sha256::new();
@@ -539,11 +539,6 @@ impl Source {
                     None => request,
                 }
             }
-            Source::Links(links) => client.get(
-                links
-                    .get(name)
-                    .with_context(|| format!("Edgee gave no link for {name}"))?,
-            ),
             Source::Folder(_) => unreachable!("only remote sources are fetched over HTTP"),
         };
         Ok(request.send().await?.error_for_status()?)
@@ -553,19 +548,51 @@ impl Source {
 /// Where `pull` downloads before a bundle is complete: hidden, so never taken for one.
 const STAGING_PREFIX: &str = ".staging-";
 
-/// Installs a bundle into `models`: every file in its `files.json` is fetched into a hidden
-/// staging folder, its size and SHA-256 checked, the manifest checked, then the folder
-/// renamed into place under the bundle's run name.
-async fn pull(from: &str, models: &Path, force: bool) -> Result<Pulled> {
+/// A bundle's listing and manifest, read before any of its files: a bundle this edgee cannot
+/// read is refused before its download, and `files.json` says what to fetch.
+struct Remote {
+    source: Source,
+    files: std::collections::BTreeMap<String, FileEntry>,
+    manifest: reflex::Manifest,
+}
+
+/// Reads `from`'s `reflex.json` (a few KB) and `files.json`, and checks the bundle is one this
+/// edgee reads.
+async fn look(from: &str) -> Result<Remote> {
     let source = Source::parse(from, std::env::var("HF_TOKEN").ok())?;
+    let raw = source.read("reflex.json").await?;
+    // The format first: a later one may not parse as this edgee's manifest at all.
+    #[derive(Deserialize)]
+    struct Format {
+        format: u32,
+    }
+    let format = serde_json::from_slice::<Format>(&raw)
+        .context("The bundle's reflex.json is not a bundle manifest")?
+        .format;
+    if format != reflex::FORMAT {
+        bail!(
+            "{from} is a Reflex bundle of format {format}; this edgee reads format {}: update edgee (`edgee update`) or pick another bundle.",
+            reflex::FORMAT
+        );
+    }
+    let manifest: reflex::Manifest =
+        serde_json::from_slice(&raw).context("The bundle's reflex.json is not a manifest this edgee reads")?;
+    manifest.validate()?;
     let listing = source.read("files.json").await?;
-    let files: std::collections::BTreeMap<String, FileEntry> =
-        serde_json::from_slice(&listing).context("The bundle's files.json is not a file list")?;
-    if let Some(dir) = installed_copy(&files, models).filter(|_| !force) {
+    let files = serde_json::from_slice(&listing).context("The bundle's files.json is not a file list")?;
+    Ok(Remote { source, files, manifest })
+}
+
+/// Installs a bundle into `models`: its manifest checked first, then every file in its
+/// `files.json` fetched into a hidden staging folder, its size and SHA-256 checked, and the
+/// folder renamed into place under the bundle's run name.
+async fn pull(from: &str, models: &Path, force: bool) -> Result<Pulled> {
+    let remote = look(from).await?;
+    if let Some(dir) = installed_copy(&remote.files, models).filter(|_| !force) {
         return Ok(Pulled::AlreadyThere(dir));
     }
-    banner(&format!("from {from}"));
-    install(&source, &files, models).await.map(Pulled::Installed)
+    banner(&format!("{} from {from}", model_name(&remote.manifest)));
+    install(&remote.source, &remote.files, models).await.map(Pulled::Installed)
 }
 
 /// What a pull did: installed the bundle, or found this exact one already installed.
@@ -575,20 +602,85 @@ enum Pulled {
     AlreadyThere(PathBuf),
 }
 
-/// The model `edgee launch claude` runs when the organization runs Reflex on every session:
-/// the installed one, else Edgee's release for this machine, installed now (the launch waits
-/// for it, once).
-pub async fn install_for_launch() -> Result<PathBuf> {
-    if let Ok(bundle) = reflex::default_bundle() {
-        return Ok(bundle);
+/// Reflex Code when Edgee names no source (logged out, or an older API): a fixed revision, since
+/// `files.json` comes from the same repo as the files and so cannot catch a substituted one.
+const DEFAULT_SOURCE: &str = "hf://edgee/reflex-code@4ec2c299ce62909de3180d160c06183d50336bab";
+
+/// How long a launch waits to learn whether its model is current before it runs the installed one.
+const LAUNCH_LOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The source of the bundle format this edgee reads among `sources` (the organization's settings),
+/// an hf:// or https:// one only, never a folder or plain http; [`DEFAULT_SOURCE`] when Edgee
+/// names none.
+fn source_for_this_edgee(sources: Option<&crate::api::ReflexSources>) -> Result<String> {
+    let Some(sources) = sources else {
+        return Ok(DEFAULT_SOURCE.to_string());
+    };
+    match sources.get(&reflex::FORMAT.to_string()) {
+        Some(s) if s.starts_with("hf://") || s.starts_with("https://") => Ok(s.clone()),
+        Some(s) => bail!("Edgee names an unsupported Reflex source: {s} (expected hf:// or https://)"),
+        None => bail!(
+            "Edgee has no Reflex model this edgee can read (bundle format {}): update edgee (`edgee update`).",
+            reflex::FORMAT
+        ),
     }
+}
+
+/// The source Edgee names for this edgee: the organization's settings with this profile's login,
+/// else [`DEFAULT_SOURCE`] (logged out, or no organization).
+async fn edgee_source() -> Result<String> {
+    let creds = crate::config::read()?;
+    let (Some(token), Some(org_id)) = (
+        creds.user_token.as_deref().filter(|t| !t.is_empty()),
+        creds.org_id.as_deref().filter(|o| !o.is_empty()),
+    ) else {
+        return source_for_this_edgee(None);
+    };
+    let org = ApiClient::new(token)?.get_org_reflex(org_id).await?;
+    source_for_this_edgee(org.model_sources.as_ref())
+}
+
+/// The model `edgee launch claude` runs when the organization runs Reflex on every session: the
+/// bundle Edgee names among `sources`, checked at each launch (its `reflex.json` and `files.json`)
+/// and installed when it is not yet, the launch waiting, so a new source reaches machines that
+/// already have a model. When Edgee or the source cannot be reached in time, the installed model.
+pub async fn install_for_launch(sources: Option<&crate::api::ReflexSources>) -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("EDGEE_REFLEX_MODEL") {
+        return Ok(PathBuf::from(dir));
+    }
+    let models = reflex::models_dir();
+    let looked = match source_for_this_edgee(sources) {
+        Ok(from) => match tokio::time::timeout(LAUNCH_LOOK_TIMEOUT, look(&from)).await {
+            Ok(looked) => looked.map(|remote| (from, remote)),
+            Err(_) => Err(anyhow::anyhow!("its source did not answer in time")),
+        },
+        Err(e) => Err(e),
+    };
+    let (from, remote) = match looked {
+        Ok(found) => found,
+        Err(e) => {
+            return match reflex::default_bundle() {
+                Ok(bundle) => {
+                    eprintln!(
+                        "  {} could not check your organization's model ({e:#}): using the installed one.",
+                        style("Reflex:").dim()
+                    );
+                    Ok(bundle)
+                }
+                Err(_) => Err(e),
+            };
+        }
+    };
+    if let Some(dir) = installed_copy(&remote.files, &models) {
+        return Ok(dir);
+    }
+    let what = if reflex::default_bundle().is_ok() { "updating" } else { "installing" };
     println!(
-        "  {} your organization runs Reflex Code: installing its model on this machine, once.",
+        "  {} your organization runs Reflex Code: {what} its model on this machine.",
         style("Reflex:").dim()
     );
-    match pull_from_edgee(&reflex::models_dir(), false).await? {
-        Pulled::Installed(dir) | Pulled::AlreadyThere(dir) => Ok(dir),
-    }
+    banner(&format!("{} from {from}", model_name(&remote.manifest)));
+    install(&remote.source, &remote.files, &models).await
 }
 
 /// The installed bundle with exactly these files (the same names, sizes and SHA-256 in its
@@ -602,50 +694,6 @@ fn installed_copy(files: &std::collections::BTreeMap<String, FileEntry>, models:
                 .iter()
                 .all(|(name, entry)| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() == entry.size))
     })
-}
-
-/// Installs the Reflex release Edgee publishes for this machine: its GPU when this build can use
-/// one, else its CPU. The Edgee API, with this profile's login, names the release and gives each
-/// file's size and SHA-256 with a link to it; every download is checked against the API's list,
-/// so the storage behind the links cannot substitute a file.
-async fn pull_from_edgee(models: &Path, force: bool) -> Result<Pulled> {
-    let creds = crate::config::read()?;
-    let token = creds
-        .user_token
-        .as_deref()
-        .filter(|t| !t.is_empty())
-        .context("Not logged in to Edgee. Run `edgee auth login` first.")?;
-    // The device sessions use; off, the best one, so the model is there when switched on.
-    let session = reflex::SessionDevice::from_env()?.resolve().ok().flatten();
-    let on_gpu = session.map_or(!reflex::best_device().is_cpu(), |(device, _)| !device.is_cpu());
-    let device = if on_gpu { "metal" } else { "cpu" };
-    let release = ApiClient::new(token)?
-        .get_reflex_release(device, reflex::FORMAT, true)
-        .await?
-        .with_context(|| {
-            format!("Edgee has no Reflex model for this machine ({device}) yet.")
-        })?;
-    let tagline = format!(
-        "{} {} for this machine ({})",
-        release.name,
-        release.version,
-        if device == "metal" { "its GPU" } else { "its CPU" }
-    );
-    let files = release
-        .files
-        .iter()
-        .map(|f| {
-            let entry = FileEntry { size: f.size, sha256: f.sha256.clone() };
-            (f.name.clone(), entry)
-        })
-        .collect();
-    if let Some(dir) = installed_copy(&files, models).filter(|_| !force) {
-        println!("  {} {tagline}", style("Reflex").bold());
-        return Ok(Pulled::AlreadyThere(dir));
-    }
-    banner(&tagline);
-    let links = release.files.into_iter().map(|f| (f.name, f.url)).collect();
-    install(&Source::Links(links), &files, models).await.map(Pulled::Installed)
 }
 
 /// Fetches every file in `files` from `source` into a hidden staging folder, checks its size
@@ -866,16 +914,14 @@ fn session_cell() -> String {
 /// What is installed, which model sessions use and how they run it, and whether Edgee has a
 /// newer one for this machine (asked briefly: logged out, offline or slow, that line is left out).
 async fn status() -> Result<()> {
-    let session = reflex::SessionDevice::from_env().ok().and_then(|s| s.resolve().ok().flatten());
-    let on_gpu = session.map_or(!reflex::best_device().is_cpu(), |(device, _)| !device.is_cpu());
-    let device = if on_gpu { "metal" } else { "cpu" };
+    let models = reflex::models_dir();
     let mut installed = reflex::installed()?;
     if installed.is_empty() {
         println!(
-            "  {} no model installed yet: `edgee reflex pull` installs Edgee's model for this machine.",
+            "  {} no model installed yet: `edgee reflex pull` installs Edgee's model.",
             style("Reflex ·").bold()
         );
-        if let Some(line) = latest_line(device, &[]).await {
+        if let Some(line) = latest_line(&models).await {
             println!("  {line}");
         }
         return Ok(());
@@ -897,7 +943,6 @@ async fn status() -> Result<()> {
         style(format!("{:<20}  {:>8}  {:<11}  {}", "MODEL", "SIZE", "INSTALLED", "SESSIONS")).dim()
     );
     let in_use = reflex::default_bundle().ok();
-    let mut runs = Vec::new();
     let mut ids = Vec::new();
     for (dir, installed_at) in &installed {
         let run = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -927,12 +972,11 @@ async fn status() -> Result<()> {
             DecimalBytes(folder_size(dir)).to_string(),
             installed_ago(*installed_at),
         );
-        match checked {
-            Ok(m) => runs.push(m.run),
-            Err(e) => println!("      {}", style(format!("{name}: {e:#}")).yellow()),
+        if let Err(e) = checked {
+            println!("      {}", style(format!("{name}: {e:#}")).yellow());
         }
     }
-    if let Some(line) = latest_line(device, &runs).await {
+    if let Some(line) = latest_line(&models).await {
         println!("\n  {line}");
     }
     #[cfg(unix)]
@@ -993,31 +1037,23 @@ async fn daemon_line() -> String {
     }
 }
 
-/// What Edgee publishes for this machine, against what is installed; None when logged out,
-/// offline or slow (two seconds at most, so `status` stays quick). A server that does not offer
-/// Reflex downloads says so, with its address: it is not "no model".
-async fn latest_line(device: &str, installed_runs: &[String]) -> Option<String> {
-    let token = crate::config::read().ok()?.user_token.filter(|t| !t.is_empty())?;
-    let client = ApiClient::new(&token).ok()?;
-    let ask = client.get_reflex_release(device, reflex::FORMAT, false);
-    let latest = match tokio::time::timeout(std::time::Duration::from_secs(2), ask).await.ok()? {
-        Ok(latest) => latest,
-        Err(e) if e.to_string().contains("does not offer Reflex downloads") => {
-            return Some(style(format!("{e}")).dim().to_string());
-        }
-        Err(_) => return None,
+/// The model Edgee names for this edgee, against what is installed in `models`; None when
+/// offline or slow (five seconds at most, so `status` stays quick). One this edgee cannot read,
+/// or a failure to say, shows why.
+async fn latest_line(models: &Path) -> Option<String> {
+    let ask = async {
+        let from = edgee_source().await?;
+        look(&from).await
     };
-    Some(match latest {
-        None => "Edgee publishes no model for this machine yet.".to_string(),
-        Some(r) if installed_runs.contains(&r.run) => {
-            format!("{} Up to date: Edgee's latest for this machine is {} {}.", style("✓").green(), r.name, r.version)
-        }
-        Some(r) => format!(
-            "{} Edgee has {} {} for this machine: `edgee reflex pull` installs it.",
-            style("↑").cyan(),
-            r.name,
-            r.version
-        ),
+    let remote = match tokio::time::timeout(LAUNCH_LOOK_TIMEOUT, ask).await.ok()? {
+        Ok(remote) => remote,
+        Err(e) => return Some(style(format!("{e:#}")).dim().to_string()),
+    };
+    let name = model_name(&remote.manifest);
+    Some(if installed_copy(&remote.files, models).is_some() {
+        format!("{} Up to date: Edgee's model is {name}.", style("✓").green())
+    } else {
+        format!("{} Edgee names {name}: `edgee reflex pull` installs it.", style("↑").cyan())
     })
 }
 
@@ -1130,6 +1166,24 @@ mod tests {
     }
 
     #[test]
+    fn launch_installs_the_source_edgee_names_for_this_format() {
+        assert_eq!(source_for_this_edgee(None).unwrap(), DEFAULT_SOURCE);
+        assert!(DEFAULT_SOURCE.contains('@'), "the default is pinned to a revision");
+        let this = reflex::FORMAT.to_string();
+        let named = |source: &str| crate::api::ReflexSources::from([(this.clone(), source.to_string())]);
+        for accepted in ["hf://edgee/reflex-code@v2", "https://models.example.com/reflex"] {
+            assert_eq!(source_for_this_edgee(Some(&named(accepted))).unwrap(), accepted);
+        }
+        for refused in ["/tmp/bundle", "http://models.example.com/reflex", "file:///tmp"] {
+            assert!(source_for_this_edgee(Some(&named(refused))).is_err(), "{refused}");
+        }
+        let other = crate::api::ReflexSources::from([((reflex::FORMAT + 1).to_string(), "hf://edgee/next".to_string())]);
+        let e = source_for_this_edgee(Some(&other)).unwrap_err();
+        assert!(e.to_string().contains("update edgee"), "{e}");
+    }
+
+
+    #[test]
     fn a_hugging_face_repo_resolves_to_its_files_with_the_token_for_it_only() {
         let token = Some("hf_secret".to_string());
         assert_eq!(
@@ -1174,8 +1228,8 @@ mod tests {
             assert!(format!("{err:#}").contains("run name"), "{run}: {err:#}");
         }
         assert!(victim.join("keep.txt").is_file());
-        // Nothing installed, no staging left behind.
-        assert_eq!(std::fs::read_dir(&models).unwrap().count(), 0);
+        // Refused from its manifest, before anything is fetched: nothing installed or staged.
+        assert!(!models.exists() || std::fs::read_dir(&models).unwrap().count() == 0);
     }
 
     #[tokio::test]
@@ -1184,7 +1238,7 @@ mod tests {
         let newer = MANIFEST.replace(r#""format": 1"#, r#""format": 2"#);
         bundle(source.path(), &[("reflex.json", &newer)]);
         let err = pull(source.path().to_str().unwrap(), models.path(), false).await.unwrap_err();
-        assert!(format!("{err:#}").contains("format 2 is not supported"), "{err:#}");
+        assert!(format!("{err:#}").contains("this edgee reads format 1: update edgee"), "{err:#}");
         assert_eq!(std::fs::read_dir(models.path()).unwrap().count(), 0);
     }
 
@@ -1288,36 +1342,53 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn installs_from_signed_links_against_the_list_edgee_gave() {
-        let base = serve_files(vec![("reflex.json", MANIFEST), ("model.safetensors", "weights")]).await;
-        let models = tempfile::tempdir().unwrap();
-        let files = [("reflex.json", MANIFEST), ("model.safetensors", "weights")]
-            .map(|(name, content)| (name.to_string(), entry(content)))
-            .into();
-        let links = ["reflex.json", "model.safetensors"]
-            .map(|name| (name.to_string(), format!("{base}/bucket/run/{name}?X-Amz-Signature=s")))
-            .into();
-        let dest = install(&Source::Links(links), &files, models.path()).await.unwrap();
-        assert_eq!(dest, models.path().join("run-1"));
-        assert_eq!(std::fs::read_to_string(dest.join("model.safetensors")).unwrap(), "weights");
-        // files.json is written from Edgee's list: the installed bundle checks like any other.
-        let listed: std::collections::BTreeMap<String, FileEntry> =
-            serde_json::from_str(&std::fs::read_to_string(dest.join("files.json")).unwrap()).unwrap();
-        assert_eq!(listed["model.safetensors"].sha256, entry("weights").sha256);
+    /// `files` and the files.json listing them, as a bundle at a URL serves them.
+    fn with_listing(files: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        let listing: std::collections::BTreeMap<String, FileEntry> =
+            files.iter().map(|(name, content)| (name.to_string(), entry(content))).collect();
+        let listing: &'static str = Box::leak(serde_json::to_string(&listing).unwrap().into_boxed_str());
+        let mut served = files.to_vec();
+        served.push(("files.json", listing));
+        served
     }
 
     #[tokio::test]
-    async fn a_link_serving_another_file_than_edgee_listed_installs_nothing() {
+    async fn pulls_a_served_bundle_checked_against_its_files_json_once() {
+        let base = serve_files(with_listing(&[("reflex.json", MANIFEST), ("model.safetensors", "weights")])).await;
+        let models = tempfile::tempdir().unwrap();
+        let Pulled::Installed(dest) = pull(&base, models.path(), false).await.unwrap() else {
+            panic!("installed")
+        };
+        assert_eq!(dest, models.path().join("run-1"));
+        assert_eq!(std::fs::read_to_string(dest.join("model.safetensors")).unwrap(), "weights");
+        assert_eq!(pull(&base, models.path(), false).await.unwrap(), Pulled::AlreadyThere(dest));
+    }
+
+    #[tokio::test]
+    async fn a_bundle_of_another_format_is_refused_before_its_download() {
+        // Only reflex.json is served: reading anything else would fail with another error.
+        let next = MANIFEST.replacen(
+            &format!("\"format\": {}", reflex::FORMAT),
+            &format!("\"format\": {}", reflex::FORMAT + 1),
+            1,
+        );
+        assert_ne!(next, MANIFEST, "the test manifest names its format");
+        let base = serve_files(vec![("reflex.json", Box::leak(next.into_boxed_str()))]).await;
+        let models = tempfile::tempdir().unwrap();
+        let err = pull(&base, models.path(), false).await.unwrap_err();
+        assert!(err.to_string().contains("update edgee"), "{err}");
+        assert!(!models.path().exists() || std::fs::read_dir(models.path()).unwrap().count() == 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_other_than_files_json_lists_installs_nothing() {
         let base = serve_files(vec![("reflex.json", MANIFEST), ("model.safetensors", "swapped")]).await;
         let models = tempfile::tempdir().unwrap();
         let files = [("reflex.json", MANIFEST), ("model.safetensors", "weights")]
             .map(|(name, content)| (name.to_string(), entry(content)))
             .into();
-        let links = ["reflex.json", "model.safetensors"]
-            .map(|name| (name.to_string(), format!("{base}/{name}")))
-            .into();
-        let err = install(&Source::Links(links), &files, models.path()).await.unwrap_err();
+        let source = Source::Remote { base, token: None };
+        let err = install(&source, &files, models.path()).await.unwrap_err();
         assert!(err.to_string().contains("model.safetensors does not match"), "{err}");
         assert_eq!(std::fs::read_dir(models.path()).unwrap().count(), 0);
     }
@@ -1431,6 +1502,7 @@ mod tests {
     #[tokio::test]
     async fn pull_refuses_a_file_name_outside_the_bundle() {
         let (source, models) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(source.path().join("reflex.json"), MANIFEST).unwrap();
         std::fs::write(
             source.path().join("files.json"),
             r#"{"../escape": {"size": 1, "sha256": "00"}}"#,

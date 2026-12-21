@@ -27,7 +27,7 @@ setup_commands! {
     Relay(relay),
     /// Reset Edgee credentials and connection mode
     Reset(reset),
-    [cfg(feature = "reflex")]
+    [cfg(all(feature = "reflex", unix))]
     /// Install and test Reflex, Edgee's turn classifier, on this machine
     Reflex(reflex),
     [cfg(feature = "self-update")]

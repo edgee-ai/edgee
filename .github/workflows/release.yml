@@ -175,25 +175,20 @@ jobs:
     if: needs.setup.outputs.is_cli == 'true'
     strategy:
       matrix:
-        # `features`: Reflex (`edgee reflex`, and the model `edgee launch claude` runs when an
-        # organization turns it on) on Linux and macOS, on the GPU of Apple silicon Macs. Not on
-        # Windows: its daemon and the local proxy's socket are Unix only.
+        # Reflex (`edgee reflex`, and the model `edgee launch claude` runs when an organization
+        # turns it on) is a default feature on Linux and macOS (Cargo.toml leaves it out on
+        # Windows), on the GPU of Apple silicon Macs (`features`).
         platform:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
-            features: reflex
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            features: reflex
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            features: reflex
           - os: ubuntu-latest
             target: aarch64-unknown-linux-musl
-            features: reflex
           - os: macos-latest
             target: x86_64-apple-darwin
-            features: reflex
           - os: macos-latest
             target: aarch64-apple-darwin
             features: reflex-metal

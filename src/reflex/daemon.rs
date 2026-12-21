@@ -67,9 +67,9 @@ pub fn run_of(bundle: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Runs the daemon: the model sessions use ([`super::default_bundle`]) on the device they use
-/// ([`SessionDevice`]), until stopped or idle. Returns at once when another daemon holds the
-/// lock.
+/// Runs the daemon: the model sessions use ([`super::default_bundle`]: the launch's, which
+/// [`ensure`] names in `EDGEE_REFLEX_MODEL`) on the device they use ([`SessionDevice`]), until
+/// stopped or idle. Returns at once when another daemon holds the lock.
 pub async fn run() -> Result<()> {
     let dir = dir()?;
     let lock = OpenOptions::new()
@@ -178,7 +178,7 @@ pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
             Decision::Replace => replace(&socket).await,
         }
     }
-    start()?;
+    start(bundle)?;
     let until = Instant::now() + START_WAIT;
     while daemon::status(&socket).await.is_err() {
         if Instant::now() >= until {
@@ -277,11 +277,15 @@ pub async fn stop() -> Result<bool> {
     Ok(true)
 }
 
-/// Starts `edgee reflex daemon` in the background, on its own: it outlives the launch.
-fn start() -> Result<()> {
+/// Starts `edgee reflex daemon` in the background, on its own: it outlives the launch. It serves
+/// `bundle`, the one the launch wants, never the newest installed one, which may differ (an
+/// organization's model rolled back to one installed earlier): a daemon serving another would be
+/// replaced at every heartbeat.
+fn start(bundle: &Path) -> Result<()> {
     let log = File::create(log()?)?;
     Command::new(std::env::current_exe()?)
         .args(["reflex", "daemon"])
+        .env("EDGEE_REFLEX_MODEL", bundle)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
