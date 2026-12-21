@@ -11,6 +11,8 @@
 
 #[cfg(unix)]
 pub mod daemon;
+#[cfg(unix)]
+pub mod runtime;
 
 use std::path::{Path, PathBuf};
 
@@ -102,6 +104,7 @@ pub async fn start(
         device: Some(status.device.clone()),
         loading: !status.is_ready(),
         shared: joined.shared,
+        fallback: joined.fallback,
     };
     let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease));
     Ok(proxy.with_reflex(info, Some(keep_alive)))

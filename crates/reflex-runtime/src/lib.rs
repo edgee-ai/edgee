@@ -46,3 +46,35 @@ pub fn dtype_name(dtype: reflex_model::DType) -> &'static str {
         _ => "float32",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_read_back_with_or_without_a_result() {
+        let failed = CheckReport {
+            device: String::new(),
+            dtype: String::new(),
+            evaluation: None,
+            error: Some("No NVIDIA GPU this runtime can use".into()),
+        };
+        let json = serde_json::to_string(&failed).unwrap();
+        assert!(!json.contains("evaluation"), "{json}");
+        let back: CheckReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            back.error.as_deref(),
+            Some("No NVIDIA GPU this runtime can use")
+        );
+        let probe: Probe =
+            serde_json::from_str(r#"{"backend":"cuda","ok":true,"device":"GPU (CUDA)"}"#).unwrap();
+        assert!(probe.ok && probe.error.is_none());
+    }
+
+    #[test]
+    fn precisions_are_named_as_messages_give_them() {
+        assert_eq!(dtype_name(reflex_model::DType::F16), "float16");
+        assert_eq!(dtype_name(reflex_model::DType::BF16), "bfloat16");
+        assert_eq!(dtype_name(reflex_model::DType::F32), "float32");
+    }
+}

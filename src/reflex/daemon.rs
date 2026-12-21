@@ -16,12 +16,13 @@ use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use reflex_proxy::daemon::{self, Status, PROTOCOL};
 
+use super::runtime::{self, Runtime};
 use super::SessionDevice;
 
 /// A session's place on the daemon: its status, and why the session shares a daemon set up
@@ -29,6 +30,8 @@ use super::SessionDevice;
 pub struct Joined {
     pub status: Status,
     pub shared: Option<String>,
+    /// Why the GPU runtime isn't serving it, when one is installed but failed.
+    pub fallback: Option<String>,
 }
 
 /// How long the daemon stays up once no session has asked it anything.
@@ -115,12 +118,35 @@ fn difference(status: &Status, run: &str, setting: &str) -> Option<String> {
 pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
     let socket = socket()?;
     let run = run_of(bundle);
-    let setting = SessionDevice::from_env()?.name();
+    let session = SessionDevice::from_env()?;
+    let setting = session.name();
     if let Ok(status) = daemon::status(&socket).await {
+        if status.is_failed() && is_runtime(&status.device) {
+            // A GPU runtime whose model would not load there: edgee's own daemon from now on.
+            if let Some(runtime) = runtime::find() {
+                runtime.mark_failed(status.error.as_deref().unwrap_or("its model did not load"));
+            }
+        }
         match decide(&status, &run, setting, mine) {
-            Decision::Join => return join(&socket, lease, None).await,
-            Decision::Share(shared) => return join(&socket, lease, Some(shared)).await,
+            Decision::Join => return join(&socket, lease, None, None).await,
+            Decision::Share(shared) => return join(&socket, lease, Some(shared), None).await,
             Decision::Replace => replace(&socket).await,
+        }
+    }
+    let mut fallback = None;
+    if let Some(runtime) = runtime::find().filter(|_| runtime::allowed(session)) {
+        match start_runtime(&runtime, bundle, session).await {
+            Ok(()) => {
+                runtime.clear_failure();
+                return join(&socket, lease, None, None).await;
+            }
+            Err(why) => {
+                runtime.mark_failed(&why);
+                fallback = Some(format!(
+                    "the {} runtime didn't start ({why}): this edgee's own daemon serves it",
+                    runtime.backend
+                ));
+            }
         }
     }
     start(bundle)?;
@@ -134,7 +160,44 @@ pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    join(&socket, lease, None).await
+    join(&socket, lease, None, fallback).await
+}
+
+/// Whether a daemon reporting `device` is a GPU runtime: edgee's own serves the CPU and the
+/// Mac's GPU only.
+fn is_runtime(device: &str) -> bool {
+    !matches!(device, "CPU" | "GPU (Metal)")
+}
+
+/// Starts the GPU runtime's daemon and waits for it to answer: Err with why, in the
+/// developer's words, when it exits first (a CUDA library missing, no usable GPU) or doesn't
+/// answer in time.
+async fn start_runtime(
+    runtime: &Runtime,
+    bundle: &Path,
+    setting: SessionDevice,
+) -> std::result::Result<(), String> {
+    let socket = socket().map_err(|e| format!("{e:#}"))?;
+    let mut child = spawn(runtime.daemon(&dir().map_err(|e| format!("{e:#}"))?, bundle, setting))
+        .map_err(|e| format!("{e:#}"))?;
+    let until = Instant::now() + START_WAIT;
+    loop {
+        if daemon::status(&socket).await.is_ok() {
+            return Ok(());
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            let said = log()
+                .ok()
+                .and_then(|log| std::fs::read_to_string(log).ok())
+                .unwrap_or_default();
+            return Err(runtime::explain(&said));
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            return Err(format!("it didn't answer in {} s", START_WAIT.as_secs()));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -172,10 +235,16 @@ fn decide(status: &Status, run: &str, setting: &str, mine: usize) -> Decision {
 }
 
 /// Takes the session's lease on the running daemon.
-async fn join(socket: &Path, lease: &str, shared: Option<String>) -> Result<Joined> {
+async fn join(
+    socket: &Path,
+    lease: &str,
+    shared: Option<String>,
+    fallback: Option<String>,
+) -> Result<Joined> {
     Ok(Joined {
         status: daemon::renew(socket, lease).await?,
         shared,
+        fallback,
     })
 }
 
@@ -227,18 +296,25 @@ pub async fn stop() -> Result<bool> {
 /// organization's model rolled back to one installed earlier): a daemon serving another would be
 /// replaced at every heartbeat.
 fn start(bundle: &Path) -> Result<()> {
-    let log = File::create(log()?)?;
-    Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args(["reflex", "daemon"])
-        .env("EDGEE_REFLEX_MODEL", bundle)
+        .env("EDGEE_REFLEX_MODEL", bundle);
+    spawn(command)?;
+    Ok(())
+}
+
+/// Runs a daemon command in the background, on its own, its output in the daemon's log.
+fn spawn(mut command: Command) -> Result<Child> {
+    let log = File::create(log()?)?;
+    command
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         // Not in the terminal's process group: Ctrl-C in the session does not reach it.
         .process_group(0)
         .spawn()
-        .context("Starting Reflex's daemon")?;
-    Ok(())
+        .context("Starting Reflex's daemon")
 }
 
 #[cfg(test)]

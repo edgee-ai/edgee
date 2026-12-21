@@ -145,6 +145,39 @@ fn trial(dir: &Path, device: Device, dtype: DType, samples: &[(bool, &Sample)], 
     Trial { name: name.to_string(), cpu: device.is_cpu(), dtype, outcome }
 }
 
+/// Has the GPU runtime answer the reference messages on its GPU, under a spinner. A runtime that
+/// answers right has its last failure forgotten: sessions start it again.
+#[cfg(unix)]
+fn runtime_trial(runtime: &reflex::runtime::Runtime, dir: &Path, details: bool) -> Trial {
+    let spinner = ProgressBar::new_spinner();
+    spinner.set_style(ProgressStyle::with_template("  {spinner:.141} {msg}").expect("a valid template"));
+    spinner.set_message(format!("Testing the {} runtime on its GPU…", runtime.backend));
+    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
+    let fallback = format!("GPU ({} runtime)", runtime.backend);
+    let (name, outcome) = match runtime.check(dir) {
+        Ok(report) => {
+            let name = if report.device.is_empty() { fallback } else { report.device };
+            let outcome = match (report.evaluation, report.error) {
+                (Some(evaluation), _) => Ok(evaluation),
+                (None, Some(error)) => Err(anyhow::anyhow!(error)),
+                (None, None) => Err(anyhow::anyhow!("the runtime gave no result")),
+            };
+            (name, outcome)
+        }
+        Err(error) => (fallback, Err(error)),
+    };
+    spinner.finish_and_clear();
+    if let Ok(e) = &outcome {
+        if e.correct() {
+            runtime.clear_failure();
+        }
+        if details {
+            print_details(e);
+        }
+    }
+    Trial { name, cpu: false, dtype: DType::F16, outcome }
+}
+
 /// A line per reference message: its size, whether it is laid out as trained, how far its
 /// answers are from the exported model's, its top answers, and its time.
 fn print_details(e: &Evaluation) {
@@ -181,6 +214,13 @@ fn check(model: Option<PathBuf>, details: bool) -> Result<()> {
             println!("  {}, float16", reflex::device_name(&gpu));
         }
         trials.push(trial(&dir, gpu, DType::F16, &all, details));
+    }
+    #[cfg(unix)]
+    if let Some(runtime) = reflex::runtime::find() {
+        if details {
+            println!("  The {} runtime, float16", runtime.backend);
+        }
+        trials.push(runtime_trial(&runtime, &dir, details));
     }
     if details {
         println!("  CPU, float32");
@@ -223,7 +263,9 @@ fn check(model: Option<PathBuf>, details: bool) -> Result<()> {
         }
     }
 
-    let gpu = trials.iter().find(|t| !t.cpu);
+    // The GPU that answers right, when one does: the Mac's own, or a GPU runtime's.
+    let right = |t: &&Trial| matches!(&t.outcome, Ok(e) if e.correct());
+    let gpu = trials.iter().filter(|t| !t.cpu).find(right).or_else(|| trials.iter().find(|t| !t.cpu));
     let cpu = trials.iter().find(|t| t.cpu).expect("the CPU is always tried");
     let (advice, works) = recommend(gpu, cpu, session);
     println!("\n  {} {advice}", style("Recommendation:").bold());
@@ -852,7 +894,12 @@ async fn status() -> Result<()> {
         println!("\n  {line}");
     }
     #[cfg(unix)]
-    println!("\n  {}", daemon_line().await);
+    {
+        println!("\n  {}", daemon_line().await);
+        for line in runtime_lines() {
+            println!("  {line}");
+        }
+    }
     let rm = match ids.as_slice() {
         [(only, _)] => (format!("edgee reflex rm {only}"), "remove it"),
         [] => ("edgee reflex rm <run>".to_string(), "remove one"),
@@ -907,6 +954,31 @@ async fn daemon_line() -> String {
             )
         }
     }
+}
+
+/// The GPU runtimes sessions can start, and why one isn't used if it failed.
+#[cfg(unix)]
+fn runtime_lines() -> Vec<String> {
+    use reflex::runtime;
+    let label = style("Runtime ·").bold();
+    if let Some(binary) = std::env::var_os(runtime::VARIABLE) {
+        return vec![format!(
+            "{label} {} (from {}): sessions start it in place of this edgee's own daemon",
+            PathBuf::from(binary).display(),
+            runtime::VARIABLE
+        )];
+    }
+    runtime::installed()
+        .into_iter()
+        .map(|(runtime, record)| match runtime.failure() {
+            None => format!("{label} {} for this edgee ({}) · sessions use it for the GPU", record.backend, record.target),
+            Some(why) => format!(
+                "{label} {} · {} · `edgee reflex check` tries it again",
+                record.backend,
+                style(format!("not used: {why}")).yellow()
+            ),
+        })
+        .collect()
 }
 
 /// The model Edgee names for this edgee, against what is installed in `models`; None when
