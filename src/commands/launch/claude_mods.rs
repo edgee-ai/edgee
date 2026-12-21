@@ -88,6 +88,10 @@ pub(super) fn prepare(claude: &OsStr) -> Vec<PathBuf> {
     let Some(root) = crate::config::edgee_home().map(|home| home.join("mods")) else {
         return Vec::new();
     };
+    if super::preview::enabled() {
+        super::preview::note("A live launch installs the bundled Edgee mod for Claude Code.");
+        return vec![root.join(EDGEE_MOD.name)];
+    }
     match write_mod(&root, &EDGEE_MOD) {
         Ok(dir) => vec![dir],
         Err(e) => {
