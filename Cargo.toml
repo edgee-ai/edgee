@@ -55,11 +55,6 @@ sha2 = "0.10"
 tar = "0.4.46"
 flate2 = "1.1.10"
 
-# On-device turn classifier (`edgee reflex`), behind the `reflex` feature
-candle-core = { version = "0.11.1", optional = true }
-candle-nn = { version = "0.11.1", optional = true }
-indicatif = { version = "0.18.4", optional = true }
-tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 # The local proxy `edgee launch claude` runs while annotating, labelling turns with Reflex when
 # the `reflex` feature is on
 reflex-proxy = { path = "crates/reflex-proxy" }
@@ -67,11 +62,19 @@ reflex-proxy = { path = "crates/reflex-proxy" }
 [target.'cfg(windows)'.dependencies]
 which = "8"
 
+# On-device turn classifier (`edgee reflex`), behind the `reflex` feature: Unix only (its daemon
+# and the local proxy's socket), so Windows builds leave it out whatever the features.
+[target.'cfg(unix)'.dependencies]
+candle-core = { version = "0.11.1", optional = true }
+candle-nn = { version = "0.11.1", optional = true }
+indicatif = { version = "0.18.4", optional = true }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
+
 [features]
 default = ["self-update", "reflex"]
 self-update = ["dep:self_update"]
-# `edgee reflex`: Edgee's turn classifier, run on this machine (CPU). On by default; Unix only:
-# Windows builds with `--no-default-features --features self-update`.
+# `edgee reflex`: Edgee's turn classifier, run on this machine (CPU). On by default; a no-op on
+# Windows, where its dependencies are not built.
 reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:indicatif"]
 # ...and on the Mac's GPU
 reflex-metal = ["reflex", "candle-core/metal", "candle-nn/metal"]

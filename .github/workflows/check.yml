@@ -24,8 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           targets: x86_64-pc-windows-msvc
-      # Reflex (a default feature) is Unix only: Windows builds without it.
-      - run: cargo check --target x86_64-pc-windows-msvc --no-default-features --features self-update
+      - run: cargo check --target x86_64-pc-windows-msvc
 
   fmt:
     name: cargo fmt

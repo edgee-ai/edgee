@@ -17,7 +17,7 @@ pub mod crypto;
 pub mod git;
 #[cfg(unix)]
 pub mod local_proxy;
-#[cfg(feature = "reflex")]
+#[cfg(all(feature = "reflex", unix))]
 pub mod reflex;
 #[cfg(feature = "self-update")]
 pub mod version_check;
