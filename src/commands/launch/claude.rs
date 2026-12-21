@@ -216,22 +216,33 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         }
         annotating = annotate && !mod_dirs.is_empty();
     }
-    // The mod asks the questions; the header has the gateway label each follow-up's reaction to
-    // the turn before. Without the mod there is no one to ask, so neither is set.
-    //
-    // Claude Code's requests go to the gateway through a local proxy while the developer
-    // annotates or the organization runs Reflex on every session (an admin turns it on in the
-    // console). It labels each turn with Reflex on this machine, marks the requests annotated
-    // until `/edgee annotate off` (the mod tells it on its socket), and keeps each turn's request
-    // id for the mod's answers. Without the proxy (it failed to start, or Windows), the
-    // annotation header is fixed for the session.
-    cmd.env_remove("EDGEE_REFLEX_SOCKET");
+    // The local proxy forwards requests to the gateway, sets the annotation marker
+    // while the mod asks questions and runs Reflex locally when available.
     #[cfg(all(feature = "reflex", unix))]
     let (org_reflex, reflex_sources) = org_runs_reflex(&creds).await;
     #[cfg(all(not(feature = "reflex"), unix))]
     let (org_reflex, reflex_sources) = (false, None::<crate::api::ReflexSources>);
     #[cfg(unix)]
-    let local_proxy = if annotating || org_reflex {
+    let proxy_requested = annotating || org_reflex;
+    #[cfg(unix)]
+    let preview_proxy = proxy_requested && super::preview::enabled();
+    #[cfg(unix)]
+    let local_proxy = if preview_proxy {
+        super::preview::note(
+            "ANTHROPIC_BASE_URL shows the upstream gateway. A live launch tries to start a local proxy and supplies its temporary URL and socket to Claude if it starts.",
+        );
+        if org_reflex {
+            super::preview::note(
+                "Your organization enables Reflex Code. A live launch checks the model, installs it if needed and tries to start or reuse the local daemon.",
+            );
+        }
+        if annotating {
+            super::preview::note(
+                "The proxy sets x-edgee-annotate while annotation is on. If the proxy cannot start, Claude sends the header for the whole session.",
+            );
+        }
+        None
+    } else if proxy_requested {
         let used = crate::local_proxy::Use {
             annotating,
             org_reflex,
@@ -240,16 +251,21 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     } else {
         None
     };
+    #[cfg(unix)]
+    let direct = local_proxy.is_none() && !preview_proxy;
     #[cfg(not(unix))]
-    let local_proxy: Option<()> = None;
+    let direct = true;
     #[cfg(unix)]
     if let Some(proxy) = &local_proxy {
         cmd.env("EDGEE_REFLEX_SOCKET", &proxy.socket)
             .env("ANTHROPIC_BASE_URL", &proxy.base_url);
     }
+    if direct {
+        cmd.env_remove("EDGEE_REFLEX_SOCKET");
+    }
     if annotating {
         cmd.env("EDGEE_ANNOTATE", "1");
-        if local_proxy.is_none() {
+        if direct {
             cmd.env(
                 "ANTHROPIC_CUSTOM_HEADERS",
                 annotated_headers(&custom_headers),

@@ -76,6 +76,9 @@ socket, and from the next request on it neither labels turns with Reflex nor
 marks them annotated; `/edgee annotate on` turns both back on. Without
 the Edgee MCP integration the mod does not load, and the launch says so.
 
+`edgee print-config claude` shows the upstream gateway URL. It does not install
+a model, start the daemon or create a session proxy or socket.
+
 ## Requests pane
 
 Sessions start minimized by default. `/edgee panel` opens and focuses the pane:
