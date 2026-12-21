@@ -26,7 +26,7 @@ use crate::turns::wait;
 use crate::{Answer, Label};
 
 /// Longest a turn's first request waits for Reflex's label before going without it.
-pub const LABEL_BUDGET: Duration = Duration::from_millis(100);
+pub const LABEL_BUDGET: Duration = Duration::from_secs(3);
 
 /// The header that carries a turn's label to the gateway.
 const REFLEX_HEADER: &str = "x-edgee-reflex";
