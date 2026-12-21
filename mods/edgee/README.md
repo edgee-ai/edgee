@@ -68,13 +68,13 @@ turns), and reads the same label, then the gateway's id for the turn's request
 Answers go to the Edgee API (`annotateTurn`) as labels only, never text, with
 Reflex's label, keyed to the gateway's turn start: by the proxy's request id
 when there is one, else by the one `listSessionTurns` matched by time (read for
-its request ids only). The annotated session's requests also carry
-`x-edgee-annotate: 1`, which has the gateway ask the reaction question. The
-local proxy runs whenever the session is annotated, with or without a Reflex
-model, and sets that header itself: `/edgee annotate off` tells it on the
-socket, and from the next request on it neither labels turns with Reflex nor
-marks them annotated; `/edgee annotate on` turns both back on. Without
-the Edgee MCP integration the mod does not load, and the launch says so.
+its request ids only). `x-edgee-annotate: 1` marks annotated requests. It does
+not ask the gateway to evaluate the previous exchange. The local proxy sets
+the marker even without a Reflex model. `/edgee annotate off` tells the proxy
+to stop marking requests and `/edgee annotate on` resumes marking them.
+If the organization runs Reflex on every session, local labelling continues
+even when annotation is off. Without the Edgee MCP integration the mod does
+not load, and the launch says so.
 
 `edgee print-config claude` shows the upstream gateway URL. It does not install
 a model, start the daemon or create a session proxy or socket.

@@ -3,10 +3,9 @@
 //! mod reaches it on a Unix socket in a new folder only this user can open, removed with it when
 //! dropped ([`reflex_proxy::session`]).
 //!
-//! It owns `x-edgee-annotate`, so `/edgee annotate off` stops the gateway labelling the session
-//! at once, and keeps each turn's request id for the mod's answers. With Reflex (the `reflex`
-//! feature and an installed model) it also labels each turn on this machine; without it, turns
-//! go unlabelled. Prints nothing: Claude Code owns the terminal.
+//! It owns `x-edgee-annotate`, so `/edgee annotate off` clears the marker on the next request.
+//! It keeps request ids for the mod's answers and, with Reflex, labels turns on this machine.
+//! An organization can enable local labelling independently of annotation.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;

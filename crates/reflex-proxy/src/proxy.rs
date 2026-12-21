@@ -31,7 +31,7 @@ pub const LABEL_BUDGET: Duration = Duration::from_secs(3);
 /// The header that carries a turn's label to the gateway.
 const REFLEX_HEADER: &str = "x-edgee-reflex";
 
-/// Marks an annotated session's requests: the gateway then labels each follow-up's reaction.
+/// Marks an annotated session's requests independently of the local Reflex label.
 const ANNOTATE_HEADER: &str = "x-edgee-annotate";
 
 /// The gateway's id for a request's usage row, on its response.

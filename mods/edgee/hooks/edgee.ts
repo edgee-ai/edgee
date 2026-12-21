@@ -960,9 +960,7 @@ async function startTurn($: $, turnId: string, text: string): Promise<void> {
 // work, and for a follow-up its reaction to the turn before, read with that exchange) and hands the label to
 // the gateway with the request. The mod reads the same label on that local socket, so the band's suggestions
 // are there when the turn ends. Still loading, or not there: the band asks without a suggestion.
-// Tells launch's proxy whether the developer annotates (`/edgee annotate on|off`): off, it stops labelling turns
-// with Reflex and marking the session's requests annotated (`x-edgee-annotate`), so the gateway stops too. True
-// when it heard; false without a proxy (a launch without annotation never set the header).
+// Tell the proxy whether to mark requests annotated. Organization-wide Reflex runs independently.
 async function tellProxy($: $, on: boolean): Promise<boolean> {
   const socketPath = await $.env.get("EDGEE_REFLEX_SOCKET");
   if (!socketPath) return false;
@@ -1237,12 +1235,12 @@ async function openAnnotationPane($: $, focus?: string, field?: EdgeeAnnotationF
 async function annotateCommand($: $, arg: string | undefined): Promise<string> {
   if (arg === "on" || arg === "off") {
     await updateAnnotation($, (a) => ({ ...a, on: arg === "on", surveys: arg === "on" ? a.surveys : [] }));
-    // Off stops Reflex and the gateway's labels from the next request on, not only the band.
+    // The proxy controls the annotation marker on subsequent requests.
     const told = await tellProxy($, arg === "on").catch(() => false);
     if (arg === "off") {
       return told || !(await $.env.get("EDGEE_ANNOTATE"))
         ? "Annotation off for this session."
-        : "Annotation off for this session. The gateway still labels its turns: launch's proxy did not answer.";
+        : "Annotation off for this session. Requests may still be marked annotated: the local proxy did not answer.";
     }
     const launched = (await $.env.get("EDGEE_ANNOTATE")) === "1";
     return launched
