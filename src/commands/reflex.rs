@@ -58,10 +58,11 @@ enum Action {
     /// Show the installed Reflex models, which one sessions use, where it runs, and whether
     /// Edgee names another
     Status,
-    /// Remove an installed Reflex model
+    /// Remove an installed Reflex model, or the GPU runtime with its CUDA libraries
     Rm {
         /// The model: reflex-lite (when one version of it is installed), reflex-lite@0.2.1, or
-        /// the run name `edgee reflex status` shows for a model without a version
+        /// the run name `edgee reflex status` shows for a model without a version; `runtime`
+        /// for the GPU runtime
         model: String,
     },
     /// Test the model on this machine's GPU and CPU: whether it answers correctly on each, how
@@ -111,6 +112,8 @@ pub async fn run(opts: Options) -> Result<()> {
             }
         }
         Action::Status => status().await,
+        #[cfg(unix)]
+        Action::Rm { model } if model == "runtime" => remove_runtimes(),
         Action::Rm { model } => remove(&reflex::models_dir(), &model),
         Action::Check { details, model } => check(model, details),
         #[cfg(unix)]
@@ -381,7 +384,14 @@ async fn pull_runtime(force: bool) {
             }
         }
     };
-    match runtime.probe() {
+    let mut probed = runtime.probe();
+    if let Some(missing) = probed.as_ref().err().and_then(|e| e.downcast_ref::<runtime::MissingLibrary>()) {
+        let library = missing.0.clone();
+        if pull_cuda_libraries(&wanted, &library).await {
+            probed = runtime.probe();
+        }
+    }
+    match probed {
         Ok(probe) if probe.ok => {
             runtime.clear_failure();
             println!("  {ok} The CUDA runtime runs on this machine's GPU");
@@ -395,6 +405,67 @@ async fn pull_runtime(force: bool) {
             let why = format!("{e:#}");
             runtime.mark_failed(&why);
             println!("  {bad} The CUDA runtime can't run here yet: {why}. Sessions use the CPU until `edgee reflex check` sees it work.");
+        }
+    }
+}
+
+/// NVIDIA's CUDA libraries for the runtime, on a machine whose driver came without them
+/// (`library` is the one it missed): offered with their size when there's someone to ask,
+/// downloaded into Edgee's folder, checked against the release's SHA-256. True once installed.
+#[cfg(unix)]
+async fn pull_cuda_libraries(wanted: &reflex::runtime::Wanted, library: &str) -> bool {
+    use std::io::IsTerminal;
+
+    use reflex::runtime;
+    let (ok, bad) = (style("✓").green(), style("✗").red());
+    let size = runtime::libs_size(wanted.target)
+        .await
+        .map(|bytes| format!(", {}", DecimalBytes(bytes)))
+        .unwrap_or_default();
+    println!("  The CUDA runtime needs NVIDIA's CUDA libraries, which aren't installed ({library} is missing).");
+    if std::io::stdin().is_terminal() {
+        let question = format!("Download them into Edgee's folder{size}? No admin rights needed, nothing else changes");
+        let yes = dialoguer::Confirm::new().with_prompt(format!("  {question}")).default(true).interact().unwrap_or(false);
+        if !yes {
+            println!("    {}", style("Install the CUDA 12 toolkit instead, then run `edgee reflex check`").dim());
+            return false;
+        }
+    }
+    let dir = match runtime::dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            println!("  {bad} The CUDA libraries weren't installed: {e:#}");
+            return false;
+        }
+    };
+    let bar = ProgressBar::new(0);
+    bar.set_style(
+        ProgressStyle::with_template("  {spinner:.141} Downloading NVIDIA's CUDA libraries  {bytes}/{total_bytes}")
+            .expect("a valid template"),
+    );
+    bar.enable_steady_tick(std::time::Duration::from_millis(100));
+    let installed = runtime::install_libs(&dir, wanted.target, |total, chunk| {
+        if let Some(total) = total {
+            bar.set_length(total);
+        }
+        bar.inc(chunk);
+    })
+    .await;
+    let downloaded = bar.position();
+    bar.finish_and_clear();
+    match installed {
+        Ok(folder) => {
+            let how = if downloaded > 0 {
+                format!("downloaded ({}), checked against their SHA-256", DecimalBytes(downloaded))
+            } else {
+                "already up to date".to_string()
+            };
+            println!("  {ok} NVIDIA's CUDA libraries {how}, in {}", style(folder.display()).dim());
+            true
+        }
+        Err(e) => {
+            println!("  {bad} The CUDA libraries weren't installed: {e:#}");
+            false
         }
     }
 }
@@ -1081,7 +1152,10 @@ fn runtime_lines() -> Vec<String> {
     runtime::installed()
         .into_iter()
         .map(|(runtime, record)| match runtime.failure() {
-            None => format!("{label} {} for this edgee ({}) · sessions use it for the GPU", record.backend, record.target),
+            None => {
+                let libs = if runtime::installed_libs().is_some() { ", with Edgee's copy of the CUDA libraries" } else { "" };
+                format!("{label} {} for this edgee ({}{libs}) · sessions use it for the GPU", record.backend, record.target)
+            }
             Some(why) => format!(
                 "{label} {} · {} · `edgee reflex check` tries it again",
                 record.backend,
@@ -1121,6 +1195,25 @@ fn remove(models: &Path, wanted: &str) -> Result<()> {
     Ok(())
 }
 
+/// Removes the GPU runtimes `edgee reflex pull` installed, with Edgee's copy of the CUDA
+/// libraries: sessions then use the CPU.
+#[cfg(unix)]
+fn remove_runtimes() -> Result<()> {
+    let dir = reflex::runtime::dir()?;
+    if !dir.exists() {
+        println!("  No GPU runtime is installed");
+        return Ok(());
+    }
+    let size = folder_size(&dir);
+    std::fs::remove_dir_all(&dir)?;
+    println!(
+        "  {} Removed the GPU runtime and Edgee's CUDA libraries ({} freed). Sessions use the CPU; `edgee reflex pull` installs them again",
+        style("✓").green(),
+        DecimalBytes(size)
+    );
+    Ok(())
+}
+
 /// The folder of the installed model `wanted` names, and how to call it.
 fn find_installed(models: &Path, wanted: &str) -> Result<(PathBuf, String)> {
     // A run's folder name: models from before names and versions, or one not usable here.
@@ -1151,9 +1244,14 @@ fn find_installed(models: &Path, wanted: &str) -> Result<(PathBuf, String)> {
 }
 
 fn folder_size(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .map(|entries| entries.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
-        .unwrap_or(0)
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+        .map(|(path, meta)| if meta.is_dir() { folder_size(&path) } else { meta.len() })
+        .sum()
 }
 
 /// `today`, `yesterday`, `5 days ago`.
@@ -1445,6 +1543,15 @@ mod tests {
         let err = install(&source, &files, models.path()).await.unwrap_err();
         assert!(err.to_string().contains("model.safetensors does not match"), "{err}");
         assert_eq!(std::fs::read_dir(models.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folders_size_counts_its_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("runtime.json"), [0u8; 10]).unwrap();
+        std::fs::create_dir_all(dir.path().join("cuda12-libs")).unwrap();
+        std::fs::write(dir.path().join("cuda12-libs/libcublas.so.12"), [0u8; 1000]).unwrap();
+        assert_eq!(folder_size(dir.path()), 1010);
     }
 
     #[test]

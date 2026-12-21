@@ -256,15 +256,16 @@ jobs:
 
   # Reflex Code's runtime for NVIDIA GPUs, which `edgee reflex pull` downloads on Linux x86_64
   # machines with NVIDIA's driver loaded (src/reflex/runtime.rs): the daemon built with candle's
-  # CUDA backend. It only builds with the CUDA toolkit, so it builds in NVIDIA's image: CUDA 12.4
-  # (driver 550 or newer to run), on Ubuntu 20.04 for an old enough glibc. Named like the CLI's
-  # assets, with its SHA-256 next to it.
+  # CUDA backend. It only builds with the CUDA toolkit, so it builds in NVIDIA's image: CUDA 12.2
+  # (driver 535 or newer to run), on Ubuntu 20.04 for an old enough glibc. Named like the CLI's
+  # assets, with its SHA-256 next to it. Next to it, the CUDA libraries it loads, packaged for
+  # machines with NVIDIA's driver but no CUDA 12 toolkit: `pull` downloads them only there.
   build-reflex-runtime:
     needs: [setup, create-release]
     if: needs.setup.outputs.is_cli == 'true'
     name: Build Reflex runtime (CUDA, x86_64-unknown-linux-gnu)
     runs-on: ubuntu-latest
-    container: nvidia/cuda:12.4.1-devel-ubuntu20.04
+    container: nvidia/cuda:12.2.2-devel-ubuntu20.04
     env:
       # PTX for Turing (sm_75) and newer GPUs: the driver compiles it for the GPU it runs on.
       CUDA_COMPUTE_CAP: "75"
@@ -289,6 +290,23 @@ jobs:
           cp target/release/edgee-reflex-runtime "$BIN"
           sha256sum "$BIN" | awk '{print $1}' > "$BIN.sha256"
 
+      # The CUDA libraries the runtime loads, as ldd finds them in this image (the driver's
+      # libcuda is the machine's own, never packaged), with NVIDIA's licence notice.
+      - name: Package the CUDA libraries it loads
+        run: |
+          LIBS="edgee-reflex-cuda12-libs.x86_64-unknown-linux-gnu.tar.gz"
+          mkdir libs
+          ldd target/release/edgee-reflex-runtime \
+            | awk '$3 ~ /^\// && $1 ~ /^lib(cublas|cublasLt|curand|cudart)\.so/ {print $3}' \
+            | xargs -r -I{} cp -L {} libs/
+          for lib in libcublas.so.12 libcublasLt.so.12 libcurand.so.10 libcudart.so.12; do
+            test -f "libs/$lib" || { echo "ERROR: $lib was not found next to the runtime"; exit 1; }
+          done
+          cp crates/reflex-runtime/CUDA-NOTICE.txt libs/NOTICE.txt
+          tar -czf "$LIBS" -C libs .
+          sha256sum "$LIBS" | awk '{print $1}' > "$LIBS.sha256"
+          ls -l libs "$LIBS"
+
       - name: Save the runtime
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -296,6 +314,8 @@ jobs:
           path: |
             edgee-reflex-runtime-cuda.x86_64-unknown-linux-gnu
             edgee-reflex-runtime-cuda.x86_64-unknown-linux-gnu.sha256
+            edgee-reflex-cuda12-libs.x86_64-unknown-linux-gnu.tar.gz
+            edgee-reflex-cuda12-libs.x86_64-unknown-linux-gnu.tar.gz.sha256
           retention-days: 3
 
   # NVIDIA's image has no `gh`: the upload runs where the other jobs' uploads do.
@@ -313,6 +333,7 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           BIN: edgee-reflex-runtime-cuda.x86_64-unknown-linux-gnu
+          LIBS: edgee-reflex-cuda12-libs.x86_64-unknown-linux-gnu.tar.gz
         run: |
           gh run download "$RUN_ID" --name "$BIN" --repo "$REPO"
-          gh release upload "$TAG" "$BIN" "$BIN.sha256" --repo "$REPO" --clobber
+          gh release upload "$TAG" "$BIN" "$BIN.sha256" "$LIBS" "$LIBS.sha256" --repo "$REPO" --clobber

@@ -74,7 +74,7 @@ jobs:
   reflex-runtime-cuda:
     name: reflex runtime (CUDA build)
     runs-on: ubuntu-latest
-    container: nvidia/cuda:12.4.1-devel-ubuntu20.04
+    container: nvidia/cuda:12.2.2-devel-ubuntu20.04
     permissions:
       contents: read
     env:

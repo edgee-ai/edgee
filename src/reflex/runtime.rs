@@ -7,6 +7,12 @@
 //! model does not load on the GPU, the CLI notes why in the runtime's folder (`failed`) and runs
 //! its own daemon instead, until the runtime is installed again or `edgee reflex check` sees it
 //! work.
+//!
+//! The runtime needs NVIDIA's driver, which only the developer can install, and the CUDA 12
+//! libraries it calls (cuBLAS, cuRAND, the CUDA runtime), which a driver alone doesn't bring. A
+//! machine without them gets Edgee's package of just those libraries (`cuda12-libs`), in the
+//! same folder: the runtime is started with it on its library path. Nothing outside Edgee's
+//! folder changes.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,7 +52,10 @@ pub fn wanted() -> Option<Wanted> {
     if !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
         return None;
     }
-    if !Path::new("/proc/driver/nvidia/version").exists() {
+    let native = Path::new("/proc/driver/nvidia/version").exists();
+    // WSL2 has no /proc/driver/nvidia: Windows' driver shows through /usr/lib/wsl/lib.
+    let wsl = Path::new("/usr/lib/wsl/lib/libcuda.so.1").exists();
+    if !native && !wsl {
         return None;
     }
     let gpu = Command::new("nvidia-smi")
@@ -67,6 +76,135 @@ pub fn wanted() -> Option<Wanted> {
         target: "x86_64-unknown-linux-gnu",
         gpu,
     })
+}
+
+/// NVIDIA's CUDA 12 libraries the runtime loads, as Edgee packages them: the folder they go in,
+/// under [`dir`], and the name of their release asset.
+pub const LIBS: &str = "cuda12-libs";
+
+/// The release asset of the CUDA libraries for `target`.
+pub fn libs_asset(target: &str) -> String {
+    format!("edgee-reflex-{LIBS}.{target}.tar.gz")
+}
+
+/// The CUDA libraries Edgee installed, if it did.
+pub fn installed_libs() -> Option<PathBuf> {
+    let folder = dir().ok()?.join(LIBS);
+    folder.join("libs.json").is_file().then_some(folder)
+}
+
+/// `libs.json`: which package is installed, to download it only when the release's differs.
+#[derive(Debug, Serialize, Deserialize)]
+struct LibsRecord {
+    sha256: String,
+}
+
+/// The size of the CUDA libraries' download, when the release says.
+pub async fn libs_size(target: &str) -> Option<u64> {
+    let response = reqwest::Client::new()
+        .head(url(&libs_asset(target)))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    // A HEAD response has no body, so `content_length()` says 0: the header has the size.
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|&bytes: &u64| bytes > 0)
+}
+
+/// Downloads the CUDA libraries for `target` from this edgee's release into `dir`, checks them
+/// against the release's SHA-256, and unpacks them in place of any installed before. When the
+/// release's package is the one installed already, nothing is downloaded. `progress` hears the
+/// download's size, then each chunk.
+pub async fn install_libs(
+    dir: &Path,
+    target: &str,
+    mut progress: impl FnMut(Option<u64>, u64),
+) -> Result<PathBuf> {
+    let asset = libs_asset(target);
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let expected = client
+        .get(url(&format!("{asset}.sha256")))
+        .send()
+        .await?
+        .error_for_status()
+        .context("Edgee publishes no CUDA libraries for this edgee")?
+        .text()
+        .await?;
+    let expected = expected
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    let folder = dir.join(LIBS);
+    let installed = std::fs::read_to_string(folder.join("libs.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<LibsRecord>(&text).ok());
+    if installed.is_some_and(|record| record.sha256 == expected) {
+        return Ok(folder);
+    }
+    std::fs::create_dir_all(dir)?;
+    let staging = tempfile::Builder::new()
+        .prefix(&format!(".staging-{LIBS}-"))
+        .tempdir_in(dir)?;
+    let archive = staging.path().join("libs.tar.gz");
+    let mut response = client.get(url(&asset)).send().await?.error_for_status()?;
+    progress(response.content_length(), 0);
+    let mut file = std::fs::File::create(&archive)?;
+    let mut hasher = sha2::Sha256::new();
+    while let Some(chunk) = response.chunk().await? {
+        use std::io::Write;
+        hasher.update(&chunk);
+        file.write_all(&chunk)?;
+        progress(None, chunk.len() as u64);
+    }
+    drop(file);
+    if format!("{:x}", hasher.finalize()) != expected {
+        bail!("The {asset} download doesn't match the release's SHA-256: not installed");
+    }
+    unpack_libs(&archive, staging.path())?;
+    std::fs::remove_file(&archive)?;
+    std::fs::write(
+        staging.path().join("libs.json"),
+        serde_json::to_string_pretty(&LibsRecord { sha256: expected })?,
+    )?;
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder)?;
+    }
+    std::fs::rename(staging.keep(), &folder)?;
+    Ok(folder)
+}
+
+/// Unpacks the libraries' archive into `into`: regular files with a plain name only, so an
+/// archive can't write anywhere else.
+fn unpack_libs(archive: &Path, into: &Path) -> Result<()> {
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(archive)?));
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.into_owned();
+        let plain = path.strip_prefix(".").unwrap_or(&path).to_path_buf();
+        let name = match plain.file_name() {
+            Some(name) if Path::new(name) == plain => name.to_owned(),
+            _ => bail!(
+                "The CUDA libraries' archive holds an unexpected path: {}",
+                path.display()
+            ),
+        };
+        entry.unpack(into.join(name))?;
+    }
+    Ok(())
 }
 
 /// The release asset of the runtime for `backend` on `target`.
@@ -271,9 +409,24 @@ impl Runtime {
         }
     }
 
+    /// A command running it, with the CUDA libraries Edgee installed, if any, on its library path.
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary);
+        if let Some(libs) = installed_libs() {
+            let mut paths = vec![libs];
+            if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                command.env("LD_LIBRARY_PATH", joined);
+            }
+        }
+        command
+    }
+
     /// Its daemon command for `bundle`, with the socket folder and this edgee's setting.
     pub fn daemon(&self, dir: &Path, bundle: &Path, setting: SessionDevice) -> Command {
-        let mut command = Command::new(&self.binary);
+        let mut command = self.command();
         command
             .arg("daemon")
             .arg("--dir")
@@ -299,26 +452,45 @@ impl Runtime {
     }
 
     fn ask<T: serde::de::DeserializeOwned>(&self, args: &[&str]) -> Result<T> {
-        let output = Command::new(&self.binary)
+        let output = self
+            .command()
             .args(args)
             .output()
             .with_context(|| format!("Running {}", self.binary.display()))?;
         if !output.status.success() {
-            bail!("{}", explain(&String::from_utf8_lossy(&output.stderr)));
+            let said = String::from_utf8_lossy(&output.stderr);
+            if let Some(library) = missing_library(&said) {
+                return Err(MissingLibrary(library.to_string()).into());
+            }
+            bail!("{}", explain(&said));
         }
         serde_json::from_slice(&output.stdout)
             .with_context(|| format!("Reading what {} printed", self.binary.display()))
     }
 }
 
+/// A CUDA library the runtime needs isn't installed: `edgee reflex pull` can bring it.
+#[derive(Debug)]
+pub struct MissingLibrary(pub String);
+
+impl std::fmt::Display for MissingLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CUDA's {} isn't installed: `edgee reflex pull` downloads the CUDA libraries Reflex needs, or set {}=cpu",
+            self.0,
+            SessionDevice::VARIABLE
+        )
+    }
+}
+
+impl std::error::Error for MissingLibrary {}
+
 /// What a runtime's failure to start means, for the developer: a CUDA library that isn't
 /// installed, or the last thing it said.
 pub fn explain(output: &str) -> String {
     if let Some(library) = missing_library(output) {
-        return format!(
-            "CUDA's {library} isn't installed: install the CUDA 12 toolkit (https://developer.nvidia.com/cuda-downloads), or set {}=cpu",
-            SessionDevice::VARIABLE
-        );
+        return MissingLibrary(library.to_string()).to_string();
     }
     output
         .lines()
@@ -351,6 +523,7 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("EDGEE_REFLEX_DEVICE=cpu"), "{why}");
+        assert!(why.contains("`edgee reflex pull`"), "{why}");
         assert_eq!(
             explain("Reflex daemon: starting\nError: No NVIDIA GPU this runtime can use\n\n"),
             "Error: No NVIDIA GPU this runtime can use"
@@ -406,6 +579,36 @@ mod tests {
             )),
             "{at}"
         );
+    }
+
+    #[test]
+    fn the_libraries_archive_only_unpacks_plain_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("libs.tar.gz");
+        let build = |entries: &[(&str, &[u8])]| {
+            let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+                std::fs::File::create(&archive).unwrap(),
+                flate2::Compression::fast(),
+            ));
+            for (name, data) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, name, *data).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        };
+        build(&[("libcublas.so.12", b"lib"), ("./NOTICE", b"nvidia")]);
+        let into = dir.path().join("ok");
+        std::fs::create_dir_all(&into).unwrap();
+        unpack_libs(&archive, &into).unwrap();
+        assert!(into.join("libcublas.so.12").is_file() && into.join("NOTICE").is_file());
+        build(&[("lib/escape.so", b"x")]);
+        let into = dir.path().join("refused");
+        std::fs::create_dir_all(&into).unwrap();
+        assert!(unpack_libs(&archive, &into).is_err());
+        assert!(!into.join("escape.so").exists());
     }
 
     #[test]
