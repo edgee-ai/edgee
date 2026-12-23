@@ -561,13 +561,15 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let debug_log_headers = util::resolve_debug_log_keypair()?.map(|k| k.header_values());
     let binary = util::resolve_binary("opencode");
     let version = detect_config_version(&binary);
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
     let (provider_key, edgee_provider) = match version {
         ConfigVersion::V1 => (
             "provider",
             build_edgee_provider(
                 api_key,
                 &session_id,
-                &gateway_url,
+                reflex.base_url(),
                 &models,
                 &catalog,
                 debug_log_headers,
@@ -578,7 +580,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             build_edgee_provider_v2(
                 api_key,
                 &session_id,
-                &gateway_url,
+                reflex.base_url(),
                 &models,
                 &catalog,
                 debug_log_headers,
@@ -681,6 +683,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     super::print_session_stats(&creds, &session_id, "OpenCode").await;
 
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }

@@ -1,11 +1,12 @@
-//! The local proxy `edgee launch claude` puts between Claude Code and the Edgee gateway, and the
+//! The local proxy `edgee launch` puts between a coding agent and the Edgee gateway, and the
 //! Reflex session behind it.
 //!
 //! - [`proxy`]: passes every request on to the gateway and streams the answer back; a request
-//!   that starts a turn carries Reflex's label in `x-edgee-reflex`.
+//!   that starts a turn (Messages, Chat Completions, Responses or Gemini) carries Reflex's
+//!   label in `x-edgee-reflex`.
 //! - [`session`]: the labeller (behind [`session::Labeller`]) and the turns it labelled, served
 //!   to the Claude Code mod on a Unix socket.
-//! - [`turns`]: which requests start a turn, and their labels.
+//! - [`turns`]: which requests start a turn, in each API agents speak, and their labels.
 //! - [`daemon`]: one model for every session on the machine, served on a Unix socket, and
 //!   [`daemon::Remote`], the labeller a session asks it with.
 //! - [`model`]: a labeller, loading or loaded, labelling one message at a time.

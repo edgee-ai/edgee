@@ -439,6 +439,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             pubkey: values.pubkey,
             salt: values.salt,
         });
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
     let context = LaunchContext {
         version: CONTRACT_VERSION,
         session_id: session_id.clone(),
@@ -451,7 +453,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         org_id: creds.org_id.clone().context("No Edgee organization selected")?,
         org_slug: creds.org_slug.clone().unwrap_or_default(),
         org_name: org.as_ref().map(|o| o.name.clone()),
-        gateway_url,
+        gateway_url: reflex.base_url().to_string(),
         console_url: crate::config::console_base_url(),
         console_api_url: crate::config::console_api_base_url(),
         mcp_url: crate::config::mcp_base_url(),
@@ -522,6 +524,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     super::print_session_stats(&creds, &session_id, "Pi").await;
 
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }
