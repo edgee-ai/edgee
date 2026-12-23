@@ -135,7 +135,9 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             format!(",\"x-edgee-debug-pubkey\"=\"{}\",\"x-edgee-debug-salt\"=\"{}\"", headers.pubkey, headers.salt)
         })
         .unwrap_or_default();
-    let base_url = format!("{gateway_url}/v1");
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    let base_url = format!("{}/v1", reflex.base_url());
     let codex_bin = util::resolve_binary("codex");
     // Gateway auth is `x-edgee-api-key`; no ChatGPT login needed.
     let requires_openai_auth =
@@ -228,6 +230,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     super::print_session_stats(&creds, &session_id, "Codex").await;
 
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }

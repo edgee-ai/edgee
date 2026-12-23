@@ -293,10 +293,12 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // `KIMI_MODEL_NAME` is both the model id and the enable switch: unset, none
     // of the others are read; set with a required one missing, kimi fails fast
     // at startup rather than silently talking to Moonshot.
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
     let mut cmd = std::process::Command::new(util::resolve_binary("kimi"));
     cmd.env("KIMI_MODEL_NAME", resolve_model())
         .env("KIMI_MODEL_API_KEY", api_key)
-        .env("KIMI_MODEL_BASE_URL", &gateway_url)
+        .env("KIMI_MODEL_BASE_URL", reflex.base_url())
         .env("KIMI_MODEL_PROVIDER_TYPE", "anthropic");
 
     // Session attribution. `KIMI_CODE_CUSTOM_HEADERS` takes one `Name: Value`
@@ -376,6 +378,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // No-ops when the gateway saw no traffic for this session.
     super::print_session_stats(&creds, &session_id, "Kimi Code").await;
 
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }

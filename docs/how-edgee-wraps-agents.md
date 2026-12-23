@@ -9,6 +9,15 @@ team policies. The transports below work independently of the
 In the preview, Reflex Code classifies tasks locally. The agent’s requests still travel
 through the configured transport.
 
+When an organization runs Reflex Code on every session (an admin setting in the console), the
+launch also starts a local proxy on `127.0.0.1` between the agent and the Gateway, for as long as
+the agent runs. The agent's model base URL points at it, and it passes every request on unchanged,
+adding Reflex Code's label to the first request of each turn the developer starts. It reads the
+Messages API, Chat Completions, Responses and Gemini requests. CLI agents and relayed apps use it;
+`edgee launch omp`, `edgee launch cursor` and `edgee launch codex-desktop` do not, because they
+write a lasting config file rather than a per-launch one. When the proxy cannot start, the agent
+talks to the Gateway directly.
+
 This document answers six questions, mechanism by mechanism, with links to each vendor's own
 documentation. The [FAQ](#faq) answers them in this order:
 
@@ -180,6 +189,13 @@ Both mechanisms are documented:
 
 Edgee fills the `models` map from the gateway's `/v1/models` listing, and the per-model `cost` rates
 from the Edgee catalog, so OpenCode's own cost display stays accurate.
+
+On OpenCode 2.x, Claude models (`anthropic/…`) override the provider package with
+`@opencode/ai/providers/anthropic-compatible` ([model `package`](https://opencode.ai/docs/providers/)),
+so they call the gateway's `/v1/messages` instead of Chat Completions. Their effort levels are declared
+as `capabilities.reasoning.effort`, from which OpenCode builds its own Claude variants (adaptive
+thinking with a summarized display, plus `output_config.effort`). OpenCode 1.x keeps every model on
+Chat Completions, because it ignores per-model package overrides.
 
 OpenCode and Crush work differently from Claude Code and Codex, in a way worth being explicit about.
 With Claude Code and Codex, Edgee redirects an agent the user already runs, and their own provider

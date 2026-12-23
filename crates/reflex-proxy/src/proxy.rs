@@ -1,16 +1,18 @@
-//! The session's local proxy: `edgee launch claude` points Claude Code at it, and it
-//! passes every request on to the Edgee gateway, streaming the answer back. On the way it shows
-//! each Messages API request to Reflex ([`Session::observe`]), which labels the turns the
-//! developer starts. A request that starts a turn waits for its label, at most
+//! The session's local proxy: `edgee launch` points the agent at it, and it passes every request
+//! on to the Edgee gateway, streaming the answer back. On the way it shows each model request
+//! (Messages, Chat Completions, Responses, Gemini: [`Api`]) to Reflex ([`Session::observe`]),
+//! which labels the turns the developer starts. A request that starts a turn waits for its label, at most
 //! [`LABEL_BUDGET`], and carries it to the gateway in `x-edgee-reflex`
 //! (`tier=…;confidence=…;task=…;reaction=…;run=…`); later, or without one, it goes without.
 //! Only that one request of a turn waits: the tool loop's do not.
 //!
-//! It listens on 127.0.0.1 only. Claude Code sends the gateway's headers (the Edgee key among
+//! It listens on 127.0.0.1 only. The agent sends the gateway's headers (the Edgee key among
 //! them) itself: the proxy adds only `x-edgee-reflex`, and `x-edgee-annotate` while the
 //! developer annotates ([`Session::annotating`]), and keeps none.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
+use std::io::Read;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,7 +24,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::json;
 
 use crate::session::Session;
-use crate::turns::wait;
+use crate::turns::{wait, Api};
 use crate::{Answer, Label};
 
 /// Longest a turn's first request waits for Reflex's label before going without it.
@@ -102,9 +104,11 @@ impl Proxy {
         // the organization runs Reflex on every session.
         let annotating = self.reflex.annotating();
         let labels = self.reflex.labels();
-        let turn = (labels && parts.method == Method::POST && parts.uri.path() == "/v1/messages")
-            .then(|| self.reflex.observe(&body))
-            .flatten();
+        let api = Api::of_path(parts.uri.path()).filter(|_| labels && parts.method == Method::POST);
+        let turn = api.and_then(|api| {
+            let json = decoded(&parts.headers, &body)?;
+            self.reflex.observe(api, &json)
+        });
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let mut headers = parts.headers;
         strip(&mut headers);
@@ -206,6 +210,28 @@ fn strip(headers: &mut HeaderMap) {
 }
 
 /// An error in the Messages API's shape, so Claude Code shows it as it shows the gateway's.
+/// The request's JSON as the agent wrote it: Codex signed in with ChatGPT compresses its bodies.
+/// The gateway gets the bytes unchanged; only Reflex reads them decoded. None for an encoding
+/// this does not know, or a body that inflates past [`MAX_BODY`].
+fn decoded<'a>(headers: &HeaderMap, body: &'a Bytes) -> Option<Cow<'a, [u8]>> {
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    let reader: Box<dyn Read + '_> = match encoding.map(str::trim) {
+        None | Some("" | "identity") => return Some(Cow::Borrowed(body)),
+        Some("zstd") => Box::new(zstd::Decoder::new(&body[..]).ok()?),
+        Some("gzip" | "x-gzip") => Box::new(flate2::read::GzDecoder::new(&body[..])),
+        Some("deflate") => Box::new(flate2::read::ZlibDecoder::new(&body[..])),
+        Some(_) => return None,
+    };
+    let mut json = Vec::new();
+    reader
+        .take(MAX_BODY as u64 + 1)
+        .read_to_end(&mut json)
+        .ok()?;
+    (json.len() <= MAX_BODY).then_some(Cow::Owned(json))
+}
+
 fn error(status: StatusCode, message: &str) -> Response<Body> {
     let body = json!({"type": "error", "error": {"type": "api_error", "message": message}});
     Response::builder()
@@ -372,6 +398,104 @@ mod tests {
             {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
             {"role": "user", "content": "no, the button is wrong"}
         ]})
+    }
+
+    #[tokio::test]
+    async fn openai_and_gemini_agents_turns_are_labelled_too() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let reflex = Session::ready(crate::session::Simulated).labelling_always();
+        let address = proxy(&gateway, reflex).await;
+        let post = |path: &'static str, body: Value| {
+            let address = address.clone();
+            async move {
+                let response = reqwest::Client::new()
+                    .post(format!("{address}{path}"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 201);
+            }
+        };
+
+        post(
+            "/v1/chat/completions",
+            json!({"tools": [{"type": "function"}], "messages": [
+                {"role": "system", "content": "You are an agent."},
+                {"role": "user", "content": "fix the login page"}
+            ]}),
+        )
+        .await;
+        post(
+            "/v1/responses",
+            json!({"tools": [{"type": "function"}], "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "add tests"}]}
+            ]}),
+        )
+        .await;
+        post(
+            "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse",
+            json!({"tools": [{"functionDeclarations": []}], "contents": [
+                {"role": "user", "parts": [{"text": "rename the module"}]}
+            ]}),
+        )
+        .await;
+        // A tool's result continues the turn.
+        post(
+            "/v1/chat/completions",
+            json!({"tools": [{"type": "function"}], "messages": [
+                {"role": "user", "content": "fix the login page"},
+                {"role": "assistant", "tool_calls": [{"id": "a"}]},
+                {"role": "tool", "tool_call_id": "a", "content": "ok"}
+            ]}),
+        )
+        .await;
+
+        let seen = seen.lock().unwrap().clone();
+        for request in &seen[..3] {
+            assert!(
+                request["reflex"]
+                    .as_str()
+                    .is_some_and(|r| r.starts_with("tier=")),
+                "{request}"
+            );
+        }
+        assert_eq!(seen[3]["reflex"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_compressed_request_is_labelled_and_forwarded_as_sent() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gateway = gateway(seen.clone()).await;
+        let reflex = Session::ready(crate::session::Simulated).labelling_always();
+        let address = proxy(&gateway, reflex).await;
+        let body = json!({"input": [
+            {"type": "additional_tools", "tools": [{"type": "function"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "add tests"}]}
+        ]});
+        let compressed = zstd::encode_all(body.to_string().as_bytes(), 0).unwrap();
+        let response = reqwest::Client::new()
+            .post(format!("{address}/v1/responses"))
+            .header("content-encoding", "zstd")
+            .body(compressed.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 201);
+
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen[0]["reflex"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("tier=")),
+            "{}",
+            seen[0]
+        );
+        assert_eq!(
+            seen[0]["body"],
+            String::from_utf8_lossy(&compressed).as_ref()
+        );
     }
 
     #[tokio::test]

@@ -275,10 +275,12 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     );
     let models = util::without_app_subscription_models(models, &catalog);
     let debug_log_headers = util::resolve_debug_log_keypair()?.map(|k| k.header_values());
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
     let edgee_provider = build_edgee_provider(
         api_key,
         &session_id,
-        &gateway_url,
+        reflex.base_url(),
         &models,
         &catalog,
         debug_log_headers,
@@ -336,6 +338,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     super::print_session_stats(&creds, &session_id, "Kilo Code").await;
 
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }

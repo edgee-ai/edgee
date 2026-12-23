@@ -1,7 +1,8 @@
-//! The local proxy `edgee launch claude` runs while the developer annotates their turns
-//! ([`reflex_proxy::proxy`]): Claude Code sends its requests through it to the gateway, and the
-//! mod reaches it on a Unix socket in a new folder only this user can open, removed with it when
-//! dropped ([`reflex_proxy::session`]).
+//! The local proxy `edgee launch claude` runs while the developer annotates their turns, and
+//! every launch target runs when the organization runs Reflex on every session
+//! ([`reflex_proxy::proxy`], [`crate::commands::launch::org_reflex`]): the agent sends its
+//! requests through it to the gateway, and the Claude Code mod reaches it on a Unix socket in a
+//! new folder only this user can open, removed with it when dropped ([`reflex_proxy::session`]).
 //!
 //! It owns `x-edgee-annotate`, so `/edgee annotate off` clears the marker on the next request.
 //! It keeps request ids for the mod's answers and, with Reflex, labels turns on this machine.

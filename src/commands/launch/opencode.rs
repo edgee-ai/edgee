@@ -267,6 +267,14 @@ fn build_edgee_provider(
     provider
 }
 
+/// Runtime package for Claude models in v2. It speaks the Anthropic Messages API, so
+/// Claude reaches the gateway's `/v1/messages`: Bedrock serves that natively and starts
+/// the stream at once, while Chat Completions goes through Bedrock Converse, which sends
+/// nothing until Claude stops thinking. Long thinking there ran past the gateway's start
+/// deadline. v1 is left on Chat Completions: its per-model package override is ignored
+/// (anomalyco/opencode#31919).
+const OPENCODE_ANTHROPIC_PACKAGE: &str = "@opencode/ai/providers/anthropic-compatible";
+
 /// v2 equivalent of [`build_edgee_provider`].
 fn build_edgee_provider_v2(
     api_key: &str,
@@ -299,6 +307,10 @@ fn build_edgee_provider_v2(
         let mut models_map = serde_json::Map::new();
         for id in models {
             let mut entry = serde_json::json!({ "modelID": id, "name": id });
+            let claude = id.starts_with("anthropic/");
+            if claude {
+                entry["package"] = Value::String(OPENCODE_ANTHROPIC_PACKAGE.to_string());
+            }
             let metadata = catalog.get(id);
             if let Some(input) = metadata
                 .map(|m| m.input_modalities.as_slice())
@@ -330,15 +342,23 @@ fn build_edgee_provider_v2(
                 .map(|m| m.reasoning_efforts.as_slice())
                 .filter(|efforts| !efforts.is_empty())
             {
-                entry["variants"] = efforts
-                    .iter()
-                    .map(|effort| {
-                        serde_json::json!({
-                            "id": effort,
-                            "settings": { "reasoningEffort": effort },
+                if claude {
+                    // The Anthropic package ignores `reasoningEffort`. Declared levels let
+                    // OpenCode build its own Claude variants: adaptive thinking with a
+                    // summarized display, plus `output_config.effort`.
+                    entry["capabilities"]["reasoning"] =
+                        serde_json::json!({ "supported": true, "effort": efforts });
+                } else {
+                    entry["variants"] = efforts
+                        .iter()
+                        .map(|effort| {
+                            serde_json::json!({
+                                "id": effort,
+                                "settings": { "reasoningEffort": effort },
+                            })
                         })
-                    })
-                    .collect();
+                        .collect();
+                }
             }
             models_map.insert(id.clone(), entry);
         }
@@ -541,13 +561,15 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let debug_log_headers = util::resolve_debug_log_keypair()?.map(|k| k.header_values());
     let binary = util::resolve_binary("opencode");
     let version = detect_config_version(&binary);
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
     let (provider_key, edgee_provider) = match version {
         ConfigVersion::V1 => (
             "provider",
             build_edgee_provider(
                 api_key,
                 &session_id,
-                &gateway_url,
+                reflex.base_url(),
                 &models,
                 &catalog,
                 debug_log_headers,
@@ -558,7 +580,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             build_edgee_provider_v2(
                 api_key,
                 &session_id,
-                &gateway_url,
+                reflex.base_url(),
                 &models,
                 &catalog,
                 debug_log_headers,
@@ -661,6 +683,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
 
     super::print_session_stats(&creds, &session_id, "OpenCode").await;
 
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }
@@ -988,7 +1012,7 @@ mod tests {
 
     #[test]
     fn v2_models_declare_model_id_capabilities_limit_and_variant_array() {
-        let id = "anthropic/claude-opus-5";
+        let id = "openai/gpt-6.2-sol";
         let catalog: util::ModelCatalog = [(
             id.to_string(),
             util::ModelMetadata {
@@ -1035,6 +1059,45 @@ mod tests {
         );
         assert!(model.get("modalities").is_none());
         assert!(model.get("reasoning").is_none());
+        assert!(model.get("package").is_none(), "non-Claude models keep the provider package");
+    }
+
+    /// Claude speaks Messages, and its effort levels become OpenCode's own Claude
+    /// variants instead of `reasoningEffort`, which the Anthropic package ignores.
+    #[test]
+    fn v2_claude_uses_the_anthropic_package_and_declared_effort_levels() {
+        let id = "anthropic/claude-opus-5-5";
+        let catalog: util::ModelCatalog = [(
+            id.to_string(),
+            util::ModelMetadata {
+                input_modalities: vec!["text".to_string()],
+                reasoning_efforts: vec!["low".to_string(), "max".to_string()],
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+        let provider = build_edgee_provider_v2(
+            "key",
+            "sess",
+            "https://gw.test",
+            &[id.to_string()],
+            &catalog,
+            None,
+        );
+        let model = &provider["models"][id];
+
+        assert_eq!(model["package"], serde_json::json!(OPENCODE_ANTHROPIC_PACKAGE));
+        assert_eq!(
+            model["capabilities"],
+            serde_json::json!({
+                "tools": true,
+                "input": ["text"],
+                "output": ["text"],
+                "reasoning": { "supported": true, "effort": ["low", "max"] },
+            })
+        );
+        assert!(model.get("variants").is_none());
     }
 
     #[test]

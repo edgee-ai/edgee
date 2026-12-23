@@ -675,7 +675,7 @@ pub async fn install_for_launch(sources: Option<&crate::api::ReflexSources>) -> 
         return Ok(dir);
     }
     let what = if reflex::default_bundle().is_ok() { "updating" } else { "installing" };
-    println!(
+    eprintln!(
         "  {} your organization runs Reflex Code: {what} its model on this machine.",
         style("Reflex:").dim()
     );

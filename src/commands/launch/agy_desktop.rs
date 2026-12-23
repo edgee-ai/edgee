@@ -47,6 +47,7 @@ pub(super) async fn run_app(
     cmd: std::process::Command,
     creds: &crate::config::Profile,
     session_id: &str,
+    reflex: super::org_reflex::OrgProxy,
 ) -> Result<()> {
     if super::preview::enabled() {
         super::preview::note("Edgee MCP tools are not registered for the desktop app.");
@@ -62,6 +63,8 @@ pub(super) async fn run_app(
         status = child.wait() => status.context("Waiting for Antigravity")?,
         _ = tokio::signal::ctrl_c() => {
             child.kill().await.context("Closing Antigravity")?;
+            // `process::exit` runs no destructor: stop the Reflex proxy first.
+            drop(reflex);
             std::process::exit(130);
         }
     };
@@ -70,6 +73,7 @@ pub(super) async fn run_app(
         "Antigravity exited immediately. Quit any existing instance completely, then rerun `edgee launch agy-desktop`."
     );
     super::print_session_stats(creds, session_id, "Antigravity desktop").await;
+    drop(reflex);
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }

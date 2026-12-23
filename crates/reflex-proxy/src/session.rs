@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::model::Model;
-use crate::turns::{Pending, Prompt, RequestId, Turns};
+use crate::turns::{Api, Pending, Prompt, RequestId, Turns};
 use crate::{Ask, Label};
 
 /// The largest request body the mod's socket reads: a message, cut short anyway.
@@ -235,11 +235,11 @@ impl Session {
         self.annotating.store(on, Ordering::Relaxed);
     }
 
-    /// A Messages API request on its way to the gateway: the label of the turn it starts, if
+    /// A model request in `api` on its way to the gateway: the label of the turn it starts, if
     /// it starts one. A new turn has Reflex label its message in the background, with the
     /// exchange before it when the model reads one; a resent request shares the first one's.
-    pub fn observe(&self, body: &[u8]) -> Option<(Pending, RequestId)> {
-        let prompt = Prompt::from_request(body)?;
+    pub fn observe(&self, api: Api, body: &[u8]) -> Option<(Pending, RequestId)> {
+        let prompt = Prompt::from_api(api, body)?;
         let begun = self.turns.begin(prompt.clone());
         if let Some(sender) = begun.sender {
             let session = self.clone();
@@ -475,7 +475,7 @@ mod tests {
     }
 
     async fn labelled(session: &Session, body: &[u8]) -> Result<Label, String> {
-        let (pending, _) = session.observe(body).unwrap();
+        let (pending, _) = session.observe(Api::Messages, body).unwrap();
         wait(pending, Duration::from_secs(5)).await.unwrap()
     }
 
@@ -520,7 +520,7 @@ mod tests {
             {"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a"}]}
         ]));
-        assert!(session.observe(&tool_results).is_none());
+        assert!(session.observe(Api::Messages, &tool_results).is_none());
     }
 
     #[tokio::test]
@@ -584,7 +584,7 @@ mod tests {
                 .clone()
                 .serve_unix(tokio::net::UnixListener::bind(&socket).unwrap()),
         );
-        session.observe(&follow_up());
+        session.observe(Api::Messages, &follow_up());
         let ask = |body: &'static str| {
             let socket = socket.clone();
             async move {

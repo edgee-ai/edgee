@@ -32,6 +32,7 @@ pub mod deepseek;
 pub mod kimi;
 pub mod kilo;
 pub mod opencode;
+pub(crate) mod org_reflex;
 pub mod omp;
 pub mod pi;
 pub(crate) mod reroute;
