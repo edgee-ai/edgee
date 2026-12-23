@@ -305,7 +305,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     );
     let models = util::without_app_subscription_models(models, &catalog);
     let debug_log_headers = util::resolve_debug_log_keypair()?.map(|k| k.header_values());
-    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    // Through the local Reflex proxy when the organization runs Reflex for this launch.
     let reflex = super::org_reflex::OrgProxy::start(&creds, "crush", &gateway_url).await;
     let edgee_provider = build_edgee_provider(
         api_key,

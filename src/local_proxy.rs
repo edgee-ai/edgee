@@ -1,5 +1,5 @@
 //! The local proxy `edgee launch claude` runs while the developer annotates their turns, and
-//! every launch target runs when the organization runs Reflex on every session
+//! every launch target runs when the organization runs Reflex for the launch
 //! ([`reflex_proxy::proxy`], [`crate::commands::launch::org_reflex`]): the agent sends its
 //! requests through it to the gateway, and the Claude Code mod reaches it on a Unix socket in a
 //! new folder only this user can open, removed with it when dropped ([`reflex_proxy::session`]).
@@ -14,13 +14,13 @@ use std::path::PathBuf;
 use anyhow::Result;
 use reflex_proxy::session::Session;
 
-/// What the session's proxy is for: the developer annotates, the organization runs Reflex on
-/// every session, or both.
+/// What the session's proxy is for: the developer annotates, the organization runs Reflex for
+/// this launch (the whole org, or a squad, member or key it covers), or both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Use {
     /// The developer annotates the session's turns (`EDGEE_ANNOTATE`, `/edgee annotate on`).
     pub annotating: bool,
-    /// The organization runs Reflex on every session: its turns are labelled whatever the
+    /// The organization runs Reflex for this launch: its turns are labelled whatever the
     /// developer annotates.
     pub org_reflex: bool,
 }

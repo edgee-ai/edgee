@@ -101,7 +101,7 @@ impl Proxy {
             Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
         };
         // Off (`/edgee annotate off`), the gateway is not told, and nothing is labelled unless
-        // the organization runs Reflex on every session.
+        // the organization runs Reflex for the session.
         let annotating = self.reflex.annotating();
         let labels = self.reflex.labels();
         let api = Api::of_path(parts.uri.path()).filter(|_| labels && parts.method == Method::POST);

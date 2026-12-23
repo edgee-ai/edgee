@@ -2,17 +2,18 @@
 //! the gateway, labelling each turn the developer starts with Reflex on this machine.
 //!
 //! `edgee launch claude` starts it while the developer annotates (the Claude Code mod drives
-//! it) or the organization runs Reflex on every session. Every other target has no mod, so no
-//! annotation: it starts the proxy only when the organization runs Reflex ([`OrgProxy`]), and
-//! points the agent's model requests at it. The proxy reads the Messages API, Chat Completions,
-//! Responses and Gemini requests alike ([`reflex_proxy::turns::Api`]).
+//! it) or the organization runs Reflex for the launch. Every other target has no mod, so no
+//! annotation: it starts the proxy only when the organization runs Reflex ([`OrgProxy`]): for the
+//! whole org, or for the squads, members and coding-agent keys an admin picked, the launch naming
+//! its key. It points the agent's model requests at it. The proxy reads the Messages API, Chat
+//! Completions, Responses and Gemini requests alike ([`reflex_proxy::turns::Api`]).
 //!
 //! Best effort by construction: when the organization's setting cannot be read, Reflex is off,
 //! no model can be installed, or the proxy cannot start, the agent talks to the gateway
 //! directly, as it would without Reflex.
 
 /// Where an agent without the Claude Code mod sends its model requests: the local proxy when
-/// the organization runs Reflex on every session, else the gateway itself. Keep it until the
+/// the organization runs Reflex for this launch, else the gateway itself. Keep it until the
 /// agent exits, and drop it before `std::process::exit` (which runs no destructor) so the
 /// proxy's private folder is removed.
 pub(crate) struct OrgProxy {

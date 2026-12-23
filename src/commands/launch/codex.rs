@@ -135,7 +135,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             format!(",\"x-edgee-debug-pubkey\"=\"{}\",\"x-edgee-debug-salt\"=\"{}\"", headers.pubkey, headers.salt)
         })
         .unwrap_or_default();
-    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    // Through the local Reflex proxy when the organization runs Reflex for this launch.
     let reflex = super::org_reflex::OrgProxy::start(&creds, "codex", &gateway_url).await;
     let base_url = format!("{}/v1", reflex.base_url());
     let codex_bin = util::resolve_binary("codex");
