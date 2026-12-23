@@ -181,6 +181,13 @@ Both mechanisms are documented:
 Edgee fills the `models` map from the gateway's `/v1/models` listing, and the per-model `cost` rates
 from the Edgee catalog, so OpenCode's own cost display stays accurate.
 
+On OpenCode 2.x, Claude models (`anthropic/…`) override the provider package with
+`@opencode/ai/providers/anthropic-compatible` ([model `package`](https://opencode.ai/docs/providers/)),
+so they call the gateway's `/v1/messages` instead of Chat Completions. Their effort levels are declared
+as `capabilities.reasoning.effort`, from which OpenCode builds its own Claude variants (adaptive
+thinking with a summarized display, plus `output_config.effort`). OpenCode 1.x keeps every model on
+Chat Completions, because it ignores per-model package overrides.
+
 OpenCode and Crush work differently from Claude Code and Codex, in a way worth being explicit about.
 With Claude Code and Codex, Edgee redirects an agent the user already runs, and their own provider
 credential keeps working. With OpenCode and Crush, Edgee instead appears as an **additional provider
