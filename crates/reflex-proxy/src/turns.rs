@@ -13,7 +13,7 @@
 //! [`CLAIM_GRACE`] before the mod asked, or else the next one to start. Two turns with the same
 //! message ("continue") are then two turns, each with its own label and request id, whichever of
 //! the mod and the request comes first. Other agents have no mod: their turns are labelled, and
-//! no one claims them. Texts stay in this process's memory, for the session's recent turns, and
+//! the annotation page claims them as they start, when there is one ([`Turns::begin_as`]). Texts stay in this process's memory, for the session's recent turns, and
 //! are never logged.
 
 use std::collections::VecDeque;
@@ -352,7 +352,7 @@ pub struct Begun {
     pub request: RequestId,
 }
 
-/// What is known by now of a turn the mod claimed.
+/// What is known by now of a claimed turn.
 pub struct Snapshot {
     pub prompt: Prompt,
     /// None until Reflex has answered.
@@ -381,6 +381,11 @@ impl Turns {
     /// where its request id goes. A turn already recorded (Claude Code sent the request again)
     /// has no sender.
     pub fn begin(&self, prompt: Prompt) -> Begun {
+        self.begin_as(prompt, None)
+    }
+
+    /// [`Turns::begin`], a new turn being claimed as `turn_id` from the start.
+    pub fn begin_as(&self, prompt: Prompt, turn_id: Option<String>) -> Begun {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries
             .iter()
@@ -400,7 +405,7 @@ impl Turns {
             prompt,
             label: label.clone(),
             begun: Instant::now(),
-            claimed: None,
+            claimed: turn_id,
             request: request.clone(),
         });
         while entries.len() > KEPT {
@@ -463,7 +468,7 @@ impl Turns {
         request.wait(within).await
     }
 
-    /// The turn the mod claimed as `turn_id`, as it stands.
+    /// The turn claimed as `turn_id`, as it stands.
     pub fn claimed(&self, turn_id: &str) -> Option<Snapshot> {
         let entries = self.entries.lock().unwrap();
         let entry = entries

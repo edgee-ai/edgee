@@ -128,7 +128,7 @@ function drawNext(turn) {
 
 function drawEmpty() {
   const [title, text] = state.annotating
-    ? ["No turns yet", "Send a message in Claude Code. It appears here with what Reflex makes of it."]
+    ? ["No turns yet", `Send a message in ${state.agent}. It appears here with what Reflex makes of it.`]
     : ["Annotation is off", "Run /edgee annotate on in Claude Code to label your next turns."];
   return [el("div", { class: "empty" }, reflexIcon(), el("h2", {}, title), el("p", {}, text))];
 }
@@ -149,7 +149,7 @@ function drawTurn(turn) {
 
 function drawStatus() {
   const [is, text] = !connected
-    ? ["ended", "Disconnected. The Claude Code session may have ended."]
+    ? ["ended", `Disconnected. The ${state?.agent ?? "agent"} session may have ended.`]
     : state?.annotating === false
       ? ["off", "Annotation is off"]
       : ["live", "Following your session"];

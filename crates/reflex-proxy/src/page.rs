@@ -7,13 +7,18 @@
 //! and whether the page is in view, in which case the band stays quiet. A turn's message and
 //! Reflex's label come from [`Turns`].
 //!
+//! Agents other than Claude Code have no mod ([`Page::without_mod`]): the page lists the turns
+//! the proxy sees start ([`Page::started`]), under the time it saw them. The reply to a turn is
+//! known once the next message carries it.
+//!
 //! An answer given here is saved like the mod's, through the Edgee API's `annotateTurn` and
-//! under the turn start the mod saw, so both write the same row. Only labels are sent.
+//! with a mod under the turn start it saw, so both write the same row. Only labels are sent.
 //!
 //! The page shows the developer's messages, so it answers only requests that carry its token and
 //! name this address as their host (another site cannot reach it by pointing its own name here).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -24,8 +29,10 @@ use hyper::http::request::Parts;
 use hyper::{Method, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
-use crate::turns::{Snapshot, Turns};
+use crate::turns::{Prompt, Snapshot, Turns};
 use crate::{Answer, Label};
 
 /// Paths the proxy answers itself and never passes on to the gateway.
@@ -34,7 +41,7 @@ pub const PREFIX: &str = "/_edgee/";
 /// The largest request the page sends: one answer.
 pub const MAX_BODY: usize = 16 << 10;
 
-/// How many turns the page lists: as many as the mod keeps.
+/// How many turns the page lists: as many as Claude Code's mod keeps.
 const KEPT: usize = 50;
 
 /// The longest text shown of a message or a reply.
@@ -147,8 +154,22 @@ struct Turn {
     unheard: BTreeSet<String>,
 }
 
+/// What an agent without a mod needs of the page.
+struct Unmodded {
+    /// How many turns were given an id.
+    begun: AtomicUsize,
+    /// Told the page's address when the first turn starts.
+    on_first_turn: Mutex<Option<OnFirstTurn>>,
+}
+
+type OnFirstTurn = Box<dyn FnOnce(String) + Send>;
+
 pub struct Page {
     token: String,
+    /// The agent's name, as the page writes it.
+    agent: String,
+    /// None when Claude Code's mod tells the turns.
+    unmodded: Option<Unmodded>,
     /// The proxy's own address, `http://127.0.0.1:<port>`.
     origin: String,
     api: Api,
@@ -162,12 +183,89 @@ impl Page {
     pub fn new(origin: &str, token: String, api: Api) -> Result<Self> {
         Ok(Self {
             token,
+            agent: "Claude Code".to_string(),
+            unmodded: None,
             origin: origin.trim_end_matches('/').to_string(),
             api,
             client: reqwest::Client::builder().timeout(SAVE_TIMEOUT).build()?,
             turns: Mutex::default(),
             in_view: Mutex::default(),
         })
+    }
+
+    /// The same page for `agent`, which has no mod: it lists the turns the proxy sees start.
+    /// `on_first_turn` hears its address when the first one does.
+    pub fn without_mod(
+        self,
+        agent: &str,
+        on_first_turn: impl FnOnce(String) + Send + 'static,
+    ) -> Self {
+        Self {
+            agent: agent.to_string(),
+            unmodded: Some(Unmodded {
+                begun: AtomicUsize::new(0),
+                on_first_turn: Mutex::new(Some(Box::new(on_first_turn))),
+            }),
+            ..self
+        }
+    }
+
+    /// The id of a turn about to start; None when the mod gives them.
+    pub(crate) fn next_turn(&self) -> Option<String> {
+        let begun = self
+            .unmodded
+            .as_ref()?
+            .begun
+            .fetch_add(1, Ordering::Relaxed);
+        Some(format!("turn-{begun}"))
+    }
+
+    /// Lists the turn `prompt` just started as `turn_id`, and gives the turn it follows the
+    /// reply it carries.
+    pub(crate) fn started(&self, turn_id: String, prompt: &Prompt, observed: &Turns) {
+        let now = OffsetDateTime::now_utc();
+        // The API keeps milliseconds.
+        let started_at = now
+            .replace_millisecond(now.millisecond())
+            .ok()
+            .and_then(|at| at.format(&Rfc3339).ok());
+        let Some(started_at) = started_at else {
+            return;
+        };
+        let mut turns = self.turns.lock().unwrap();
+        if let (Some(previous), Some(reply)) = (&prompt.previous, &prompt.reply) {
+            let followed = turns.iter_mut().rev().find(|t| {
+                observed
+                    .claimed(&t.seen.turn_id)
+                    .is_some_and(|s| s.prompt.text == *previous)
+            });
+            if let Some(turn) = followed {
+                turn.reply = Some(cut(reply));
+            }
+        }
+        turns.push(Turn {
+            seen: SyncedTurn {
+                turn_id,
+                started_at,
+                // The proxy cannot tell when a turn ends: none is shown as in progress.
+                ended: true,
+                aborted: false,
+                follows: prompt.previous.is_some(),
+                answers: BTreeMap::new(),
+            },
+            reply: None,
+            unheard: BTreeSet::new(),
+        });
+        let extra = turns.len().saturating_sub(KEPT);
+        turns.drain(..extra);
+        drop(turns);
+        let first = self
+            .unmodded
+            .as_ref()
+            .and_then(|u| u.on_first_turn.lock().unwrap().take());
+        if let Some(first) = first {
+            first(self.url());
+        }
     }
 
     pub fn url(&self) -> String {
@@ -320,7 +418,7 @@ impl Page {
                 })
             })
             .collect();
-        json!({"annotating": annotating, "turns": turns})
+        json!({"agent": self.agent, "annotating": annotating, "turns": turns})
     }
 
     /// Saves an answer, then keeps it for the page and the mod.
@@ -707,5 +805,82 @@ mod tests {
         let heard = sync(&session, json!({}));
         assert_eq!(heard["inView"], true);
         assert_eq!(heard["url"], url);
+    }
+
+    #[tokio::test]
+    async fn without_a_mod_lists_the_turns_the_proxy_sees() {
+        let (gateway, _) = server(json!({})).await;
+        let (api, saved) = server(confirmed()).await;
+        let session = Session::ready(Simulated);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let api = Api {
+            url: api,
+            headers: HashMap::new(),
+            session_id: "sess-1".into(),
+        };
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let kept = opened.clone();
+        let page = Page::new(&origin, "secret".into(), api)
+            .unwrap()
+            .without_mod("Codex", move |url| kept.lock().unwrap().push(url));
+        let url = session.open_page(page);
+        tokio::spawn(Proxy::new(&gateway, session).unwrap().serve(listener));
+        let send = |input: Value, subagent: bool| {
+            let mut request = reqwest::Client::new()
+                .post(format!("{origin}/v1/responses"))
+                .json(&json!({"tools": [{"type": "function"}], "input": input}));
+            if subagent {
+                request = request.header("x-openai-subagent", "collab_spawn");
+            }
+            async move { request.send().await.unwrap() }
+        };
+        let said =
+            |role: &str, text: &str| json!({"type": "message", "role": role, "content": text});
+
+        assert_eq!(state(&url).await["agent"], "Codex");
+        assert!(opened.lock().unwrap().is_empty());
+        let first = json!([said("user", "fix the login bug")]);
+        send(first.clone(), false).await;
+        send(first, false).await; // sent again: the same turn
+        send(json!([said("user", "explore the repository")]), true).await;
+        send(
+            json!([
+                said("user", "fix the login bug"),
+                said("assistant", "Fixed."),
+                said("user", "thanks")
+            ]),
+            false,
+        )
+        .await;
+        assert_eq!(
+            opened.lock().unwrap().as_slice(),
+            std::slice::from_ref(&url)
+        );
+
+        let shown = state(&url).await;
+        let turns = shown["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2, "{shown}");
+        assert_eq!(turns[0]["message"], "fix the login bug");
+        assert_eq!(turns[0]["reply"], "Fixed.");
+        assert_eq!(turns[0]["follows"], false);
+        assert_eq!(turns[1]["message"], "thanks");
+        assert_eq!(turns[1]["follows"], true);
+        assert_eq!(turns[1]["suggested"]["reaction"], "approval");
+
+        let answered = reqwest::Client::new()
+            .post(format!("{url}/answer"))
+            .json(&json!({"turnId": turns[1]["id"], "field": "reaction", "value": "approval"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answered.status(), 200);
+        let after: Value = answered.json().await.unwrap();
+        assert_eq!(after["turns"][1]["answers"]["reaction"], "approval");
+        let saved = saved.lock().unwrap();
+        let args = &saved[0].1["params"]["arguments"];
+        assert_eq!(args["turnStartedAt"], turns[1]["startedAt"]);
+        assert_eq!(args["requestId"], "req-1");
+        assert_eq!(args["reaction"], "approval");
     }
 }

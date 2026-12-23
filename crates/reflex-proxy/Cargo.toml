@@ -19,6 +19,7 @@ hyper-util = { version = "0.1.20", features = ["tokio"] }
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
+time = { version = "0.3.47", features = ["formatting"] }
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 zstd = "0.13.3"
 

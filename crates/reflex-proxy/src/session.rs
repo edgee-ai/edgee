@@ -271,10 +271,16 @@ impl Session {
     /// A model request in `api` on its way to the gateway: the label of the turn it starts, if
     /// it starts one. A new turn has Reflex label its message in the background, with the
     /// exchange before it when the model reads one; a resent request shares the first one's.
-    pub fn observe(&self, api: Api, body: &[u8]) -> Option<(Pending, RequestId)> {
+    /// Without a mod, the annotation page lists the turn, unless a `subagent` started it.
+    pub fn observe(&self, api: Api, body: &[u8], subagent: bool) -> Option<(Pending, RequestId)> {
         let prompt = Prompt::from_api(api, body)?;
-        let begun = self.turns.begin(prompt.clone());
+        let page = self.page.get().filter(|_| !subagent);
+        let turn_id = page.and_then(Page::next_turn);
+        let begun = self.turns.begin_as(prompt.clone(), turn_id.clone());
         if let Some(sender) = begun.sender {
+            if let (Some(page), Some(turn_id)) = (page, turn_id) {
+                page.started(turn_id, &prompt, &self.turns);
+            }
             let session = self.clone();
             tokio::task::spawn_blocking(move || {
                 let labelled = session.label(&prompt).map_err(|e| format!("{e:#}"));
@@ -520,7 +526,7 @@ mod tests {
     }
 
     async fn labelled(session: &Session, body: &[u8]) -> Result<Label, String> {
-        let (pending, _) = session.observe(Api::Messages, body).unwrap();
+        let (pending, _) = session.observe(Api::Messages, body, false).unwrap();
         wait(pending, Duration::from_secs(5)).await.unwrap()
     }
 
@@ -565,7 +571,9 @@ mod tests {
             {"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a"}]}
         ]));
-        assert!(session.observe(Api::Messages, &tool_results).is_none());
+        assert!(session
+            .observe(Api::Messages, &tool_results, false)
+            .is_none());
     }
 
     #[tokio::test]
@@ -629,7 +637,7 @@ mod tests {
                 .clone()
                 .serve_unix(tokio::net::UnixListener::bind(&socket).unwrap()),
         );
-        session.observe(Api::Messages, &follow_up());
+        session.observe(Api::Messages, &follow_up(), false);
         let ask = |body: &'static str| {
             let socket = socket.clone();
             async move {
