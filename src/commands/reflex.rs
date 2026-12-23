@@ -25,14 +25,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use candle_core::{DType, Device};
 use console::style;
 use indicatif::{DecimalBytes, ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::ApiClient;
-use crate::reflex::{self, Bundle};
+use crate::reflex::reference::{self, Evaluation, Reference, Sample};
+use crate::reflex::{self, Bundle, DType, Device};
 
 #[derive(Debug, clap::Parser)]
 pub struct Options {
@@ -48,17 +48,21 @@ enum Action {
         /// A bundle folder, the URL of one, or hf://owner/repo[@revision]
         /// (default: the model Edgee names for this edgee)
         source: Option<String>,
-        /// Download it even if this exact model is already installed
+        /// Download it even if this exact model is already installed (and the GPU runtime too)
         #[arg(long)]
         force: bool,
+        /// Don't install the runtime for this machine's NVIDIA GPU
+        #[arg(long)]
+        no_runtime: bool,
     },
     /// Show the installed Reflex models, which one sessions use, where it runs, and whether
     /// Edgee names another
     Status,
-    /// Remove an installed Reflex model
+    /// Remove an installed Reflex model, or the GPU runtime with its CUDA libraries
     Rm {
         /// The model: reflex-lite (when one version of it is installed), reflex-lite@0.2.1, or
-        /// the run name `edgee reflex status` shows for a model without a version
+        /// the run name `edgee reflex status` shows for a model without a version; `runtime`
+        /// for the GPU runtime
         model: String,
     },
     /// Test the model on this machine's GPU and CPU: whether it answers correctly on each, how
@@ -83,11 +87,17 @@ enum Action {
 
 pub async fn run(opts: Options) -> Result<()> {
     match opts.action {
-        Action::Pull { source, force } => {
+        Action::Pull { source, force, no_runtime } => {
             let pulled = match source {
                 Some(source) => pull(&source, &reflex::models_dir(), force).await?,
                 None => pull(&edgee_source().await?, &reflex::models_dir(), force).await?,
             };
+            #[cfg(unix)]
+            if !no_runtime {
+                pull_runtime(force).await;
+            }
+            #[cfg(not(unix))]
+            let _ = no_runtime;
             match pulled {
                 Pulled::Installed(dest) => quick_test(&dest),
                 Pulled::AlreadyThere(dir) => {
@@ -102,6 +112,8 @@ pub async fn run(opts: Options) -> Result<()> {
             }
         }
         Action::Status => status().await,
+        #[cfg(unix)]
+        Action::Rm { model } if model == "runtime" => remove_runtimes(),
         Action::Rm { model } => remove(&reflex::models_dir(), &model),
         Action::Check { details, model } => check(model, details),
         #[cfg(unix)]
@@ -118,155 +130,81 @@ pub async fn run(opts: Options) -> Result<()> {
     }
 }
 
-#[derive(Deserialize)]
-struct Reference {
-    samples: Vec<Sample>,
-    /// Made-up exchanges, for the questions that read one (bundles since reflex-lite 0.2.1).
-    #[serde(default)]
-    exchanges: Vec<Sample>,
-}
-
-#[derive(Deserialize)]
-struct Sample {
-    text: String,
-    #[serde(default)]
-    previous: Option<String>,
-    #[serde(default)]
-    reply: Option<String>,
-    input_ids: Vec<u32>,
-    position_ids: Vec<u32>,
-    readouts: Vec<u32>,
-    groups: Vec<usize>,
-    float32_cpu: Vec<Vec<f32>>,
-}
-
 /// How a model ran on one device: whether it answers as the exported model does, and how fast.
 struct Trial {
-    device: Device,
+    /// The device as messages call it: `CPU`, `GPU (Metal)`, `GPU (CUDA)`.
+    name: String,
+    cpu: bool,
     dtype: DType,
-    /// The reference messages tried, and what came of them; Err when it could not run at all.
+    /// What came of the reference messages; Err when it could not run at all.
     outcome: Result<Evaluation>,
 }
 
-struct Evaluation {
-    samples: usize,
-    mismatched: usize,
-    worst: f32,
-    picks: usize,
-    total_picks: usize,
-    tolerance: f32,
-    /// The messages' (tokens, ms), exchanges left out.
-    timings: Vec<(usize, f64)>,
-}
-
-impl Evaluation {
-    /// Laid out as trained, and within the precision's error of the exported answers (any pick
-    /// that differs then is a near tie).
-    fn correct(&self) -> bool {
-        self.mismatched == 0 && self.worst <= self.tolerance
-    }
-
-    /// The median message under 1,000 tokens: (tokens, seconds).
-    fn typical(&self) -> Option<(usize, f64)> {
-        let mut short: Vec<(usize, f64)> = self.timings.iter().copied().filter(|(n, _)| *n < 1000).collect();
-        short.sort_by(|a, b| a.1.total_cmp(&b.1));
-        short.get(short.len() / 2).map(|&(n, ms)| (n, ms / 1000.0))
-    }
-
-    /// The longest message, if one is over 1,000 tokens: (tokens, seconds).
-    fn long(&self) -> Option<(usize, f64)> {
-        self.timings
-            .iter()
-            .filter(|(n, _)| *n >= 1000)
-            .max_by_key(|(n, _)| *n)
-            .map(|&(n, ms)| (n, ms / 1000.0))
-    }
-}
-
-fn read_reference(dir: &Path) -> Result<Reference> {
-    serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).context("Reading reference.json")?)
-        .context("Reading reference.json")
-}
-
-/// The reference messages, each with whether it is an exchange.
-fn reference_samples(reference: &Reference) -> Vec<(bool, &Sample)> {
-    let messages = reference.samples.iter().map(|s| (false, s));
-    messages.chain(reference.exchanges.iter().map(|s| (true, s))).collect()
-}
-
 /// Loads the bundle on `device` in `dtype` and answers `samples`, under a spinner.
-fn trial(place: &'static str, dir: &Path, device: Device, dtype: DType, samples: &[(bool, &Sample)], details: bool) -> Trial {
+fn trial(dir: &Path, device: Device, dtype: DType, samples: &[(bool, &Sample)], details: bool) -> Trial {
+    let name = reflex::device_name(&device);
     let spinner = ProgressBar::new_spinner();
     spinner.set_style(ProgressStyle::with_template("  {spinner:.141} {msg}").expect("a valid template"));
-    spinner.set_message(format!("Testing on the {place}…"));
+    spinner.set_message(format!("Testing on the {name}…"));
     spinner.enable_steady_tick(std::time::Duration::from_millis(100));
-    let outcome = Bundle::load(dir, &device, dtype)
-        .and_then(|bundle| evaluate(&bundle, samples, dtype, details.then_some(&spinner)));
+    let outcome = Bundle::load(dir, &device, dtype).and_then(|bundle| reference::evaluate(&bundle, samples, dtype));
     spinner.finish_and_clear();
-    Trial { device, dtype, outcome }
+    if details {
+        if let Ok(e) = &outcome {
+            print_details(e);
+        }
+    }
+    Trial { name: name.to_string(), cpu: device.is_cpu(), dtype, outcome }
 }
 
-/// Answers each sample and compares with the exported model: the layout exactly, the
-/// probabilities to the precision's error. With `details`, a line per sample.
-fn evaluate(bundle: &Bundle, samples: &[(bool, &Sample)], dtype: DType, details: Option<&ProgressBar>) -> Result<Evaluation> {
-    let mut e = Evaluation {
-        samples: samples.len(),
-        mismatched: 0,
-        worst: 0.0,
-        picks: 0,
-        total_picks: 0,
-        // Float32 matches the exporter to rounding; 16 bits round every layer.
-        tolerance: if dtype == DType::F32 { 1e-3 } else { 5e-2 },
-        timings: Vec::new(),
+/// Has the GPU runtime answer the reference messages on its GPU, under a spinner. A runtime that
+/// answers right has its last failure forgotten: sessions start it again.
+#[cfg(unix)]
+fn runtime_trial(runtime: &reflex::runtime::Runtime, dir: &Path, details: bool) -> Trial {
+    let spinner = ProgressBar::new_spinner();
+    spinner.set_style(ProgressStyle::with_template("  {spinner:.141} {msg}").expect("a valid template"));
+    spinner.set_message(format!("Testing the {} runtime on its GPU…", runtime.backend));
+    spinner.enable_steady_tick(std::time::Duration::from_millis(100));
+    let fallback = format!("GPU ({} runtime)", runtime.backend);
+    let (name, outcome) = match runtime.check(dir) {
+        Ok(report) => {
+            let name = if report.device.is_empty() { fallback } else { report.device };
+            let outcome = match (report.evaluation, report.error) {
+                (Some(evaluation), _) => Ok(evaluation),
+                (None, Some(error)) => Err(anyhow::anyhow!(error)),
+                (None, None) => Err(anyhow::anyhow!("the runtime gave no result")),
+            };
+            (name, outcome)
+        }
+        Err(error) => (fallback, Err(error)),
     };
-    let mut lines = Vec::new();
-    for (is_exchange, sample) in samples {
-        let encoded = if *is_exchange {
-            bundle.encode_exchange(sample.previous.as_deref(), sample.reply.as_deref(), &sample.text)?
-        } else {
-            bundle.encode(&sample.text)?
-        };
-        let same_layout = encoded.input_ids == sample.input_ids
-            && encoded.position_ids == sample.position_ids
-            && encoded.readouts == sample.readouts
-            && encoded.groups == sample.groups;
-        if !same_layout {
-            e.mismatched += 1;
+    spinner.finish_and_clear();
+    if let Ok(e) = &outcome {
+        if e.correct() {
+            runtime.clear_failure();
         }
-        let started = Instant::now();
-        let p = bundle.probabilities(&encoded)?;
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        if !is_exchange {
-            e.timings.push((encoded.len(), ms));
+        if details {
+            print_details(e);
         }
-        let gap = max_diff(&p, &sample.float32_cpu);
-        e.worst = e.worst.max(gap);
-        let same = p
-            .iter()
-            .zip(&sample.float32_cpu)
-            .filter(|(mine, theirs)| argmax(mine) == argmax(theirs))
-            .count();
-        e.picks += same;
-        e.total_picks += p.len();
-        lines.push(format!(
+    }
+    Trial { name, cpu: false, dtype: DType::F16, outcome }
+}
+
+/// A line per reference message: its size, whether it is laid out as trained, how far its
+/// answers are from the exported model's, its top answers, and its time.
+fn print_details(e: &Evaluation) {
+    println!("      {:>6}  {:>9}  {:>10}  {:>6}  {:>7}", "tokens", "layout", "gap", "picks", "ms");
+    for r in &e.results {
+        println!(
             "      {:>6}  {:>9}  {:>10.6}  {:>6}  {:>7.0}{}",
-            encoded.len(),
-            if same_layout { "same" } else { "DIFFERENT" },
-            gap,
-            format!("{same}/{}", p.len()),
-            ms,
-            if *is_exchange { "  exchange" } else { "" }
-        ));
+            r.tokens,
+            if r.same_layout { "same" } else { "DIFFERENT" },
+            r.gap,
+            format!("{}/{}", r.same_picks, r.picks),
+            r.ms,
+            if r.exchange { "  exchange" } else { "" }
+        );
     }
-    if let Some(spinner) = details {
-        spinner.suspend(|| {
-            println!("      {:>6}  {:>9}  {:>10}  {:>6}  {:>7}", "tokens", "layout", "gap", "picks", "ms");
-            for line in &lines {
-                println!("{line}");
-            }
-        });
-    }
-    Ok(e)
 }
 
 /// Tests the model on this machine's GPU (as sessions run it, in float16) and CPU (in float32,
@@ -277,38 +215,36 @@ fn check(model: Option<PathBuf>, details: bool) -> Result<()> {
         None => reflex::default_bundle()?,
     };
     let manifest = reflex::Manifest::read(&dir)?;
-    let reference = read_reference(&dir)?;
-    let all = reference_samples(&reference);
-    // Three messages and an exchange: enough to see the CPU is right and how fast it is.
-    let few: Vec<(bool, &Sample)> = all
-        .iter()
-        .filter(|(exchange, _)| !exchange)
-        .take(3)
-        .chain(all.iter().filter(|(exchange, _)| *exchange).take(1))
-        .copied()
-        .collect();
+    let reference = Reference::read(&dir)?;
+    let (all, few) = (reference.all(), reference.few());
     println!("  Checking {} on this machine\n", style(model_name(&manifest)).bold());
 
     let session = reflex::SessionDevice::from_env()?;
     let mut trials = Vec::new();
     if let Some(gpu) = reflex::gpu() {
         if details {
-            println!("  GPU (Metal), float16");
+            println!("  {}, float16", reflex::device_name(&gpu));
         }
-        trials.push(trial("GPU", &dir, gpu, DType::F16, &all, details));
+        trials.push(trial(&dir, gpu, DType::F16, &all, details));
+    }
+    #[cfg(unix)]
+    if let Some(runtime) = reflex::runtime::find() {
+        if details {
+            println!("  The {} runtime, float16", runtime.backend);
+        }
+        trials.push(runtime_trial(&runtime, &dir, details));
     }
     if details {
         println!("  CPU, float32");
     }
-    trials.push(trial("CPU", &dir, Device::Cpu, DType::F32, &few, details));
+    trials.push(trial(&dir, Device::Cpu, DType::F32, &few, details));
     if details {
         println!("      gap: the largest difference from the exported model's float32 answers.\n");
     }
 
     let (ok, bad) = (style("✓").green(), style("✗").red());
     for trial in &trials {
-        let name = if trial.device.is_cpu() { "CPU" } else { "GPU (Metal)" };
-        println!("  {} · {}", style(name).bold(), style(dtype_name(trial.dtype)).dim());
+        println!("  {} · {}", style(&trial.name).bold(), style(dtype_name(trial.dtype)).dim());
         match &trial.outcome {
             Err(error) => println!("    {bad} Could not run: {error:#}"),
             Ok(e) => {
@@ -339,8 +275,10 @@ fn check(model: Option<PathBuf>, details: bool) -> Result<()> {
         }
     }
 
-    let gpu = trials.iter().find(|t| !t.device.is_cpu());
-    let cpu = trials.iter().find(|t| t.device.is_cpu()).expect("the CPU is always tried");
+    // The GPU that answers right, when one does: the Mac's own, or a GPU runtime's.
+    let right = |t: &&Trial| matches!(&t.outcome, Ok(e) if e.correct());
+    let gpu = trials.iter().filter(|t| !t.cpu).find(right).or_else(|| trials.iter().find(|t| !t.cpu));
+    let cpu = trials.iter().find(|t| t.cpu).expect("the CPU is always tried");
     let (advice, works) = recommend(gpu, cpu, session);
     println!("\n  {} {advice}", style("Recommendation:").bold());
     if !details {
@@ -392,9 +330,163 @@ fn recommend(gpu: Option<&Trial>, cpu: &Trial, session: reflex::SessionDevice) -
     }
 }
 
+/// The runtime for this machine's NVIDIA GPU, if it has one: downloaded from this edgee's
+/// release (unless already installed and `force` is off), checked against its SHA-256, then
+/// asked whether it can use the GPU. A runtime that can't (CUDA's libraries missing, most
+/// often) stays installed, noted as failed with what to do, and sessions use the CPU: the model
+/// itself is installed either way.
+#[cfg(unix)]
+async fn pull_runtime(force: bool) {
+    use reflex::runtime;
+    let Some(wanted) = runtime::wanted() else { return };
+    let (ok, bad) = (style("✓").green(), style("✗").red());
+    let existing = runtime::installed_for(wanted.backend);
+    let had_one = existing.is_some();
+    let runtime = match existing.filter(|_| !force) {
+        Some(runtime) => runtime,
+        None => {
+            let bar = ProgressBar::new(0);
+            bar.set_style(
+                ProgressStyle::with_template("  {spinner:.141} Downloading the CUDA runtime  {bytes}/{total_bytes}")
+                    .expect("a valid template"),
+            );
+            bar.enable_steady_tick(std::time::Duration::from_millis(100));
+            let dir = match runtime::dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    println!("  {bad} The GPU runtime wasn't installed: {e:#}");
+                    return;
+                }
+            };
+            let installed = runtime::install(&dir, &wanted, |total, chunk| {
+                if let Some(total) = total {
+                    bar.set_length(total);
+                }
+                bar.inc(chunk);
+            })
+            .await;
+            let size = bar.position();
+            bar.finish_and_clear();
+            match installed {
+                Ok(runtime) => {
+                    println!(
+                        "  {ok} Downloaded the runtime for {} ({}), checked against its SHA-256",
+                        wanted.gpu,
+                        DecimalBytes(size)
+                    );
+                    runtime
+                }
+                Err(e) => {
+                    let then = if had_one { "The one installed before stays" } else { "Sessions use the CPU" };
+                    println!("  {bad} The GPU runtime wasn't installed: {e:#}. {then}.");
+                    return;
+                }
+            }
+        }
+    };
+    let mut probed = runtime.probe();
+    if let Some(missing) = probed.as_ref().err().and_then(|e| e.downcast_ref::<runtime::MissingLibrary>()) {
+        let library = missing.0.clone();
+        if pull_cuda_libraries(&wanted, &library).await {
+            probed = runtime.probe();
+        }
+    }
+    match probed {
+        Ok(probe) if probe.ok => {
+            runtime.clear_failure();
+            println!("  {ok} The CUDA runtime runs on this machine's GPU");
+        }
+        Ok(probe) => {
+            let why = probe.error.unwrap_or_else(|| "it found no GPU to use".into());
+            runtime.mark_failed(&why);
+            println!("  {bad} The CUDA runtime can't use the GPU yet: {why}. Sessions use the CPU until `edgee reflex check` sees it work.");
+        }
+        Err(e) => {
+            let why = format!("{e:#}");
+            runtime.mark_failed(&why);
+            println!("  {bad} The CUDA runtime can't run here yet: {why}. Sessions use the CPU until `edgee reflex check` sees it work.");
+        }
+    }
+}
+
+/// NVIDIA's CUDA libraries for the runtime, on a machine whose driver came without them
+/// (`library` is the one it missed): offered with their size when there's someone to ask,
+/// downloaded into Edgee's folder, checked against the release's SHA-256. True once installed.
+#[cfg(unix)]
+async fn pull_cuda_libraries(wanted: &reflex::runtime::Wanted, library: &str) -> bool {
+    use std::io::IsTerminal;
+
+    use reflex::runtime;
+    let (ok, bad) = (style("✓").green(), style("✗").red());
+    let size = runtime::libs_size(wanted.target)
+        .await
+        .map(|bytes| format!(", {}", DecimalBytes(bytes)))
+        .unwrap_or_default();
+    println!("  The CUDA runtime needs NVIDIA's CUDA libraries, which aren't installed ({library} is missing).");
+    if std::io::stdin().is_terminal() {
+        let question = format!("Download them into Edgee's folder{size}? No admin rights needed, nothing else changes");
+        let yes = dialoguer::Confirm::new().with_prompt(format!("  {question}")).default(true).interact().unwrap_or(false);
+        if !yes {
+            println!("    {}", style("Install the CUDA 12 toolkit instead, then run `edgee reflex check`").dim());
+            return false;
+        }
+    }
+    let dir = match runtime::dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            println!("  {bad} The CUDA libraries weren't installed: {e:#}");
+            return false;
+        }
+    };
+    let bar = ProgressBar::new(0);
+    bar.set_style(
+        ProgressStyle::with_template("  {spinner:.141} Downloading NVIDIA's CUDA libraries  {bytes}/{total_bytes}")
+            .expect("a valid template"),
+    );
+    bar.enable_steady_tick(std::time::Duration::from_millis(100));
+    let installed = runtime::install_libs(&dir, wanted.target, |total, chunk| {
+        if let Some(total) = total {
+            bar.set_length(total);
+        }
+        bar.inc(chunk);
+    })
+    .await;
+    let downloaded = bar.position();
+    bar.finish_and_clear();
+    match installed {
+        Ok(folder) => {
+            let how = if downloaded > 0 {
+                format!("downloaded ({}), checked against their SHA-256", DecimalBytes(downloaded))
+            } else {
+                "already up to date".to_string()
+            };
+            println!("  {ok} NVIDIA's CUDA libraries {how}, in {}", style(folder.display()).dim());
+            true
+        }
+        Err(e) => {
+            println!("  {bad} The CUDA libraries weren't installed: {e:#}");
+            false
+        }
+    }
+}
+
 /// After an install: the model on the device sessions use, on three reference messages, in a
 /// few seconds, so a broken download or an unsuited machine shows at once.
 fn quick_test(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(runtime) = gpu_runtime() {
+        if let Ok(report) = runtime.check(dir) {
+            if let Some(e) = report.evaluation.filter(|e| e.correct()) {
+                let speed = e
+                    .typical()
+                    .map(|(_, s)| format!(": about {s:.2} s per message on its {}", report.device))
+                    .unwrap_or_default();
+                println!("  {} Works on this machine{speed}", style("✓").green());
+                print_session_setup();
+                return Ok(());
+            }
+        }
+    }
     let (device, dtype) = reflex::SessionDevice::from_env()?
         .resolve()
         .ok()
@@ -404,10 +496,9 @@ fn quick_test(dir: &Path) -> Result<()> {
             let dtype = reflex::session_dtype(&device);
             (device, dtype)
         });
-    let reference = read_reference(dir)?;
-    let samples: Vec<(bool, &Sample)> = reference.samples.iter().take(3).map(|s| (false, s)).collect();
+    let reference = Reference::read(dir)?;
     let place = if device.is_cpu() { "CPU" } else { "GPU" };
-    let trial = trial(place, dir, device, dtype, &samples, false);
+    let trial = trial(dir, device, dtype, &reference.first(3), false);
     match &trial.outcome {
         Ok(e) if e.correct() => {
             let speed = e
@@ -415,12 +506,7 @@ fn quick_test(dir: &Path) -> Result<()> {
                 .map(|(_, s)| format!(": about {s:.2} s per message on its {place}"))
                 .unwrap_or_default();
             println!("  {} Works on this machine{speed}", style("✓").green());
-            println!("  {} {}", style("✓").green(), session_setup());
-            println!(
-                "    {}",
-                style("Change it with EDGEE_REFLEX_DEVICE=gpu, cpu or off · `edgee reflex check` compares the GPU and the CPU").dim()
-            );
-            println!("\n  Next: `EDGEE_ANNOTATE=1 edgee launch claude` uses it.");
+            print_session_setup();
             Ok(())
         }
         _ => {
@@ -439,17 +525,6 @@ fn dtype_name(dtype: DType) -> &'static str {
         DType::BF16 => "bfloat16",
         _ => "float32",
     }
-}
-
-fn max_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
-    a.iter()
-        .zip(b)
-        .flat_map(|(x, y)| x.iter().zip(y).map(|(p, q)| (p - q).abs()))
-        .fold(0.0, f32::max)
-}
-
-fn argmax(p: &[f32]) -> usize {
-    (0..p.len()).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap_or(0)
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -847,6 +922,23 @@ fn copy(from: &Path, to: &Path, bar: &ProgressBar) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// The GPU runtime sessions start, when one works and the setting allows a GPU.
+#[cfg(unix)]
+fn gpu_runtime() -> Option<reflex::runtime::Runtime> {
+    let setting = reflex::SessionDevice::from_env().ok()?;
+    reflex::runtime::find().filter(|runtime| reflex::runtime::allowed(setting) && runtime.usable(true))
+}
+
+/// Where sessions run the model, how to change it, and what to run next: the end of an install.
+fn print_session_setup() {
+    println!("  {} {}", style("✓").green(), session_setup());
+    println!(
+        "    {}",
+        style("Change it with EDGEE_REFLEX_DEVICE=gpu, cpu or off · `edgee reflex check` compares the GPU and the CPU").dim()
+    );
+    println!("\n  Next: `EDGEE_ANNOTATE=1 edgee launch claude` uses it.");
+}
+
 /// How sessions run Reflex on this machine, and why, as a sentence.
 fn session_setup() -> String {
     use reflex::SessionDevice;
@@ -861,10 +953,17 @@ fn session_setup() -> String {
         SessionDevice::Cpu => format!("{var}=cpu"),
         SessionDevice::Off => return format!("Sessions don't run it: {var}=off, no annotation suggestions"),
     };
+    #[cfg(unix)]
+    if let Some(runtime) = gpu_runtime() {
+        return format!(
+            "Sessions run it on the GPU, through the {} runtime, in float16 ({why})",
+            runtime.backend
+        );
+    }
     match setting.resolve() {
         Ok(Some((device, dtype))) => format!(
-            "Sessions run it on {}, in {} ({why})",
-            if device.is_cpu() { "the CPU" } else { "the GPU (Metal)" },
+            "Sessions run it on the {}, in {} ({why})",
+            reflex::device_name(&device),
             dtype_name(dtype)
         ),
         Ok(None) => format!("Sessions don't run it: {var}=off"),
@@ -903,7 +1002,7 @@ fn session_cell() -> String {
     match setting.resolve() {
         Ok(Some((device, dtype))) => format!(
             "{} · {}{why}",
-            if device.is_cpu() { "CPU" } else { "GPU (Metal)" },
+            reflex::device_name(&device),
             dtype_name(dtype)
         ),
         Ok(None) => format!("off, set by {var}=off"),
@@ -980,7 +1079,12 @@ async fn status() -> Result<()> {
         println!("\n  {line}");
     }
     #[cfg(unix)]
-    println!("\n  {}", daemon_line().await);
+    {
+        println!("\n  {}", daemon_line().await);
+        for line in runtime_lines() {
+            println!("  {line}");
+        }
+    }
     let rm = match ids.as_slice() {
         [(only, _)] => (format!("edgee reflex rm {only}"), "remove it"),
         [] => ("edgee reflex rm <run>".to_string(), "remove one"),
@@ -1037,6 +1141,39 @@ async fn daemon_line() -> String {
     }
 }
 
+/// The GPU runtimes sessions can start, and why one isn't used if it failed.
+#[cfg(unix)]
+fn runtime_lines() -> Vec<String> {
+    use reflex::runtime;
+    let label = style("Runtime ·").bold();
+    if let Some(binary) = std::env::var_os(runtime::VARIABLE) {
+        return vec![format!(
+            "{label} {} (from {}): sessions start it in place of this edgee's own daemon",
+            PathBuf::from(binary).display(),
+            runtime::VARIABLE
+        )];
+    }
+    runtime::installed()
+        .into_iter()
+        .map(|(runtime, record)| match runtime.failure() {
+            None => {
+                let libs = if runtime::installed_libs().is_some() { ", with Edgee's copy of the CUDA libraries" } else { "" };
+                format!("{label} {} for this edgee ({}{libs}) · sessions use it for the GPU", record.backend, record.target)
+            }
+            Some(why) if runtime::passing(&why) => format!(
+                "{label} {} · {} · the next Claude Code session tries it again",
+                record.backend,
+                style(format!("not used for now: {why}")).yellow()
+            ),
+            Some(why) => format!(
+                "{label} {} · {} · `edgee reflex check` tries it again",
+                record.backend,
+                style(format!("not used: {why}")).yellow()
+            ),
+        })
+        .collect()
+}
+
 /// The model Edgee names for this edgee, against what is installed in `models`; None when
 /// offline or slow (five seconds at most, so `status` stays quick). One this edgee cannot read,
 /// or a failure to say, shows why.
@@ -1064,6 +1201,25 @@ fn remove(models: &Path, wanted: &str) -> Result<()> {
     let size = folder_size(&dir);
     std::fs::remove_dir_all(&dir)?;
     println!("  {} Removed {label} ({} freed)", style("✓").green(), DecimalBytes(size));
+    Ok(())
+}
+
+/// Removes the GPU runtimes `edgee reflex pull` installed, with Edgee's copy of the CUDA
+/// libraries: sessions then use the CPU.
+#[cfg(unix)]
+fn remove_runtimes() -> Result<()> {
+    let dir = reflex::runtime::dir()?;
+    if !dir.exists() {
+        println!("  No GPU runtime is installed");
+        return Ok(());
+    }
+    let size = folder_size(&dir);
+    std::fs::remove_dir_all(&dir)?;
+    println!(
+        "  {} Removed the GPU runtime and Edgee's CUDA libraries ({} freed). Sessions use the CPU; `edgee reflex pull` installs them again",
+        style("✓").green(),
+        DecimalBytes(size)
+    );
     Ok(())
 }
 
@@ -1097,9 +1253,14 @@ fn find_installed(models: &Path, wanted: &str) -> Result<(PathBuf, String)> {
 }
 
 fn folder_size(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .map(|entries| entries.filter_map(|e| e.ok()?.metadata().ok()).map(|m| m.len()).sum())
-        .unwrap_or(0)
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| Some((e.path(), e.metadata().ok()?)))
+        .map(|(path, meta)| if meta.is_dir() { folder_size(&path) } else { meta.len() })
+        .sum()
 }
 
 /// `today`, `yesterday`, `5 days ago`.
@@ -1394,6 +1555,15 @@ mod tests {
     }
 
     #[test]
+    fn a_folders_size_counts_its_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("runtime.json"), [0u8; 10]).unwrap();
+        std::fs::create_dir_all(dir.path().join("cuda12-libs")).unwrap();
+        std::fs::write(dir.path().join("cuda12-libs/libcublas.so.12"), [0u8; 1000]).unwrap();
+        assert_eq!(folder_size(dir.path()), 1010);
+    }
+
+    #[test]
     fn rm_removes_an_installed_model_and_nothing_else() {
         let models = tempfile::tempdir().unwrap();
         let model = models.path().join("run-1");
@@ -1445,6 +1615,18 @@ mod tests {
     }
 
     fn evaluation(correct: bool, timings: Vec<(usize, f64)>) -> Evaluation {
+        let results = timings
+            .iter()
+            .map(|&(tokens, ms)| reference::SampleResult {
+                tokens,
+                same_layout: true,
+                gap: 0.0,
+                same_picks: 1,
+                picks: 1,
+                ms,
+                exchange: false,
+            })
+            .collect();
         Evaluation {
             samples: timings.len(),
             mismatched: 0,
@@ -1452,13 +1634,14 @@ mod tests {
             picks: 3,
             total_picks: 3,
             tolerance: 1e-3,
-            timings,
+            results,
         }
     }
 
     fn ran(correct: bool, ms: f64) -> Trial {
         Trial {
-            device: Device::Cpu,
+            name: "CPU".into(),
+            cpu: true,
             dtype: DType::F32,
             outcome: Ok(evaluation(correct, vec![(470, ms), (480, ms), (490, ms)])),
         }

@@ -462,6 +462,9 @@ async fn start_reflex(
     match crate::reflex::start(bundle, gateway, used).await {
         Ok(proxy) => {
             if let Some(reflex) = &proxy.reflex {
+                if let Some(fallback) = &reflex.fallback {
+                    eprintln!("  {} {fallback}", console::style("Reflex:").yellow());
+                }
                 let place = reflex.device.as_deref().unwrap_or("CPU");
                 let loading = if reflex.loading { ", loading" } else { "" };
                 eprintln!(

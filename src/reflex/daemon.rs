@@ -12,24 +12,26 @@
 //!
 //! Its socket, lock and log live in `<data dir>/reflex/`, a folder only this user can open.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use reflex_proxy::daemon::{self, About, Status, PROTOCOL};
-use reflex_proxy::model::Model;
+use reflex_proxy::daemon::{self, Status, PROTOCOL};
 
-use super::{Bundle, SessionDevice};
+use super::runtime::{self, Runtime};
+use super::SessionDevice;
 
 /// A session's place on the daemon: its status, and why the session shares a daemon set up
 /// otherwise than it asked, if it does.
 pub struct Joined {
     pub status: Status,
     pub shared: Option<String>,
+    /// Why the GPU runtime isn't serving it, when one is installed but failed.
+    pub fallback: Option<String>,
 }
 
 /// How long the daemon stays up once no session has asked it anything.
@@ -38,7 +40,11 @@ pub const IDLE: Duration = Duration::from_secs(15 * 60);
 /// How long a launch waits for a daemon it started to answer.
 const START_WAIT: Duration = Duration::from_secs(10);
 
-/// How long a new daemon waits for the one it replaces to let go of the lock.
+/// When a session first checks the daemon: soon, so a model that fails to load on the GPU
+/// leaves it for the CPU within seconds. Then every [`daemon::HEARTBEAT`].
+const FIRST_CHECK: Duration = Duration::from_secs(10);
+
+/// How long a launch waits for the daemon it replaces to let go of its socket.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// `<data dir>/reflex`, created private.
@@ -59,84 +65,30 @@ pub fn log() -> Result<PathBuf> {
     Ok(dir()?.join("daemon.log"))
 }
 
-/// The model's run name, as the daemon reports it: its folder's name.
-pub fn run_of(bundle: &Path) -> String {
-    bundle
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
+pub use reflex_runtime::daemon::run_of;
 
 /// Runs the daemon: the model sessions use ([`super::default_bundle`]: the launch's, which
 /// [`ensure`] names in `EDGEE_REFLEX_MODEL`) on the device they use ([`SessionDevice`]), until
 /// stopped or idle. Returns at once when another daemon holds the lock.
 pub async fn run() -> Result<()> {
-    let dir = dir()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("daemon.lock"))?;
-    if !take(&lock).await {
-        eprintln!("Reflex daemon: another one is running");
-        return Ok(());
-    }
     let bundle = super::default_bundle()?;
-    let Some((device, dtype)) = SessionDevice::from_env()?.resolve()? else {
+    let setting = SessionDevice::from_env()?;
+    let Some((device, dtype)) = setting.resolve()? else {
         bail!(
             "{}=off: Reflex does not run on this machine",
             SessionDevice::VARIABLE
         );
     };
-    let socket = dir.join("daemon.sock");
-    // Left by a daemon that did not stop cleanly: the lock says none is running.
-    let _ = std::fs::remove_file(&socket);
-    let listener = tokio::net::UnixListener::bind(&socket)
-        .with_context(|| format!("Listening on {}", socket.display()))?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-
-    let about = About {
+    reflex_runtime::daemon::run(reflex_runtime::daemon::Options {
+        dir: dir()?,
+        bundle,
+        device,
+        dtype,
+        setting: setting.name().to_string(),
         edgee: env!("CARGO_PKG_VERSION").to_string(),
-        run: run_of(&bundle),
-        device: if device.is_cpu() { "CPU" } else { "GPU" }.to_string(),
-        setting: SessionDevice::from_env()?.name().to_string(),
-    };
-    eprintln!(
-        "Reflex daemon {}: serving {} on the {} (pid {})",
-        about.edgee,
-        about.run,
-        about.device,
-        std::process::id()
-    );
-    let model = Model::default();
-    let started = Instant::now();
-    model.load(
-        move || Bundle::load(&bundle, &device, dtype),
-        move |outcome| match outcome {
-            Ok(run) => eprintln!("Reflex daemon: {run} ready in {:.1?}", started.elapsed()),
-            Err(e) => eprintln!("Reflex daemon: the model did not load: {e:#}"),
-        },
-    );
-    daemon::serve(model, about, listener, IDLE).await;
-    let _ = std::fs::remove_file(&socket);
-    eprintln!("Reflex daemon: stopped");
-    drop(lock);
-    // A label still running on a blocking thread would keep the runtime from shutting down.
-    std::process::exit(0);
-}
-
-/// Takes the lock, waiting a little for a daemon that is stopping.
-async fn take(lock: &File) -> bool {
-    let until = Instant::now() + LOCK_WAIT;
-    loop {
-        if lock.try_lock().is_ok() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        idle: IDLE,
+    })
+    .await
 }
 
 /// How a daemon differs from what this launch wants (`run` on `setting`, this edgee), if it does.
@@ -166,16 +118,47 @@ fn difference(status: &Status, run: &str, setting: &str) -> Option<String> {
 /// Joins the daemon that serves `bundle` as session `lease`, holding `mine` of its leases already
 /// (0 on launch, 1 when renewing): the running one when it serves what this launch wants, or
 /// when other sessions hold it (shared, never cut from under them); else a new one, started in
-/// the background. Its model may still be loading.
-pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
+/// the background. Its model may still be loading. A `new_session` also tries a GPU runtime
+/// left aside for a reason that may pass.
+pub async fn ensure(bundle: &Path, lease: &str, mine: usize, new_session: bool) -> Result<Joined> {
     let socket = socket()?;
     let run = run_of(bundle);
-    let setting = SessionDevice::from_env()?.name();
+    let session = SessionDevice::from_env()?;
+    let setting = session.name();
     if let Ok(status) = daemon::status(&socket).await {
+        if status.is_failed() && is_runtime(&status.device) {
+            // A GPU runtime whose model would not load there: edgee's own daemon instead.
+            if let Some(runtime) = runtime::find() {
+                let said = status.error.as_deref().unwrap_or("its model did not load");
+                runtime.mark_failed(&runtime::explain(said));
+            }
+        }
         match decide(&status, &run, setting, mine) {
-            Decision::Join => return join(&socket, lease, None).await,
-            Decision::Share(shared) => return join(&socket, lease, Some(shared)).await,
+            Decision::Join => return join(&socket, lease, None, None).await,
+            Decision::Share(shared) => return join(&socket, lease, Some(shared), None).await,
             Decision::Replace => replace(&socket).await,
+        }
+    }
+    let mut fallback = None;
+    let usable = |runtime: &Runtime| runtime::allowed(session) && runtime.usable(new_session);
+    if let Some(runtime) = runtime::find().filter(usable) {
+        match start_runtime(&runtime, bundle, session).await {
+            Ok(()) => {
+                runtime.clear_failure();
+                return join(&socket, lease, None, None).await;
+            }
+            Err(why) => {
+                runtime.mark_failed(&why);
+                let then = if runtime::passing(&why) {
+                    "this edgee's own daemon serves this session, the next one tries the GPU again"
+                } else {
+                    "this edgee's own daemon serves it"
+                };
+                fallback = Some(format!(
+                    "the {} runtime didn't start ({why}): {then}",
+                    runtime.backend
+                ));
+            }
         }
     }
     start(bundle)?;
@@ -189,7 +172,44 @@ pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    join(&socket, lease, None).await
+    join(&socket, lease, None, fallback).await
+}
+
+/// Whether a daemon reporting `device` is a GPU runtime: edgee's own serves the CPU and the
+/// Mac's GPU only.
+fn is_runtime(device: &str) -> bool {
+    !matches!(device, "CPU" | "GPU (Metal)")
+}
+
+/// Starts the GPU runtime's daemon and waits for it to answer: Err with why, in the
+/// developer's words, when it exits first (a CUDA library missing, no usable GPU) or doesn't
+/// answer in time.
+async fn start_runtime(
+    runtime: &Runtime,
+    bundle: &Path,
+    setting: SessionDevice,
+) -> std::result::Result<(), String> {
+    let socket = socket().map_err(|e| format!("{e:#}"))?;
+    let mut child = spawn(runtime.daemon(&dir().map_err(|e| format!("{e:#}"))?, bundle, setting))
+        .map_err(|e| format!("{e:#}"))?;
+    let until = Instant::now() + START_WAIT;
+    loop {
+        if daemon::status(&socket).await.is_ok() {
+            return Ok(());
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            let said = log()
+                .ok()
+                .and_then(|log| std::fs::read_to_string(log).ok())
+                .unwrap_or_default();
+            return Err(runtime::explain(&said));
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            return Err(runtime::too_slow(START_WAIT));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -227,10 +247,16 @@ fn decide(status: &Status, run: &str, setting: &str, mine: usize) -> Decision {
 }
 
 /// Takes the session's lease on the running daemon.
-async fn join(socket: &Path, lease: &str, shared: Option<String>) -> Result<Joined> {
+async fn join(
+    socket: &Path,
+    lease: &str,
+    shared: Option<String>,
+    fallback: Option<String>,
+) -> Result<Joined> {
     Ok(Joined {
         status: daemon::renew(socket, lease).await?,
         shared,
+        fallback,
     })
 }
 
@@ -249,19 +275,21 @@ async fn replace(socket: &Path) {
 pub async fn keep_alive(bundle: PathBuf, lease: String) {
     let Ok(socket) = socket() else { return };
     let run = run_of(&bundle);
+    let mut wait = FIRST_CHECK;
     loop {
-        tokio::time::sleep(daemon::HEARTBEAT).await;
+        tokio::time::sleep(wait).await;
+        wait = daemon::HEARTBEAT;
         let Ok(setting) = SessionDevice::from_env().map(SessionDevice::name) else {
             return;
         };
         match daemon::renew(&socket, &lease).await {
             Ok(status) => {
                 if decide(&status, &run, setting, 1) == Decision::Replace {
-                    let _ = ensure(&bundle, &lease, 1).await;
+                    let _ = ensure(&bundle, &lease, 1, false).await;
                 }
             }
             Err(_) => {
-                let _ = ensure(&bundle, &lease, 0).await;
+                let _ = ensure(&bundle, &lease, 0, false).await;
             }
         }
     }
@@ -282,18 +310,25 @@ pub async fn stop() -> Result<bool> {
 /// organization's model rolled back to one installed earlier): a daemon serving another would be
 /// replaced at every heartbeat.
 fn start(bundle: &Path) -> Result<()> {
-    let log = File::create(log()?)?;
-    Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .args(["reflex", "daemon"])
-        .env("EDGEE_REFLEX_MODEL", bundle)
+        .env("EDGEE_REFLEX_MODEL", bundle);
+    spawn(command)?;
+    Ok(())
+}
+
+/// Runs a daemon command in the background, on its own, its output in the daemon's log.
+fn spawn(mut command: Command) -> Result<Child> {
+    let log = File::create(log()?)?;
+    command
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
         // Not in the terminal's process group: Ctrl-C in the session does not reach it.
         .process_group(0)
         .spawn()
-        .context("Starting Reflex's daemon")?;
-    Ok(())
+        .context("Starting Reflex's daemon")
 }
 
 #[cfg(test)]

@@ -1,0 +1,10 @@
+NVIDIA CUDA libraries for Edgee's Reflex runtime
+
+The libraries in this folder (cuBLAS, cuBLASLt, cuRAND and the CUDA Runtime) are part of the
+NVIDIA CUDA Toolkit, copyright NVIDIA Corporation. Edgee redistributes them, unmodified, so that
+edgee-reflex-runtime can use an NVIDIA GPU on a machine where only NVIDIA's driver is
+installed. They are provided under the NVIDIA CUDA Toolkit End User License Agreement:
+https://docs.nvidia.com/cuda/eula/
+
+`edgee reflex pull` installs them in Edgee's own data folder and nowhere else; only the Reflex
+runtime loads them.

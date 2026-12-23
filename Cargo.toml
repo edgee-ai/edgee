@@ -8,7 +8,7 @@ homepage = "https://www.edgee.cloud"
 repository = "https://github.com/edgee-ai/edgee"
 
 [workspace]
-members = [".", "crates/reflex-proxy"]
+members = [".", "crates/reflex-proxy", "crates/reflex-model", "crates/reflex-runtime"]
 default-members = [".", "crates/reflex-proxy"]
 
 [lib]
@@ -65,16 +65,15 @@ which = "8"
 # On-device turn classifier (`edgee reflex`), behind the `reflex` feature: Unix only (its daemon
 # and the local proxy's socket), so Windows builds leave it out whatever the features.
 [target.'cfg(unix)'.dependencies]
-candle-core = { version = "0.11.1", optional = true }
-candle-nn = { version = "0.11.1", optional = true }
 indicatif = { version = "0.18.4", optional = true }
-tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
+reflex-model = { path = "crates/reflex-model", optional = true }
+reflex-runtime = { path = "crates/reflex-runtime", optional = true }
 
 [features]
 default = ["self-update", "reflex"]
 self-update = ["dep:self_update"]
 # `edgee reflex`: Edgee's turn classifier, run on this machine (CPU). On by default; a no-op on
 # Windows, where its dependencies are not built.
-reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:indicatif"]
+reflex = ["dep:reflex-model", "dep:reflex-runtime", "dep:indicatif"]
 # ...and on the Mac's GPU
-reflex-metal = ["reflex", "candle-core/metal", "candle-nn/metal"]
+reflex-metal = ["reflex", "reflex-model/metal"]

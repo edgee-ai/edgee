@@ -63,6 +63,33 @@ jobs:
       - run: "cargo test --lib reflex::"
       # The local proxy, its sessions and Reflex's daemon: their own crate.
       - run: cargo test -p reflex-proxy
+      # Reflex Code's model (backbone, head, bundle format): its own crate, shared with the GPU
+      # runtime.
+      - run: cargo clippy --all-targets -p reflex-model -p reflex-runtime -- -D warnings
+      - run: cargo test -p reflex-model -p reflex-runtime
+
+  # The GPU runtime with candle's CUDA backend (`edgee reflex pull` installs it on NVIDIA
+  # machines): it only compiles with the CUDA toolkit, so in NVIDIA's image. No GPU is needed to
+  # build it.
+  reflex-runtime-cuda:
+    name: reflex runtime (CUDA build)
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.2.2-devel-ubuntu20.04
+    permissions:
+      contents: read
+    env:
+      CUDA_COMPUTE_CAP: "75"
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy
+      - run: cargo clippy -p reflex-runtime --features cuda -- -D warnings
 
   machete:
     name: cargo machete

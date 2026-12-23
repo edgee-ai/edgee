@@ -1,0 +1,25 @@
+[package]
+name = "reflex-model"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+homepage = "https://www.edgee.cloud"
+repository = "https://github.com/edgee-ai/edgee"
+description = "Reflex Code's model on candle: the Qwen3 backbone with its answer tree, the decision head, and the bundle format"
+publish = false
+
+[dependencies]
+anyhow = "1.0.102"
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+reflex-proxy = { path = "../reflex-proxy" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+
+[features]
+# The Mac's GPU
+metal = ["candle-core/metal", "candle-nn/metal"]
+# NVIDIA GPUs: needs the CUDA toolkit to build, and CUDA's libraries to run
+cuda = ["candle-core/cuda", "candle-nn/cuda"]

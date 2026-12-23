@@ -40,12 +40,14 @@ impl Use {
 #[derive(Debug, Clone, Default)]
 pub struct ReflexInfo {
     pub run: String,
-    /// Where the model runs (`GPU`, `CPU`), when the daemon said.
+    /// Where the model runs (`CPU`, `GPU (Metal)`, `GPU (CUDA)`), when the daemon said.
     pub device: Option<String>,
     /// The daemon's model was still loading when the session started.
     pub loading: bool,
     /// Why the session shares a daemon set up otherwise than it asked, if it does.
     pub shared: Option<String>,
+    /// Why the GPU runtime isn't serving it, when one is installed but failed.
+    pub fallback: Option<String>,
 }
 
 pub struct LocalProxy {
