@@ -7,7 +7,9 @@
 //! - [`session`]: the labeller (behind [`session::Labeller`]) and the turns it labelled, served
 //!   to the Claude Code mod on a Unix socket.
 //! - [`turns`]: which requests start a turn, in each API agents speak, and their labels.
-//! - [`page`]: the annotation page the proxy serves to the developer's browser.
+//! - [`page`]: a session's turns on the annotation page, and the answers given to them.
+//! - [`board`]: the annotation page, served by Reflex's daemon to the developer's browser for
+//!   every session on the machine.
 //! - [`daemon`]: one model for every session on the machine, served on a Unix socket, and
 //!   [`daemon::Remote`], the labeller a session asks it with.
 //! - [`model`]: a labeller, loading or loaded, labelling one message at a time.
@@ -18,6 +20,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+pub mod board;
 #[cfg(unix)]
 pub mod daemon;
 pub mod model;

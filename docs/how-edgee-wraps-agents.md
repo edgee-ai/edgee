@@ -20,10 +20,14 @@ Messages API, Chat Completions, Responses and Gemini requests. CLI agents and re
 write a lasting config file rather than a per-launch one. When the proxy cannot start, the agent
 talks to the Gateway directly.
 
-While the developer annotates, the same proxy serves a page in the browser that lists the session's
-turns and asks how hard each was, its kind of work and the reaction to the turn before. Claude Code's
-mod tells the page its turns. For the other agents the page lists the turns the proxy sees start,
-the agent's reply appears once the next message is sent, and the page opens with the first message.
+While the developer annotates with Reflex Code installed, Reflex Code's local daemon serves one
+page in the browser, on `127.0.0.1`, for every annotated session on the machine. It lists their
+turns and asks how hard each was, its kind of work and the reaction to the turn before. Each
+session's proxy keeps its own turns and saves the answers given to them; the page reads them on the
+proxy's private socket. Its address stays the same from one launch to the next. Claude Code's mod
+tells the page its turns, and without Reflex Code its band still asks. For the other agents the page
+lists the turns the proxy sees start, the agent's reply appears once the next message is sent, and
+the page opens with the first message. Without Reflex Code they are not annotated.
 Requests that Codex, OpenCode or Claude mark as a subagent's are left out; other agents do not mark
 theirs, so a subagent's first message can appear as a turn. Only labels are saved, never text.
 

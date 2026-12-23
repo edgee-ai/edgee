@@ -293,7 +293,7 @@ pub async fn start(
     used: crate::local_proxy::Use,
 ) -> Result<crate::local_proxy::LocalProxy> {
     let lease = uuid::Uuid::new_v4().to_string();
-    let joined = daemon::ensure(&bundle, &lease, 0).await?;
+    let joined = daemon::ensure(&bundle, &lease, 0, None).await?;
     let status = joined.status;
     let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
     let proxy =
@@ -304,8 +304,18 @@ pub async fn start(
         loading: !status.is_ready(),
         shared: joined.shared,
     };
-    let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease));
-    Ok(proxy.with_reflex(info, Some(keep_alive)))
+    let socket = std::sync::Arc::new(std::sync::OnceLock::new());
+    let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease.clone(), socket.clone()));
+    // A daemon from before the page has none: the session goes without.
+    let page = status.page.clone().map(|url| crate::local_proxy::PageHost {
+        url,
+        register: Box::new(move |page: PathBuf| {
+            if socket.set(page.clone()).is_ok() {
+                tokio::spawn(async move { daemon::register(&lease, &page).await });
+            }
+        }),
+    });
+    Ok(proxy.with_reflex(info, Some(keep_alive), page))
 }
 
 /// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session
@@ -320,7 +330,7 @@ pub fn simulated(
         run: "simulated".into(),
         ..Default::default()
     };
-    Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None))
+    Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None, None))
 }
 
 /// The Mac's GPU, when this build can use one (the `reflex-metal` feature).

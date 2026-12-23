@@ -14,6 +14,11 @@
 //! unless the organization runs Reflex for the session ([`Session::labels`]). `POST /v1/page`
 //! keeps the annotation page and the mod in step ([`Page::sync`]), 404 without a page.
 //!
+//! Reflex's daemon serves the annotation page ([`crate::board`]) and reads the session's part of
+//! it on the same socket: `GET /v1/page/state` (`?visible=1|0`: whether the page is in view)
+//! answers its turns, and `POST /v1/page/answer` with `{"turnId", "field", "value"}` saves an
+//! answer given on it, 404 without a page.
+//!
 //! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
 //! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
 //! is not labelled. Texts are never logged.
@@ -245,17 +250,17 @@ impl Session {
         self.page.get_or_init(|| page).url()
     }
 
-    /// Answers a browser's request for the annotation page.
-    pub(crate) async fn page(
-        &self,
-        parts: &hyper::http::request::Parts,
-        body: &[u8],
-    ) -> Response<Bytes> {
-        let Some(page) = self.page.get() else {
-            return page::not_found();
-        };
-        let annotating = self.annotating();
-        page.handle(parts, body, &self.turns, annotating).await
+    /// The session's turns as the annotation page draws them, `visible` or not when it says;
+    /// None without a page.
+    pub(crate) fn page_state(&self, visible: Option<bool>) -> Option<Value> {
+        let page = self.page.get()?;
+        Some(page.view(&self.turns, self.annotating(), visible))
+    }
+
+    /// Takes an answer given on the annotation page; None without a page.
+    pub(crate) async fn page_answer(&self, body: &[u8]) -> Option<(StatusCode, Value)> {
+        let page = self.page.get()?;
+        Some(page.give(body, &self.turns, self.annotating()).await)
     }
 
     /// Exchanges answers between the mod and the page; None without a page.
@@ -321,10 +326,29 @@ impl Session {
             on: bool,
         }
         let route = (request.method().clone(), request.uri().path().to_string());
+        let no_page = || {
+            reply(
+                StatusCode::NOT_FOUND,
+                json!({"detail": "This session has no annotation page"}),
+            )
+        };
+        // Reflex's daemon, for the annotation page it serves.
+        if route == (Method::GET, "/v1/page/state".to_string()) {
+            let visible = match request.uri().query() {
+                Some("visible=1") => Some(true),
+                Some("visible=0") => Some(false),
+                _ => None,
+            };
+            return Ok(match self.page_state(visible) {
+                Some(state) => reply(StatusCode::OK, state),
+                None => no_page(),
+            });
+        }
         let body = match (&route.0, route.1.as_str()) {
-            (&Method::POST, "/v1/turn" | "/v1/turn/request" | "/v1/annotate" | "/v1/page") => {
-                Limited::new(request.into_body(), MAX_BODY).collect().await
-            }
+            (
+                &Method::POST,
+                "/v1/turn" | "/v1/turn/request" | "/v1/annotate" | "/v1/page" | "/v1/page/answer",
+            ) => Limited::new(request.into_body(), MAX_BODY).collect().await,
             _ => return Ok(reply(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))),
         };
         let Ok(body) = body.map(|b| b.to_bytes()) else {
@@ -343,6 +367,11 @@ impl Session {
                     StatusCode::UNPROCESSABLE_ENTITY,
                     json!({"detail": "Expected {\"on\": true|false}"}),
                 ),
+            }
+        } else if route.1 == "/v1/page/answer" {
+            match self.page_answer(&body).await {
+                Some(answered) => answered,
+                None => return Ok(no_page()),
             }
         } else if route.1 == "/v1/page" {
             match serde_json::from_slice(&body).map(|sync| self.sync_page(sync)) {

@@ -17,7 +17,7 @@ const QUESTIONS = [
 ];
 const KEYS = "1234567890-";
 
-let state = null; // what the proxy last said
+let state = null; // what the daemon last said: every session's turns
 let drawn = ""; // the state on screen, as text
 let connected = true;
 let selected = null; // a turn id
@@ -37,6 +37,8 @@ const asked = (turn) => QUESTIONS.filter((q) => q.field !== "reaction" || turn.f
 const answer = (turn, field) => saving.get(slot(turn, field)) ?? turn.answers[field];
 const unanswered = (turn) => asked(turn).find((q) => !answer(turn, q.field));
 const current = () => state?.turns.find((t) => t.id === selected);
+// Several agents on the page: each turn says whose it is.
+const several = () => (state?.agents?.length ?? 0) > 1;
 
 // Text goes in as text: messages are never parsed as HTML.
 function el(tag, props = {}, ...children) {
@@ -74,7 +76,7 @@ function drawTurns() {
           el("span", { class: "said" }, turn.message?.slice(0, 120) || "Message unavailable"),
           el("span", { class: "dots", role: "img", "aria-label": `${answered} of ${asked(turn).length} answered` },
             ...asked(turn).map((q) => el("i", { class: answer(turn, q.field) ? "done" : null }))),
-          el("span", { class: "when" }, when + phase)));
+          el("span", { class: "when" }, (several() ? `${turn.agent} · ` : "") + when + phase)));
     }),
   );
   list.scrollTop = top;
@@ -138,7 +140,7 @@ function drawTurn(turn) {
   const message = turn.message ?? "This message is no longer in memory. You can still label the turn.";
   return [
     el("div", { class: "exchange" },
-      el("p", { class: "label" }, "Your message"),
+      el("p", { class: "label" }, several() ? `Your message to ${turn.agent}` : "Your message"),
       el("blockquote", { class: turn.message == null ? "gone" : null, tabindex: long ? "0" : null }, message),
       fold(turn, "reply", "Agent reply", turn.reply),
       fold(turn, "before", "Agent reply before this message", turn.before)),
@@ -149,10 +151,10 @@ function drawTurn(turn) {
 
 function drawStatus() {
   const [is, text] = !connected
-    ? ["ended", `Disconnected. The ${state?.agent ?? "agent"} session may have ended.`]
+    ? ["ended", "Disconnected. Reflex stops a while after your last session ends."]
     : state?.annotating === false
       ? ["off", "Annotation is off"]
-      : ["live", "Following your session"];
+      : ["live", several() ? "Following your sessions" : "Following your session"];
   const status = $("status");
   if (status.textContent !== text) status.textContent = text;
   status.dataset.is = is;
@@ -210,7 +212,7 @@ async function save(id, field, value) {
     if (!response.ok) throw new Error(body.detail);
     state = body;
   } catch (err) {
-    const why = err instanceof TypeError ? "The session did not answer" : String(err.message).replace(/\.$/, "");
+    const why = err instanceof TypeError ? "Reflex did not answer" : String(err.message).replace(/\.$/, "");
     failed.set(key, { value, why });
     if (current()?.id === id) active = field;
   }

@@ -1074,8 +1074,8 @@ async function currentSurvey($: $): Promise<{ survey: EdgeeSurvey; turn: EdgeeAn
   return null;
 }
 
-// The annotation page, which launch's proxy serves to the browser: the mod tells it the turns and the answers
-// given here (and the reply to a turn that just ended, which stays on this machine), and hears the answers
+// The annotation page, which Reflex's daemon serves to the browser for every session, reading each from its
+// launch.s proxy: the mod tells the proxy the turns and the answers given here (and the reply to a turn that just ended, which stays on this machine), and hears the answers
 // given there, already saved, and whether the page is in view.
 async function syncPage($: $, reply?: { turnId: string; text: string }): Promise<void> {
   const socketPath = await $.env.get("EDGEE_REFLEX_SOCKET");

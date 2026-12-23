@@ -4,7 +4,9 @@
 //! requests through it to the gateway, and the Claude Code mod reaches it on a Unix socket in a
 //! new folder only this user can open, removed with it when dropped ([`reflex_proxy::session`]).
 //!
-//! It serves the annotation page to the developer's browser ([`reflex_proxy::page`]).
+//! Its turns go on the annotation page Reflex's daemon serves for every session
+//! ([`reflex_proxy::board`]), which reads them on the same socket ([`reflex_proxy::page`]).
+//! Without Reflex there is no daemon, so no page.
 //!
 //! It owns `x-edgee-annotate`, so `/edgee annotate off` clears the marker on the next request.
 //! It keeps request ids for the mod's answers and, with Reflex, labels turns on this machine.
@@ -12,6 +14,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use reflex_proxy::page::{Api, Page};
@@ -52,6 +55,12 @@ pub struct ReflexInfo {
     pub shared: Option<String>,
 }
 
+/// The annotation page of Reflex's daemon, at `url`; `register` gives it the session's socket.
+pub struct PageHost {
+    pub url: String,
+    pub register: Box<dyn FnOnce(PathBuf) + Send>,
+}
+
 pub struct LocalProxy {
     /// Where the mod claims its turns and switches annotation: `EDGEE_REFLEX_SOCKET`.
     pub socket: PathBuf,
@@ -63,6 +72,8 @@ pub struct LocalProxy {
     _folder: tempfile::TempDir,
     /// What keeps the session's model up (its lease on Reflex's daemon), stopped with it.
     keep_alive: Option<tokio::task::JoinHandle<()>>,
+    /// The daemon's annotation page, until the session's turns go on it.
+    page: Mutex<Option<PageHost>>,
 }
 
 impl Drop for LocalProxy {
@@ -97,16 +108,20 @@ impl LocalProxy {
             session,
             _folder: folder,
             keep_alive: None,
+            page: Mutex::new(None),
         })
     }
 
-    /// Serves the annotation page, saving its answers to `api`, as `set_up` leaves it; its
-    /// address, with a token only this launch knows.
-    pub fn open_page(&self, api: Api, set_up: impl FnOnce(Page) -> Page) -> Result<String> {
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        Ok(self
-            .session
-            .open_page(set_up(Page::new(&self.base_url, token, api)?)))
+    /// Puts the session's turns on Reflex's annotation page, saving its answers to `api`, as
+    /// `set_up` leaves it: the page's address. None without one: no Reflex, or a daemon from
+    /// before the page.
+    pub fn open_page(&self, api: Api, set_up: impl FnOnce(Page) -> Page) -> Result<Option<String>> {
+        let Some(host) = self.page.lock().unwrap().take() else {
+            return Ok(None);
+        };
+        let url = self.session.open_page(set_up(Page::new(host.url, api)?));
+        (host.register)(self.socket.clone());
+        Ok(Some(url))
     }
 
     /// The proxy without Reflex, `why`: turns are claimed and their request ids kept, none
@@ -115,14 +130,17 @@ impl LocalProxy {
         Self::serve(used.session(Session::without_model(why)), gateway)
     }
 
-    /// The same proxy, labelling with Reflex as `info` says, kept up by `keep_alive`.
+    /// The same proxy, labelling with Reflex as `info` says, kept up by `keep_alive`, its
+    /// turns on the daemon's annotation `page` when it serves one.
     pub fn with_reflex(
         mut self,
         info: ReflexInfo,
         keep_alive: Option<tokio::task::JoinHandle<()>>,
+        page: Option<PageHost>,
     ) -> Self {
         self.reflex = Some(info);
         self.keep_alive = keep_alive;
+        self.page = Mutex::new(page);
         self
     }
 }

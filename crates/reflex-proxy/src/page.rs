@@ -1,6 +1,8 @@
-//! The annotation page: the session's turns in the developer's browser, served by the session's
-//! proxy ([`crate::proxy`]) under `/_edgee/annotate/<token>`. It asks what the mod's band asks,
-//! with the message and the agent's reply in view.
+//! A session's part of the annotation page: its turns, as the developer's browser shows them. The
+//! page itself is Reflex's daemon's, one for every session on this machine ([`crate::board`]);
+//! it asks each session for its turns on the session's socket (`GET /v1/page/state`) and hands
+//! it the answers given to them (`POST /v1/page/answer`). It asks what the mod's band asks, with
+//! the message and the agent's reply in view.
 //!
 //! The mod pushes what it knows of its turns on its socket (`POST /v1/page`, [`Page::sync`]):
 //! when each started, whether it ended, its answers. It hears back the answers given on the page
@@ -13,9 +15,6 @@
 //!
 //! An answer given here is saved like the mod's, through the Edgee API's `annotateTurn` and
 //! with a mod under the turn start it saw, so both write the same row. Only labels are sent.
-//!
-//! The page shows the developer's messages, so it answers only requests that carry its token and
-//! name this address as their host (another site cannot reach it by pointing its own name here).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,10 +22,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use bytes::Bytes;
-use hyper::header;
-use hyper::http::request::Parts;
-use hyper::{Method, Response, StatusCode};
+use hyper::{header, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
@@ -34,12 +30,6 @@ use time::OffsetDateTime;
 
 use crate::turns::{Prompt, Snapshot, Turns};
 use crate::{Answer, Label};
-
-/// Paths the proxy answers itself and never passes on to the gateway.
-pub const PREFIX: &str = "/_edgee/";
-
-/// The largest request the page sends: one answer.
-pub const MAX_BODY: usize = 16 << 10;
 
 /// How many turns the page lists: as many as Claude Code's mod keeps.
 const KEPT: usize = 50;
@@ -54,11 +44,6 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What saved an answer, next to the mod's own version.
 const VERSION: &str = "edgee-page/annotate-1";
-
-/// The page loads itself from here and its fonts from Edgee's site, and nothing else.
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
-    connect-src 'self'; font-src https://www.edgee.ai; base-uri 'none'; form-action 'none'; \
-    frame-ancestors 'none'";
 
 /// The fields a turn is annotated with and their values, as the Edgee API takes them.
 const FIELDS: [(&str, &[&str]); 3] = [
@@ -165,13 +150,12 @@ struct Unmodded {
 type OnFirstTurn = Box<dyn FnOnce(String) + Send>;
 
 pub struct Page {
-    token: String,
+    /// The page's address, the daemon's.
+    url: String,
     /// The agent's name, as the page writes it.
     agent: String,
     /// None when Claude Code's mod tells the turns.
     unmodded: Option<Unmodded>,
-    /// The proxy's own address, `http://127.0.0.1:<port>`.
-    origin: String,
     api: Api,
     client: reqwest::Client,
     turns: Mutex<Vec<Turn>>,
@@ -179,13 +163,12 @@ pub struct Page {
 }
 
 impl Page {
-    /// The page at `origin` (the proxy's address), open to who knows `token`.
-    pub fn new(origin: &str, token: String, api: Api) -> Result<Self> {
+    /// The session's part of the page at `url`, saving its answers to `api`.
+    pub fn new(url: String, api: Api) -> Result<Self> {
         Ok(Self {
-            token,
+            url,
             agent: "Claude Code".to_string(),
             unmodded: None,
-            origin: origin.trim_end_matches('/').to_string(),
             api,
             client: reqwest::Client::builder().timeout(SAVE_TIMEOUT).build()?,
             turns: Mutex::default(),
@@ -269,7 +252,7 @@ impl Page {
     }
 
     pub fn url(&self) -> String {
-        format!("{}{PREFIX}annotate/{}", self.origin, self.token)
+        self.url.clone()
     }
 
     /// Takes in what the mod knows; answers the page's address, whether it is in view, and the
@@ -320,72 +303,34 @@ impl Page {
         json!({"url": self.url(), "inView": in_view, "answers": answers})
     }
 
-    /// Answers a browser's `request` for a path under [`PREFIX`].
-    pub async fn handle(
+    /// The session's turns as the page draws them. `visible` is whether the page is in view,
+    /// when it says: the band stays quiet while it is.
+    pub(crate) fn view(&self, observed: &Turns, annotating: bool, visible: Option<bool>) -> Value {
+        match visible {
+            Some(true) => *self.in_view.lock().unwrap() = Some(Instant::now()),
+            Some(false) => *self.in_view.lock().unwrap() = None,
+            None => {}
+        }
+        self.state(observed, annotating)
+    }
+
+    /// Takes the answer given on the page, `body`: the session's turns after it, or why it was
+    /// not saved.
+    pub(crate) async fn give(
         &self,
-        request: &Parts,
         body: &[u8],
         observed: &Turns,
         annotating: bool,
-    ) -> Response<Bytes> {
-        let given = |name| request.headers.get(name).and_then(|v| v.to_str().ok());
-        let host = self.origin.trim_start_matches("http://");
-        let route = request
-            .uri
-            .path()
-            .strip_prefix(PREFIX)
-            .and_then(|p| p.strip_prefix("annotate/"))
-            .and_then(|p| p.strip_prefix(self.token.as_str()));
-        let (Some(route), true) = (route, given(header::HOST) == Some(host)) else {
-            return not_found();
+    ) -> (StatusCode, Value) {
+        let Ok(given) = serde_json::from_slice::<Given>(body) else {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"detail": "Expected a turn, a field and a value"}),
+            );
         };
-        match (&request.method, route) {
-            (&Method::GET, "") => {
-                let base = format!("{PREFIX}annotate/{}", self.token);
-                let html = include_str!("../assets/page.html").replace("{{base}}", &base);
-                respond(StatusCode::OK, "text/html; charset=utf-8", html.into())
-            }
-            (&Method::GET, "/page.css") => asset("text/css", include_bytes!("../assets/page.css")),
-            (&Method::GET, "/page.js") => {
-                asset("text/javascript", include_bytes!("../assets/page.js"))
-            }
-            (&Method::GET, "/night.webp") => {
-                asset("image/webp", include_bytes!("../assets/night.webp"))
-            }
-            (&Method::GET, "/edgee.svg") => {
-                asset("image/svg+xml", include_bytes!("../assets/edgee.svg"))
-            }
-            (&Method::GET, "/reflex.svg") => {
-                asset("image/svg+xml", include_bytes!("../assets/reflex.svg"))
-            }
-            (&Method::GET, "/reflex-icon.svg") => {
-                asset("image/svg+xml", include_bytes!("../assets/reflex-icon.svg"))
-            }
-            (&Method::GET, "/state") => {
-                if request.uri.query() == Some("visible=1") {
-                    *self.in_view.lock().unwrap() = Some(Instant::now());
-                }
-                reply(StatusCode::OK, self.state(observed, annotating))
-            }
-            (&Method::POST, "/answer") => {
-                // A form on another site can post here, but not as JSON, and it says its origin.
-                let json =
-                    given(header::CONTENT_TYPE).is_some_and(|t| t.starts_with("application/json"));
-                if !json || given(header::ORIGIN).is_some_and(|o| o != self.origin) {
-                    return not_found();
-                }
-                let Ok(answer) = serde_json::from_slice::<Given>(body) else {
-                    return refuse(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "Expected a turn, a field and a value",
-                    );
-                };
-                match self.answer(answer, observed).await {
-                    Ok(()) => reply(StatusCode::OK, self.state(observed, annotating)),
-                    Err(e) => refuse(StatusCode::BAD_GATEWAY, &format!("{e:#}")),
-                }
-            }
-            _ => not_found(),
+        match self.answer(given, observed).await {
+            Ok(()) => (StatusCode::OK, self.state(observed, annotating)),
+            Err(e) => (StatusCode::BAD_GATEWAY, json!({"detail": format!("{e:#}")})),
         }
     }
 
@@ -580,44 +525,18 @@ fn cut(text: &str) -> String {
     }
 }
 
-fn respond(status: StatusCode, kind: &str, body: Bytes) -> Response<Bytes> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, kind)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_SECURITY_POLICY, POLICY)
-        .header(header::REFERRER_POLICY, "no-referrer")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(body)
-        .expect("a valid response")
-}
-
-fn asset(kind: &str, body: &'static [u8]) -> Response<Bytes> {
-    respond(StatusCode::OK, kind, Bytes::from_static(body))
-}
-
-fn reply(status: StatusCode, body: Value) -> Response<Bytes> {
-    respond(status, "application/json", body.to_string().into())
-}
-
-fn refuse(status: StatusCode, why: &str) -> Response<Bytes> {
-    reply(status, json!({"detail": why}))
-}
-
-pub fn not_found() -> Response<Bytes> {
-    refuse(StatusCode::NOT_FOUND, "Not found")
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;
     use hyper::header::HeaderMap;
-    use hyper::Request;
+    use hyper::{Request, Response};
 
     use super::*;
+    use crate::board::Board;
     use crate::proxy::Proxy;
     use crate::session::{Session, Simulated};
 
@@ -655,6 +574,21 @@ mod tests {
         (address, kept)
     }
 
+    /// Serves `session`'s socket, and the annotation page in front of it, the session as `s1`:
+    /// the page's address.
+    async fn board(session: &Session) -> String {
+        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let socket = dir.path().join("reflex.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(session.clone().serve_unix(listener));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let board = Board::new(&origin);
+        let url = board.url();
+        tokio::spawn(board.serve(listener, move || vec![("s1".to_string(), socket.clone())]));
+        url
+    }
+
     fn sync(session: &Session, body: Value) -> Value {
         session
             .sync_page(serde_json::from_value(body).unwrap())
@@ -676,7 +610,7 @@ mod tests {
             headers: HashMap::from([("Authorization".to_string(), "Bearer me".to_string())]),
             session_id: "sess-1".into(),
         };
-        let page = Page::new(&origin, "secret".into(), api).unwrap();
+        let page = Page::new(board(&session).await, api).unwrap();
         let url = session.open_page(page);
         tokio::spawn(
             Proxy::new(&gateway, session.clone())
@@ -711,7 +645,7 @@ mod tests {
     async fn answer(url: &str, field: &str, value: &str) -> reqwest::Response {
         reqwest::Client::new()
             .post(format!("{url}/answer"))
-            .json(&json!({"turnId": "t1", "field": field, "value": value}))
+            .json(&json!({"turnId": "s1:t1", "field": field, "value": value}))
             .send()
             .await
             .unwrap()
@@ -777,6 +711,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_page_shows_every_session_and_answers_each_in_its_own() {
+        let (api, saved) = server(confirmed()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let board = Board::new(&origin);
+        let url = board.url();
+        let mut registered = Vec::new();
+        for (lease, agent, started_at) in [
+            ("a", "Claude Code", "2026-01-01T00:00:02.000Z"),
+            ("b", "Codex", "2026-01-01T00:00:01.5Z"),
+        ] {
+            let session = Session::ready(Simulated);
+            let api = Api {
+                url: api.clone(),
+                headers: HashMap::new(),
+                session_id: format!("sess-{lease}"),
+            };
+            let page = Page::new(url.clone(), api).unwrap();
+            session.open_page(if agent == "Codex" {
+                page.without_mod(agent, |_| {})
+            } else {
+                page
+            });
+            sync(
+                &session,
+                json!({"turns": [{"turnId": "t1", "startedAt": started_at, "ended": true}]}),
+            );
+            let socket = dir.path().join(format!("{lease}.sock"));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(session.serve_unix(listener));
+            registered.push((lease.to_string(), socket));
+        }
+        // Session c has ended: its socket answers no more.
+        registered.push(("c".into(), dir.path().join("c.sock")));
+        tokio::spawn(board.serve(listener, move || registered.clone()));
+
+        let shown = state(&url).await;
+        assert_eq!(shown["agents"], json!(["Claude Code", "Codex"]));
+        assert_eq!(shown["agent"], "your agent");
+        let turns = shown["turns"].as_array().unwrap();
+        // Oldest first, whichever session they come from.
+        let ids: Vec<_> = turns.iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["b:t1", "a:t1"]);
+        assert_eq!(turns[0]["agent"], "Codex");
+
+        let answered = reqwest::Client::new()
+            .post(format!("{url}/answer"))
+            .json(&json!({"turnId": "b:t1", "field": "tier", "value": "high"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answered.status(), 200);
+        let after: Value = answered.json().await.unwrap();
+        assert_eq!(after["turns"][0]["answers"]["tier"], "high");
+        assert_eq!(after["turns"][1]["answers"], json!({}));
+        assert_eq!(
+            saved.lock().unwrap()[0].1["params"]["arguments"]["sessionId"],
+            "sess-b"
+        );
+
+        let gone = reqwest::Client::new()
+            .post(format!("{url}/answer"))
+            .json(&json!({"turnId": "c:t1", "field": "tier", "value": "high"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), 502);
+        assert_eq!(
+            gone.json::<Value>().await.unwrap()["detail"],
+            "This session has ended"
+        );
+    }
+
+    #[tokio::test]
     async fn an_answer_edgee_refuses_is_not_kept() {
         let refused = json!({"result": {"isError": true, "content": [{"type": "text", "text": "Session not found"}]}});
         let (session, url, _, _) = session(refused).await;
@@ -789,15 +798,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn answers_only_its_token_host_and_origin() {
+    async fn answers_only_its_host_and_origin() {
         let (_, url, forwarded, saved) = session(confirmed()).await;
         let client = reqwest::Client::new();
         assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
-        let wrong = url.replace("secret", "guess");
-        assert_eq!(reqwest::get(&wrong).await.unwrap().status(), 404);
+        assert_eq!(
+            reqwest::get(format!("{url}/nothing"))
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
         let rebound = client.get(&url).header("host", "evil.example").send();
         assert_eq!(rebound.await.unwrap().status(), 404);
-        let body = json!({"turnId": "t1", "field": "tier", "value": "low"});
+        let body = json!({"turnId": "s1:t1", "field": "tier", "value": "low"});
         let post = || client.post(format!("{url}/answer"));
         let foreign = post().header("origin", "https://evil.example").json(&body);
         assert_eq!(foreign.send().await.unwrap().status(), 404);
@@ -838,7 +852,7 @@ mod tests {
         };
         let opened = Arc::new(Mutex::new(Vec::new()));
         let kept = opened.clone();
-        let page = Page::new(&origin, "secret".into(), api)
+        let page = Page::new(board(&session).await, api)
             .unwrap()
             .without_mod("Codex", move |url| kept.lock().unwrap().push(url));
         let url = session.open_page(page);

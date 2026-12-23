@@ -66,7 +66,7 @@ export type EdgeeAnnotation = {
   // The one question the pane was opened for (the band's "change…"): picking it closes the pane.
   pick?: { turnId: string; field: EdgeeAnnotationField };
   notice?: string;
-  // The annotation page launch's proxy serves: while it is in view, it asks and the band stays quiet.
+  // The annotation page Reflex's daemon serves for every session: while it is in view, it asks and the band stays quiet.
   page?: { url: string; inView: boolean };
 };
 

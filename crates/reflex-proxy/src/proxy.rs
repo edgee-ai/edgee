@@ -6,8 +6,6 @@
 //! (`tier=…;confidence=…;task=…;reaction=…;run=…`); later, or without one, it goes without.
 //! Only that one request of a turn waits: the tool loop's do not.
 //!
-//! Paths under `/_edgee/` are the annotation page's ([`crate::page`]) and never passed on.
-//!
 //! It listens on 127.0.0.1 only. The agent sends the gateway's headers (the Edgee key among
 //! them) itself: the proxy adds only `x-edgee-reflex`, and `x-edgee-annotate` while the
 //! developer annotates ([`Session::annotating`]), and keeps none.
@@ -27,7 +25,7 @@ use serde_json::json;
 
 use crate::session::Session;
 use crate::turns::{wait, Api};
-use crate::{clean, page, Answer, Label};
+use crate::{clean, Answer, Label};
 
 /// Longest a turn's first request waits for Reflex's label before going without it.
 pub const LABEL_BUDGET: Duration = Duration::from_secs(3);
@@ -105,15 +103,6 @@ impl Proxy {
 
     async fn forward(self, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
         let (parts, body) = request.into_parts();
-        // The annotation page's requests stop here: their path holds its token.
-        if parts.uri.path().starts_with(page::PREFIX) {
-            let body = match Limited::new(body, page::MAX_BODY).collect().await {
-                Ok(body) => body.to_bytes(),
-                Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
-            };
-            let response = self.reflex.page(&parts, &body).await;
-            return Ok(response.map(|b| Full::new(b).map_err(|e| match e {}).boxed()));
-        }
         let body = match Limited::new(body, MAX_BODY).collect().await {
             Ok(body) => body.to_bytes(),
             Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),

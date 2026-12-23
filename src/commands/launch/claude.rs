@@ -261,10 +261,11 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             .env("ANTHROPIC_BASE_URL", &proxy.base_url);
         // The mod tells the page which turns there are: no mod, nothing to show. It can switch
         // annotation on later, so the page is there even when the session starts without.
+        // Without Reflex there is no page: the band asks alone.
         if use_mcp {
             let page = proxy.open_page(super::mcp::page_api(token, &session_id), |page| page);
             match page {
-                Ok(url) if annotating => {
+                Ok(Some(url)) if annotating => {
                     eprintln!("  {} {url}", console::style("Annotate in your browser:").dim());
                 }
                 Ok(_) => {}
