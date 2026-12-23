@@ -1,4 +1,5 @@
-//! The session's local proxy: `edgee launch` points the agent at it, and it passes every request
+//! A session's local proxy: `edgee launch` points the agent at it (on Reflex's daemon, which
+//! serves every session's: [`crate::daemon`]), and it passes every request
 //! on to the Edgee gateway, streaming the answer back. On the way it shows each model request
 //! (Messages, Chat Completions, Responses, Gemini: [`Api`]) to Reflex ([`Session::observe`]),
 //! which labels the turns the developer starts. A request that starts a turn waits for its label, at most
@@ -42,7 +43,7 @@ const REQUEST_ID_HEADER: &str = "x-edgee-request-id";
 /// The largest request passed on: a long session with images stays far below it.
 const MAX_BODY: usize = 256 << 20;
 
-type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type Body = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Headers about one connection, not the request: each hop sets its own.
 const HOP_BY_HOP: [&str; 8] = [
@@ -66,19 +67,16 @@ pub struct Proxy {
 
 impl Proxy {
     pub fn new(gateway: &str, reflex: Session) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            // Bodies pass as they came, compressed or not.
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .build()?;
-        Ok(Self {
+        Ok(Self::with_client(client()?, gateway, reflex))
+    }
+
+    /// The same, sharing `client`'s connections with other proxies.
+    pub(crate) fn with_client(client: reqwest::Client, gateway: &str, reflex: Session) -> Self {
+        Self {
             gateway: gateway.trim_end_matches('/').to_string(),
             client,
             reflex,
-        })
+        }
     }
 
     /// Serves connections from `listener` until the task is dropped.
@@ -95,6 +93,17 @@ impl Proxy {
     }
 
     async fn forward(self, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+        let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
+        let path = path.to_string();
+        self.forward_as(&path, request).await
+    }
+
+    /// Passes `request` on as one for `path` (its query included), whatever its own says.
+    pub(crate) async fn forward_as(
+        self,
+        path: &str,
+        request: Request<Incoming>,
+    ) -> Result<Response<Body>, Infallible> {
         let (parts, body) = request.into_parts();
         let body = match Limited::new(body, MAX_BODY).collect().await {
             Ok(body) => body.to_bytes(),
@@ -104,12 +113,12 @@ impl Proxy {
         // the organization runs Reflex for the session.
         let annotating = self.reflex.annotating();
         let labels = self.reflex.labels();
-        let api = Api::of_path(parts.uri.path()).filter(|_| labels && parts.method == Method::POST);
+        let api = Api::of_path(path.split('?').next().unwrap_or(path))
+            .filter(|_| labels && parts.method == Method::POST);
         let turn = api.and_then(|api| {
             let json = decoded(&parts.headers, &body)?;
             self.reflex.observe(api, &json)
         });
-        let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let mut headers = parts.headers;
         strip(&mut headers);
         headers.remove(header::HOST);
@@ -159,6 +168,18 @@ impl Proxy {
         strip(response.headers_mut());
         Ok(response.map(|b| b.map_err(Into::into).boxed()))
     }
+}
+
+/// What proxies reach the gateway with.
+pub(crate) fn client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        // Bodies pass as they came, compressed or not.
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()?)
 }
 
 /// A label as `x-edgee-reflex` gives it: `tier=…;confidence=…;task=…;reaction=…;run=…`, each
@@ -232,7 +253,7 @@ fn decoded<'a>(headers: &HeaderMap, body: &'a Bytes) -> Option<Cow<'a, [u8]>> {
     (json.len() <= MAX_BODY).then_some(Cow::Owned(json))
 }
 
-fn error(status: StatusCode, message: &str) -> Response<Body> {
+pub(crate) fn error(status: StatusCode, message: &str) -> Response<Body> {
     let body = json!({"type": "error", "error": {"type": "api_error", "message": message}});
     Response::builder()
         .status(status)

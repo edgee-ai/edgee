@@ -29,8 +29,6 @@ pub use encode::Encoded;
 use head::{Head, HeadConfig};
 use qwen3::{Backbone, Config};
 use reflex_proxy::session::Labeller;
-#[cfg(unix)]
-use reflex_proxy::session::Session;
 pub use reflex_proxy::{Answer, Ask, Label};
 
 /// The `reflex.json` format this build reads.
@@ -280,47 +278,6 @@ pub fn installed_in(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>>
         }
     }
     Ok(found)
-}
-
-/// Reflex for one Claude Code session (`edgee launch claude`): its local proxy
-/// ([`crate::local_proxy`]) labelling each turn with Reflex's daemon serving `bundle`, started
-/// if needed and shared by every session ([`daemon`]); a turn that starts before the model is
-/// ready gets no label.
-#[cfg(unix)]
-pub async fn start(
-    bundle: PathBuf,
-    gateway: &str,
-    used: crate::local_proxy::Use,
-) -> Result<crate::local_proxy::LocalProxy> {
-    let lease = uuid::Uuid::new_v4().to_string();
-    let joined = daemon::ensure(&bundle, &lease, 0).await?;
-    let status = joined.status;
-    let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
-    let proxy =
-        crate::local_proxy::LocalProxy::serve(used.session(Session::ready(remote)), gateway)?;
-    let info = crate::local_proxy::ReflexInfo {
-        run: status.run.clone(),
-        device: Some(status.device.clone()),
-        loading: !status.is_ready(),
-        shared: joined.shared,
-    };
-    let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease));
-    Ok(proxy.with_reflex(info, Some(keep_alive)))
-}
-
-/// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session
-/// end to end without one (`EDGEE_REFLEX_SIMULATE=1`, debug builds only).
-#[cfg(all(unix, debug_assertions))]
-pub fn simulated(
-    gateway: &str,
-    used: crate::local_proxy::Use,
-) -> Result<crate::local_proxy::LocalProxy> {
-    let session = used.session(Session::ready(reflex_proxy::session::Simulated));
-    let info = crate::local_proxy::ReflexInfo {
-        run: "simulated".into(),
-        ..Default::default()
-    };
-    Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None))
 }
 
 /// The Mac's GPU, when this build can use one (the `reflex-metal` feature).

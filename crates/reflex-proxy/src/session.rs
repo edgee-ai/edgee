@@ -13,11 +13,12 @@
 //! marking the session annotated ([`Session::annotating`]), and stops labelling its turns
 //! unless the organization runs Reflex for the session ([`Session::labels`]).
 //!
-//! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
-//! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
+//! Reflex's daemon serves every session, each labelling with its one model
+//! ([`Session::with_model`], [`crate::daemon`]); a turn that starts before it is ready
 //! is not labelled. Texts are never logged.
 
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,8 +53,7 @@ fn reply(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
 const MESSAGE_QUESTIONS: [&str; 2] = ["capability", "task_type"];
 const EXCHANGE_QUESTION: &str = "reaction_context";
 
-/// What a session labels with: the CLI's loaded Reflex bundle, Reflex's daemon
-/// ([`crate::daemon::Remote`]), or a stand-in in tests.
+/// What a session labels with: the CLI's loaded Reflex bundle, or a stand-in in tests.
 pub trait Labeller: Send + Sync + 'static {
     fn run(&self) -> &str;
     fn questions(&self) -> Vec<String>;
@@ -161,6 +161,8 @@ pub struct Session {
     /// Whether the organization runs Reflex for this session ([`Session::labelling_always`]):
     /// its turns are labelled whether the developer annotates or not.
     always: bool,
+    /// Where the annotation switch is kept, for a daemon that restarts mid-session.
+    kept: Option<PathBuf>,
 }
 
 impl Default for Session {
@@ -170,6 +172,7 @@ impl Default for Session {
             turns: Turns::default(),
             annotating: Arc::new(AtomicBool::new(true)),
             always: false,
+            kept: None,
         }
     }
 }
@@ -185,8 +188,15 @@ impl Session {
         self.model.load(load, on_done);
     }
 
-    /// A session whose labeller is already loaded: Reflex's daemon, or a stand-in for the
-    /// model.
+    /// A session labelling with `model`, which others may share, loaded or not yet.
+    pub fn with_model(model: Model) -> Self {
+        Self {
+            model,
+            ..Self::default()
+        }
+    }
+
+    /// A session whose labeller is already loaded.
     pub fn ready(labeller: impl Labeller) -> Self {
         Self {
             model: Model::ready(labeller),
@@ -216,6 +226,20 @@ impl Session {
     pub fn annotated(self, on: bool) -> Self {
         self.set_annotating(on);
         self
+    }
+
+    /// The same session, its annotation switch kept in `file`: as the developer last set it
+    /// there, if they did.
+    pub fn keeping(self, file: PathBuf) -> Self {
+        match std::fs::read_to_string(&file).as_deref().map(str::trim) {
+            Ok("on") => self.set_annotating(true),
+            Ok("off") => self.set_annotating(false),
+            _ => {}
+        }
+        Self {
+            kept: Some(file),
+            ..self
+        }
     }
 
     /// Whether the developer annotates this session's turns. Off, the proxy does not tell the
@@ -298,6 +322,9 @@ impl Session {
             match serde_json::from_slice::<Annotate>(&body) {
                 Ok(annotate) => {
                     self.set_annotating(annotate.on);
+                    if let Some(file) = &self.kept {
+                        let _ = std::fs::write(file, if annotate.on { "on" } else { "off" });
+                    }
                     (StatusCode::OK, json!({"on": annotate.on}))
                 }
                 Err(_) => (

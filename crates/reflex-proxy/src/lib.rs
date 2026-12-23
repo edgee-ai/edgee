@@ -7,8 +7,8 @@
 //! - [`session`]: the labeller (behind [`session::Labeller`]) and the turns it labelled, served
 //!   to the Claude Code mod on a Unix socket.
 //! - [`turns`]: which requests start a turn, in each API agents speak, and their labels.
-//! - [`daemon`]: one model for every session on the machine, served on a Unix socket, and
-//!   [`daemon::Remote`], the labeller a session asks it with.
+//! - [`daemon`]: the one process that serves every session on the machine: one proxy port, each
+//!   session on its own path, and one model.
 //! - [`model`]: a labeller, loading or loaded, labelling one message at a time.
 //!
 //! The model itself is not here: the CLI loads it and hands it over as a [`session::Labeller`].

@@ -17,8 +17,8 @@
 //!
 //! `edgee launch claude`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
 //! profile), labels its Claude Code session's turns with Reflex's daemon, which loads the
-//! installed model once for every session (started by the first, `edgee reflex daemon`,
-//! hidden), and stops once no session has used it for a while.
+//! installed model once for every session and runs the one local proxy they go through (started
+//! by the first, `edgee reflex daemon`, hidden), and stops once no session has used it for a while.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -71,11 +71,11 @@ enum Action {
         #[arg(long)]
         model: Option<PathBuf>,
     },
-    /// Stop Reflex's daemon, which serves the model to your Claude Code sessions (the next
-    /// session starts it again)
+    /// Stop Reflex's daemon, the local proxy and model your sessions share (running sessions, or
+    /// the next one, start it again)
     #[cfg(unix)]
     Stop,
-    /// Run Reflex's daemon in the foreground (`edgee launch claude` starts it in the background)
+    /// Run Reflex's daemon in the foreground (`edgee launch` starts it in the background)
     #[cfg(unix)]
     #[command(hide = true)]
     Daemon,
@@ -106,10 +106,13 @@ pub async fn run(opts: Options) -> Result<()> {
         Action::Check { details, model } => check(model, details),
         #[cfg(unix)]
         Action::Stop => {
-            if reflex::daemon::stop().await? {
-                println!("  {} Reflex's daemon stopped", style("✓").green());
-            } else {
-                println!("  Reflex's daemon is not running");
+            match reflex::daemon::stop().await? {
+                Some(0) => println!("  {} Reflex's daemon stopped", style("✓").green()),
+                Some(_) => println!(
+                    "  {} Reflex's daemon stopped: sessions still running start it again, as their requests go through it",
+                    style("✓").green()
+                ),
+                None => println!("  Reflex's daemon is not running"),
             }
             Ok(())
         }
@@ -1014,7 +1017,7 @@ async fn daemon_line() -> String {
     };
     match status {
         None => format!(
-            "{} not running: the next annotated Claude Code session (`EDGEE_ANNOTATE=1`) starts it",
+            "{} not running: the next session that needs it starts it",
             style("Daemon ·").bold()
         ),
         Some(s) => {
@@ -1026,11 +1029,16 @@ async fn daemon_line() -> String {
                 1 => "1 session".to_string(),
                 n => format!("{n} sessions"),
             };
+            let model = if s.run.is_empty() {
+                "no model loaded".to_string()
+            } else if s.device.is_empty() {
+                s.run
+            } else {
+                format!("{} on the {}", s.run, s.device)
+            };
             format!(
-                "{} {} on the {} · {state} · {sessions} · pid {} · `edgee reflex stop` stops it",
+                "{} {model} · {state} · {sessions} · pid {} · `edgee reflex stop` stops it",
                 style("Daemon ·").bold(),
-                s.run,
-                s.device,
                 s.pid
             )
         }

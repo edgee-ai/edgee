@@ -63,6 +63,8 @@ jobs:
       - run: "cargo test --lib reflex::"
       # The local proxy, its sessions and Reflex's daemon: their own crate.
       - run: cargo test -p reflex-proxy
+      # Launches sharing the daemon's proxy, end to end.
+      - run: cargo test --test shared_proxy
 
   machete:
     name: cargo machete

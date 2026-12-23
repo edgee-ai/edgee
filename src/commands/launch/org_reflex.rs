@@ -1,9 +1,10 @@
 //! Reflex on every launch target: the local proxy ([`crate::local_proxy`]) between an agent and
-//! the gateway, labelling each turn the developer starts with Reflex on this machine.
+//! the gateway, labelling each turn the developer starts with Reflex on this machine. One proxy,
+//! in Reflex's daemon, serves every launch.
 //!
-//! `edgee launch claude` starts it while the developer annotates (the Claude Code mod drives
+//! `edgee launch claude` goes through it while the developer annotates (the Claude Code mod drives
 //! it) or the organization runs Reflex for the launch. Every other target has no mod, so no
-//! annotation: it starts the proxy only when the organization runs Reflex ([`OrgProxy`]): for the
+//! annotation: it goes through the proxy only when the organization runs Reflex ([`OrgProxy`]): for the
 //! whole org, or for the squads, members and coding-agent keys an admin picked, the launch naming
 //! its key. It points the agent's model requests at it. The proxy reads the Messages API, Chat
 //! Completions, Responses and Gemini requests alike ([`reflex_proxy::turns::Api`]).
@@ -15,7 +16,7 @@
 /// Where an agent without the Claude Code mod sends its model requests: the local proxy when
 /// the organization runs Reflex for this launch, else the gateway itself. Keep it until the
 /// agent exits, and drop it before `std::process::exit` (which runs no destructor) so the
-/// proxy's private folder is removed.
+/// session's private folder is removed.
 pub(crate) struct OrgProxy {
     gateway: String,
     #[cfg(unix)]
@@ -23,7 +24,7 @@ pub(crate) struct OrgProxy {
 }
 
 impl OrgProxy {
-    /// Starts the proxy to `gateway` when the organization runs Reflex for this launch's
+    /// Opens a session to `gateway` on the proxy when the organization runs Reflex for this launch's
     /// `provider` key (a [`crate::config::Profile::provider`] name). `edgee print-config`
     /// starts nothing: it says so in its notes instead.
     pub(crate) async fn start(creds: &crate::config::Credentials, provider: &str, gateway: &str) -> Self {
@@ -36,7 +37,7 @@ impl OrgProxy {
             }
             if super::preview::enabled() {
                 super::preview::note(
-                    "Your organization runs Reflex: model requests go through a local Reflex proxy (127.0.0.1, a new port each launch) that labels each turn, then to the gateway.",
+                    "Your organization runs Reflex: model requests go through a local Reflex proxy (127.0.0.1, one for all your sessions) that labels each turn, then to the gateway.",
                 );
                 return Self::direct(gateway);
             }
@@ -64,7 +65,7 @@ impl OrgProxy {
     }
 
     /// The base URL the agent sends its model requests to, without a trailing slash: the
-    /// proxy's (`http://127.0.0.1:<port>`) or the gateway's. The proxy passes every path on as
+    /// proxy's (`http://127.0.0.1:<port>/<session>`) or the gateway's. The proxy passes every path on as
     /// it came, so append `/v1` as for the gateway.
     pub(crate) fn base_url(&self) -> &str {
         #[cfg(unix)]
@@ -75,7 +76,7 @@ impl OrgProxy {
     }
 }
 
-/// The annotated session's proxy to `gateway`: labelling with Reflex when this build has it and
+/// The session's place on the proxy to `gateway`: labelling with Reflex when this build has it and
 /// a model is installed, else without (launch says why). None when it cannot start: the session
 /// then talks to the gateway directly.
 #[cfg(unix)]
@@ -98,7 +99,11 @@ pub(crate) async fn start_local_proxy(
     if !used.annotating {
         return None;
     }
-    match crate::local_proxy::LocalProxy::without_reflex(gateway, &why, used) {
+    #[cfg(feature = "reflex")]
+    let opened = crate::local_proxy::LocalProxy::open(gateway, used, Err(why)).await;
+    #[cfg(not(feature = "reflex"))]
+    let opened = crate::local_proxy::LocalProxy::serve(gateway, used, &why);
+    match opened {
         Ok(proxy) => Some(proxy),
         Err(e) => {
             eprintln!(
@@ -166,7 +171,8 @@ async fn start_reflex(
     if crate::config::parse_bool_flag(&std::env::var("EDGEE_REFLEX_SIMULATE").unwrap_or_default())
         == Some(true)
     {
-        return match crate::reflex::simulated(gateway, used) {
+        let simulated = Ok(crate::reflex::daemon::simulated());
+        return match crate::local_proxy::LocalProxy::open(gateway, used, simulated).await {
             Ok(reflex) => {
                 eprintln!(
                     "  {} simulated (EDGEE_REFLEX_SIMULATE): fixed rules, no model",
@@ -213,7 +219,11 @@ async fn start_reflex(
             return Err(format!("{e:#}"));
         }
     }
-    match crate::reflex::start(bundle, gateway, used).await {
+    let opened = match crate::reflex::daemon::wanted(&bundle) {
+        Ok(wanted) => crate::local_proxy::LocalProxy::open(gateway, used, Ok(wanted)).await,
+        Err(e) => Err(e),
+    };
+    match opened {
         Ok(proxy) => {
             if let Some(reflex) = &proxy.reflex {
                 let place = reflex.device.as_deref().unwrap_or("CPU");

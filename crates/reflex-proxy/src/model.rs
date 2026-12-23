@@ -25,10 +25,22 @@ pub enum Readiness {
     Failed(String),
 }
 
+/// The labeller, and which load it comes from: one that ends after a newer one began is dropped.
+struct Slot {
+    load: u64,
+    state: State,
+}
+
+impl Slot {
+    fn new(state: State) -> Self {
+        Self { load: 0, state }
+    }
+}
+
 /// A labeller, loading or loaded: cheap to clone, every clone the same.
 #[derive(Clone)]
 pub struct Model {
-    state: Arc<RwLock<State>>,
+    slot: Arc<RwLock<Slot>>,
     /// One message at a time.
     busy: Arc<Mutex<()>>,
 }
@@ -36,7 +48,7 @@ pub struct Model {
 impl Default for Model {
     fn default() -> Self {
         Self {
-            state: Arc::new(RwLock::new(State::Loading)),
+            slot: Arc::new(RwLock::new(Slot::new(State::Loading))),
             busy: Arc::new(Mutex::new(())),
         }
     }
@@ -45,13 +57,25 @@ impl Default for Model {
 impl Model {
     /// Loads the labeller on a blocking thread and warms it up; `on_done` hears how it went.
     /// A panic while loading fails the model like an error does, rather than leaving it
-    /// loading for ever.
+    /// loading for ever. It takes the place of the labeller loaded before, if any, at once.
     pub fn load<L, F>(&self, load: F, on_done: impl FnOnce(&Result<String>) + Send + 'static)
     where
         L: Labeller,
         F: FnOnce() -> Result<L> + Send + 'static,
     {
-        let state = self.state.clone();
+        let slot = self.slot.clone();
+        let this = {
+            let mut slot = slot.write().unwrap();
+            slot.load += 1;
+            slot.state = State::Loading;
+            slot.load
+        };
+        let settle = move |state: State| {
+            let mut slot = slot.write().unwrap();
+            if slot.load == this {
+                slot.state = state;
+            }
+        };
         tokio::task::spawn_blocking(move || {
             let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 load().and_then(|labeller| {
@@ -66,11 +90,11 @@ impl Model {
             let outcome = match loaded {
                 Ok(labeller) => {
                     let run = labeller.run().to_string();
-                    *state.write().unwrap() = State::Ready(Arc::new(labeller));
+                    settle(State::Ready(Arc::new(labeller)));
                     Ok(run)
                 }
                 Err(e) => {
-                    *state.write().unwrap() = State::Failed(format!("{e:#}"));
+                    settle(State::Failed(format!("{e:#}")));
                     Err(e)
                 }
             };
@@ -81,19 +105,26 @@ impl Model {
     /// A model that will not label: `why` answers every ask.
     pub fn failed(why: &str) -> Self {
         let model = Self::default();
-        *model.state.write().unwrap() = State::Failed(why.to_string());
+        model.slot.write().unwrap().state = State::Failed(why.to_string());
         model
+    }
+
+    /// Has `why` answer every ask from now on, whatever was loaded or loading.
+    pub fn fail(&self, why: &str) {
+        let mut slot = self.slot.write().unwrap();
+        slot.load += 1;
+        slot.state = State::Failed(why.to_string());
     }
 
     /// A model whose labeller is already loaded.
     pub fn ready(labeller: impl Labeller) -> Self {
         let model = Self::default();
-        *model.state.write().unwrap() = State::Ready(Arc::new(labeller));
+        model.slot.write().unwrap().state = State::Ready(Arc::new(labeller));
         model
     }
 
     pub fn readiness(&self) -> Readiness {
-        match &*self.state.read().unwrap() {
+        match &self.slot.read().unwrap().state {
             State::Loading => Readiness::Loading,
             State::Ready(_) => Readiness::Ready,
             State::Failed(e) => Readiness::Failed(e.clone()),
@@ -116,7 +147,7 @@ impl Model {
     }
 
     fn labeller(&self) -> Result<Arc<dyn Labeller>> {
-        match &*self.state.read().unwrap() {
+        match &self.slot.read().unwrap().state {
             State::Ready(l) => Ok(l.clone()),
             State::Loading => bail!("Reflex is loading"),
             State::Failed(e) => bail!("{e}"),

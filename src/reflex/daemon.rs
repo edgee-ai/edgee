@@ -1,36 +1,31 @@
-//! `edgee reflex daemon`: Reflex's model, loaded once for every Claude Code session on this
+//! `edgee reflex daemon`: the one local proxy, and Reflex's model, for every session on this
 //! machine ([`reflex_proxy::daemon`]).
 //!
-//! `edgee launch claude` starts it when none answers ([`ensure`]), in the background and on its
-//! own (its own process group, its output in `daemon.log`). A lock file keeps it to one per user.
+//! `edgee launch` starts it when none answers ([`join`]), in the background and on its own (its
+//! own process group, its output in `daemon.log`). A lock file keeps it to one per user.
 //!
-//! Each session holds a lease on it ([`keep_alive`]). A launch that wants another edgee, model
-//! or `EDGEE_REFLEX_DEVICE` than the daemon runs replaces it only when no other session holds a
-//! lease: otherwise it shares the running one, says so, and its own heartbeat switches the daemon
-//! to what it wants once it is the last session. It stops once no session holds a lease for
-//! [`IDLE`], or with `edgee reflex stop`.
+//! Each session registers with it and holds a lease ([`keep_alive`]). Agents keep the proxy
+//! address they were launched with, so a daemon that goes away is started again at once by its
+//! sessions, on the same port (`daemon.port`), and they register again. A launch from another
+//! edgee version replaces the daemon only when no session holds a lease: otherwise it shares the
+//! running one and says so. It stops once no session holds a lease for [`IDLE`], or with
+//! `edgee reflex stop`.
 //!
-//! Its socket, lock and log live in `<data dir>/reflex/`, a folder only this user can open.
+//! Its sockets, lock and log live in `<data dir>/reflex/`, a folder only this user can open.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use reflex_proxy::daemon::{self, About, Status, PROTOCOL};
+use reflex_proxy::daemon::{self, Loader, Logged, Registration, Status, Wanted, PROTOCOL};
 use reflex_proxy::model::Model;
 
 use super::{Bundle, SessionDevice};
-
-/// A session's place on the daemon: its status, and why the session shares a daemon set up
-/// otherwise than it asked, if it does.
-pub struct Joined {
-    pub status: Status,
-    pub shared: Option<String>,
-}
 
 /// How long the daemon stays up once no session has asked it anything.
 pub const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -41,6 +36,20 @@ const START_WAIT: Duration = Duration::from_secs(10);
 /// How long a new daemon waits for the one it replaces to let go of the lock.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a session waits to try again when the daemon cannot be started.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The log starts over past this size.
+const MAX_LOG: u64 = 4 << 20;
+
+/// The open files the daemon asks for: each request in flight, of any session, takes two, and
+/// macOS gives a process 256.
+const OPEN_FILES: libc::rlim_t = 8192;
+
+/// The bundle that stands for [`reflex_proxy::session::Simulated`] (debug builds only).
+#[cfg(debug_assertions)]
+const SIMULATED: &str = "simulated";
+
 /// `<data dir>/reflex`, created private.
 pub fn dir() -> Result<PathBuf> {
     let dir = crate::config::global_data_dir().join("reflex");
@@ -49,9 +58,9 @@ pub fn dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Where the daemon answers.
+/// Where the daemon answers. Named for its protocol: an edgee that speaks another has its own.
 pub fn socket() -> Result<PathBuf> {
-    Ok(dir()?.join("daemon.sock"))
+    Ok(dir()?.join(format!("daemon-{PROTOCOL}.sock")))
 }
 
 /// The daemon's output.
@@ -59,70 +68,127 @@ pub fn log() -> Result<PathBuf> {
     Ok(dir()?.join("daemon.log"))
 }
 
-/// The model's run name, as the daemon reports it: its folder's name.
-pub fn run_of(bundle: &Path) -> String {
-    bundle
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+/// The model in `bundle`, run as `EDGEE_REFLEX_DEVICE` says.
+pub fn wanted(bundle: &Path) -> Result<Wanted> {
+    Ok(Wanted {
+        // The daemon runs in another folder than the launch.
+        bundle: std::path::absolute(bundle)?,
+        run: bundle
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        setting: SessionDevice::from_env()?.name().to_string(),
+    })
 }
 
-/// Runs the daemon: the model sessions use ([`super::default_bundle`]: the launch's, which
-/// [`ensure`] names in `EDGEE_REFLEX_MODEL`) on the device they use ([`SessionDevice`]), until
-/// stopped or idle. Returns at once when another daemon holds the lock.
+/// The stand-in with fixed rules, in place of a model.
+#[cfg(debug_assertions)]
+pub fn simulated() -> Wanted {
+    Wanted {
+        bundle: SIMULATED.into(),
+        run: SIMULATED.into(),
+        setting: SessionDevice::Auto.name().into(),
+    }
+}
+
+/// Runs the daemon until stopped or idle. Returns at once when another daemon holds the lock.
 pub async fn run() -> Result<()> {
     let dir = dir()?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("daemon.lock"))?;
+        .open(dir.join(format!("daemon-{PROTOCOL}.lock")))?;
     if !take(&lock).await {
         eprintln!("Reflex daemon: another one is running");
         return Ok(());
     }
-    let bundle = super::default_bundle()?;
-    let Some((device, dtype)) = SessionDevice::from_env()?.resolve()? else {
-        bail!(
-            "{}=off: Reflex does not run on this machine",
-            SessionDevice::VARIABLE
-        );
-    };
-    let socket = dir.join("daemon.sock");
+    raise_open_files();
+    let proxy = listen(&dir.join(format!("daemon-{PROTOCOL}.port"))).await?;
+    let socket = socket()?;
     // Left by a daemon that did not stop cleanly: the lock says none is running.
     let _ = std::fs::remove_file(&socket);
     let listener = tokio::net::UnixListener::bind(&socket)
         .with_context(|| format!("Listening on {}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
 
-    let about = About {
-        edgee: env!("CARGO_PKG_VERSION").to_string(),
-        run: run_of(&bundle),
-        device: if device.is_cpu() { "CPU" } else { "GPU" }.to_string(),
-        setting: SessionDevice::from_env()?.name().to_string(),
-    };
+    let edgee = env!("CARGO_PKG_VERSION");
     eprintln!(
-        "Reflex daemon {}: serving {} on the {} (pid {})",
-        about.edgee,
-        about.run,
-        about.device,
+        "Reflex daemon {edgee}: proxy on {} (pid {})",
+        proxy.local_addr()?,
         std::process::id()
     );
-    let model = Model::default();
-    let started = Instant::now();
-    model.load(
-        move || Bundle::load(&bundle, &device, dtype),
-        move |outcome| match outcome {
-            Ok(run) => eprintln!("Reflex daemon: {run} ready in {:.1?}", started.elapsed()),
-            Err(e) => eprintln!("Reflex daemon: the model did not load: {e:#}"),
-        },
-    );
-    daemon::serve(model, about, listener, IDLE).await;
+    let loader: Loader = Arc::new(load);
+    daemon::serve(edgee, loader, listener, proxy, IDLE).await?;
     let _ = std::fs::remove_file(&socket);
     eprintln!("Reflex daemon: stopped");
     drop(lock);
     // A label still running on a blocking thread would keep the runtime from shutting down.
     std::process::exit(0);
+}
+
+/// Loads the model a session wants into `model`, in the background.
+fn load(model: &Model, wanted: &Wanted) -> Result<String> {
+    #[cfg(debug_assertions)]
+    if wanted.bundle.as_os_str() == SIMULATED {
+        model.load(
+            || Ok(Logged(reflex_proxy::session::Simulated)),
+            |_| eprintln!("Reflex daemon: simulated"),
+        );
+        return Ok("CPU".into());
+    }
+    let Some((device, dtype)) = SessionDevice::parse(Some(&wanted.setting))?.resolve()? else {
+        bail!(
+            "{}=off: Reflex does not run on this machine",
+            SessionDevice::VARIABLE
+        );
+    };
+    let place = if device.is_cpu() { "CPU" } else { "GPU" };
+    eprintln!("Reflex daemon: loading {} on the {place}", wanted.run);
+    let bundle = wanted.bundle.clone();
+    let started = Instant::now();
+    model.load(
+        move || Bundle::load(&bundle, &device, dtype).map(Logged),
+        move |outcome| match outcome {
+            Ok(run) => eprintln!("Reflex daemon: {run} ready in {:.1?}", started.elapsed()),
+            Err(e) => eprintln!("Reflex daemon: the model did not load: {e:#}"),
+        },
+    );
+    Ok(place.into())
+}
+
+/// The proxy's listener, on the port the last daemon had (kept in `file`): the agents of
+/// sessions still running send their requests there.
+async fn listen(file: &Path) -> Result<tokio::net::TcpListener> {
+    let last = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|port| port.trim().parse::<u16>().ok());
+    if let Some(port) = last {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) => eprintln!(
+                "Reflex daemon: port {port} is taken ({e}): sessions already running lose their proxy"
+            ),
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    std::fs::write(file, listener.local_addr()?.port().to_string())?;
+    Ok(listener)
+}
+
+/// Asks for [`OPEN_FILES`], or as many as this process may have.
+fn raise_open_files() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only read or write `limit`, which outlives them.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < OPEN_FILES {
+            limit.rlim_cur = OPEN_FILES.min(limit.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
 }
 
 /// Takes the lock, waiting a little for a daemon that is stopping.
@@ -139,98 +205,58 @@ async fn take(lock: &File) -> bool {
     }
 }
 
-/// How a daemon differs from what this launch wants (`run` on `setting`, this edgee), if it does.
-fn difference(status: &Status, run: &str, setting: &str) -> Option<String> {
+/// Opens a launch's session on the daemon: the running one, unless another edgee version runs it
+/// and no session holds it; else a new one, started in the background. Its model may still be
+/// loading.
+pub async fn join(session: &Registration) -> Result<Status> {
+    let socket = socket()?;
+    if let Ok(status) = daemon::status(&socket).await {
+        if status.edgee == env!("CARGO_PKG_VERSION") || status.sessions > 0 {
+            return daemon::register(&socket, session).await;
+        }
+        replace(&socket).await;
+    }
+    start_and_register(&socket, session).await
+}
+
+/// Starts a daemon and opens `session` on the one that answers, this one or another session's.
+async fn start_and_register(socket: &Path, session: &Registration) -> Result<Status> {
+    start()?;
+    let until = Instant::now() + START_WAIT;
+    while daemon::status(socket).await.is_err() {
+        if Instant::now() >= until {
+            bail!("Reflex's daemon did not start: see {}", log()?.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    daemon::register(socket, session).await
+}
+
+/// Why the session shares a daemon set up otherwise than it asked, if it does.
+pub fn shared(status: &Status, wanted: Option<&Wanted>) -> Option<String> {
     let edgee = env!("CARGO_PKG_VERSION");
     let mut differs = Vec::new();
-    if status.run != run {
-        differs.push(format!("{} (not {run})", status.run));
-    }
-    if status.setting != setting {
-        let theirs = if status.setting.is_empty() {
-            "?"
-        } else {
-            &status.setting
-        };
-        differs.push(format!(
-            "{}={theirs} (not {setting})",
-            SessionDevice::VARIABLE
-        ));
+    if let Some(wanted) = wanted {
+        if status.run != wanted.run {
+            differs.push(format!("{} (not {})", status.run, wanted.run));
+        }
+        if status.setting != wanted.setting {
+            differs.push(format!(
+                "{}={} (not {})",
+                SessionDevice::VARIABLE,
+                status.setting,
+                wanted.setting
+            ));
+        }
     }
     if status.edgee != edgee {
         differs.push(format!("edgee {} (not {edgee})", status.edgee));
     }
-    (!differs.is_empty()).then(|| differs.join(", "))
-}
-
-/// Joins the daemon that serves `bundle` as session `lease`, holding `mine` of its leases already
-/// (0 on launch, 1 when renewing): the running one when it serves what this launch wants, or
-/// when other sessions hold it (shared, never cut from under them); else a new one, started in
-/// the background. Its model may still be loading.
-pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
-    let socket = socket()?;
-    let run = run_of(bundle);
-    let setting = SessionDevice::from_env()?.name();
-    if let Ok(status) = daemon::status(&socket).await {
-        match decide(&status, &run, setting, mine) {
-            Decision::Join => return join(&socket, lease, None).await,
-            Decision::Share(shared) => return join(&socket, lease, Some(shared)).await,
-            Decision::Replace => replace(&socket).await,
-        }
-    }
-    start(bundle)?;
-    let until = Instant::now() + START_WAIT;
-    while daemon::status(&socket).await.is_err() {
-        if Instant::now() >= until {
-            bail!(
-                "Reflex's daemon did not start: see {}",
-                log().map(|l| l.display().to_string()).unwrap_or_default()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    join(&socket, lease, None).await
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Decision {
-    /// It serves what this launch wants.
-    Join,
-    /// It does not, but other sessions hold it: share it rather than cut them off (why, for
-    /// the developer).
-    Share(String),
-    /// Another protocol, a model that failed, or another setup no one else holds.
-    Replace,
-}
-
-/// What a launch wanting `run` on `setting`, and holding `mine` of its leases, does with the
-/// running daemon.
-fn decide(status: &Status, run: &str, setting: &str, mine: usize) -> Decision {
-    if status.protocol != PROTOCOL || status.is_failed() {
-        return Decision::Replace;
-    }
-    let others = status.sessions.saturating_sub(mine);
-    match difference(status, run, setting) {
-        None => Decision::Join,
-        Some(_) if others == 0 => Decision::Replace,
-        Some(differs) => {
-            let sessions = if others == 1 {
-                "another session"
-            } else {
-                "other sessions"
-            };
-            Decision::Share(format!(
-                "shared with {sessions}, which started it with {differs}; this session switches it once they end"
-            ))
-        }
-    }
-}
-
-/// Takes the session's lease on the running daemon.
-async fn join(socket: &Path, lease: &str, shared: Option<String>) -> Result<Joined> {
-    Ok(Joined {
-        status: daemon::renew(socket, lease).await?,
-        shared,
+    (!differs.is_empty()).then(|| {
+        format!(
+            "shared with your other sessions, which run {} until they end",
+            differs.join(", ")
+        )
     })
 }
 
@@ -243,49 +269,46 @@ async fn replace(socket: &Path) {
     }
 }
 
-/// Holds the session's lease while it runs: renews it every [`daemon::HEARTBEAT`]; starts a
-/// new daemon when none answers (it crashed, or was stopped); and switches a daemon set up
-/// otherwise than this launch wants once this session is the last one holding it.
-pub async fn keep_alive(bundle: PathBuf, lease: String) {
+/// Holds the session while its agent runs: renews its lease every [`daemon::HEARTBEAT`], and
+/// starts a new daemon as soon as the running one goes away (it crashed, or was stopped), since
+/// the agent's requests go through it.
+pub async fn keep_alive(session: Registration) {
     let Ok(socket) = socket() else { return };
-    let run = run_of(&bundle);
     loop {
-        tokio::time::sleep(daemon::HEARTBEAT).await;
-        let Ok(setting) = SessionDevice::from_env().map(SessionDevice::name) else {
-            return;
-        };
-        match daemon::renew(&socket, &lease).await {
-            Ok(status) => {
-                if decide(&status, &run, setting, 1) == Decision::Replace {
-                    let _ = ensure(&bundle, &lease, 1).await;
-                }
-            }
-            Err(_) => {
-                let _ = ensure(&bundle, &lease, 0).await;
-            }
+        let _ = tokio::time::timeout(daemon::HEARTBEAT, daemon::gone(&socket)).await;
+        if daemon::register(&socket, &session).await.is_err()
+            && start_and_register(&socket, &session).await.is_err()
+        {
+            tokio::time::sleep(RETRY).await;
         }
     }
 }
 
-/// Stops the daemon: true when one was running.
-pub async fn stop() -> Result<bool> {
+/// Stops the daemon: the sessions it was serving, None when none was running. They start it
+/// again.
+pub async fn stop() -> Result<Option<usize>> {
     let socket = socket()?;
-    if daemon::status(&socket).await.is_err() {
-        return Ok(false);
-    }
+    let Ok(status) = daemon::status(&socket).await else {
+        return Ok(None);
+    };
     daemon::shutdown(&socket).await?;
-    Ok(true)
+    Ok(Some(status.sessions))
 }
 
-/// Starts `edgee reflex daemon` in the background, on its own: it outlives the launch. It serves
-/// `bundle`, the one the launch wants, never the newest installed one, which may differ (an
-/// organization's model rolled back to one installed earlier): a daemon serving another would be
-/// replaced at every heartbeat.
-fn start(bundle: &Path) -> Result<()> {
-    let log = File::create(log()?)?;
+/// Starts `edgee reflex daemon` in the background, on its own: it outlives the launch.
+fn start() -> Result<()> {
+    let path = log()?;
+    // Several sessions may start one at once: only one stays, and the others must not wipe its
+    // log.
+    let full = std::fs::metadata(&path).is_ok_and(|log| log.len() > MAX_LOG);
+    let log = OpenOptions::new().create(true).append(true).open(path)?;
+    if full {
+        log.set_len(0)?;
+    }
     Command::new(std::env::current_exe()?)
         .args(["reflex", "daemon"])
-        .env("EDGEE_REFLEX_MODEL", bundle)
+        // Any folder that stays: the launch's may be removed or unmounted.
+        .current_dir(dir()?)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
@@ -300,55 +323,51 @@ fn start(bundle: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn status(run: &str, setting: &str, sessions: usize, state: &str) -> Status {
+    fn status(run: &str, setting: &str) -> Status {
         Status {
-            protocol: PROTOCOL,
             edgee: env!("CARGO_PKG_VERSION").to_string(),
             pid: 1,
+            port: 1,
             run: run.into(),
             device: "GPU".into(),
             setting: setting.into(),
-            sessions,
-            state: state.into(),
+            sessions: 2,
+            state: "ready".into(),
             error: None,
-            questions: vec![],
+        }
+    }
+
+    fn wants(run: &str, setting: &str) -> Wanted {
+        Wanted {
+            bundle: run.into(),
+            run: run.into(),
+            setting: setting.into(),
         }
     }
 
     #[test]
-    fn a_launch_joins_a_daemon_that_serves_what_it_wants() {
-        let running = status("reflex-1", "auto", 2, "ready");
-        assert_eq!(decide(&running, "reflex-1", "auto", 0), Decision::Join);
-        let loading = status("reflex-1", "auto", 0, "loading");
-        assert_eq!(decide(&loading, "reflex-1", "auto", 0), Decision::Join);
-    }
-
-    #[test]
-    fn another_setup_is_shared_while_other_sessions_hold_it() {
-        let other_model = status("reflex-1", "auto", 1, "ready");
-        let Decision::Share(why) = decide(&other_model, "reflex-2", "auto", 0) else {
-            panic!("another session holds it: never cut it off");
-        };
-        assert!(why.contains("another session"), "{why}");
+    fn a_session_hears_what_it_shares_and_did_not_ask_for() {
+        let running = status("reflex-1", "gpu");
+        assert_eq!(shared(&running, Some(&wants("reflex-1", "gpu"))), None);
+        assert_eq!(shared(&running, None), None);
+        let why = shared(&running, Some(&wants("reflex-2", "cpu"))).unwrap();
         assert!(why.contains("reflex-1 (not reflex-2)"), "{why}");
-        let other_device = status("reflex-1", "gpu", 2, "ready");
-        let Decision::Share(why) = decide(&other_device, "reflex-1", "cpu", 0) else {
-            panic!("a device setting is part of the setup");
-        };
         assert!(why.contains("EDGEE_REFLEX_DEVICE=gpu (not cpu)"), "{why}");
+        let mut older = status("reflex-1", "gpu");
+        older.edgee = "0.0.1".into();
+        assert!(shared(&older, None).unwrap().contains("edgee 0.0.1 (not"));
     }
 
-    #[test]
-    fn another_setup_no_one_else_holds_is_replaced() {
-        let unheld = status("reflex-1", "auto", 0, "ready");
-        assert_eq!(decide(&unheld, "reflex-2", "auto", 0), Decision::Replace);
-        // A session renewing its own lease, the last one holding it.
-        let mine = status("reflex-1", "auto", 1, "ready");
-        assert_eq!(decide(&mine, "reflex-2", "auto", 1), Decision::Replace);
-        let failed = status("reflex-1", "auto", 3, "failed");
-        assert_eq!(decide(&failed, "reflex-1", "auto", 0), Decision::Replace);
-        let mut older = status("reflex-1", "auto", 3, "ready");
-        older.protocol = PROTOCOL + 1;
-        assert_eq!(decide(&older, "reflex-1", "auto", 0), Decision::Replace);
+    #[tokio::test]
+    async fn the_next_daemon_listens_where_the_last_one_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("port");
+        let first = listen(&file).await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let elsewhere = listen(&file).await.unwrap().local_addr().unwrap().port();
+        assert_ne!(elsewhere, port, "taken: another port, kept from now on");
+        drop(first);
+        let next = listen(&file).await.unwrap();
+        assert_eq!(next.local_addr().unwrap().port(), elsewhere);
     }
 }
