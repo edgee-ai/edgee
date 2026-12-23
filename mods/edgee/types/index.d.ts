@@ -90,6 +90,7 @@ declare module "claude-code" {
       savings: EdgeeSavings;
       annotation: EdgeeAnnotation;
       reflexLabel: StateFamily<EdgeeReflexLabel>; // per turn, Reflex on this machine's label for its message
+      turnRequestId: StateFamily<string>; // per turn, the gateway's id for its first request, as launch's proxy kept it
     };
   }
 }
