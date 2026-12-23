@@ -223,7 +223,9 @@ let timer;
 async function poll() {
   clearTimeout(timer);
   try {
-    const response = await fetch(`${BASE}/state?visible=${document.hidden ? 0 : 1}`);
+    // In view only while the developer looks at it: a window left open elsewhere is not.
+    const inView = !document.hidden && document.hasFocus();
+    const response = await fetch(`${BASE}/state?visible=${inView ? 1 : 0}`);
     if (!response.ok) throw new Error(String(response.status));
     const next = await response.json();
     // An answer on its way is newer than what was just read.
@@ -239,6 +241,8 @@ async function poll() {
 }
 
 document.addEventListener("visibilitychange", poll);
+window.addEventListener("focus", poll);
+window.addEventListener("blur", poll);
 
 document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || !current()) return;

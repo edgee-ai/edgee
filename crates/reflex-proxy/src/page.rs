@@ -431,14 +431,18 @@ impl Page {
         if !allowed(&field, &value) {
             bail!("Unknown {field}: {value}");
         }
-        let started_at = {
+        let (started_at, aborted) = {
             let turns = self.turns.lock().unwrap();
             let turn = turns.iter().find(|t| t.seen.turn_id == turn_id);
-            turn.map(|t| t.seen.started_at.clone())
+            turn.map(|t| (t.seen.started_at.clone(), t.seen.aborted))
                 .context("This turn is no longer in the session")?
         };
         let snapshot = observed.claimed(&turn_id);
-        let args = self.arguments(&started_at, &field, &value, snapshot.as_ref());
+        let mut args = self.arguments(&started_at, &field, &value, snapshot.as_ref());
+        // As the mod saves it: both write the same row.
+        if aborted {
+            args["aborted"] = json!(true);
+        }
         self.save(args).await?;
         let mut turns = self.turns.lock().unwrap();
         if let Some(turn) = turns.iter_mut().find(|t| t.seen.turn_id == turn_id) {
@@ -757,6 +761,19 @@ mod tests {
             state(&url).await["turns"][0]["answers"]["task_type"],
             "testing"
         );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_turn_is_saved_interrupted_as_the_mod_saves_it() {
+        let (session, url, _, saved) = session(confirmed()).await;
+        sync(
+            &session,
+            json!({"turns": [{"turnId": "t1", "startedAt": "2026-01-01T00:00:00.000Z",
+                "ended": true, "aborted": true}]}),
+        );
+        assert_eq!(answer(&url, "tier", "high").await.status(), 200);
+        let saved = saved.lock().unwrap();
+        assert_eq!(saved[0].1["params"]["arguments"]["aborted"], true);
     }
 
     #[tokio::test]
