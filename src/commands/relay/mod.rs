@@ -391,8 +391,11 @@ async fn run_with_reroute(
     // backend, so record the original upstream.
     let passthrough_to_upstream = uses_upstream_credentials(&agent);
     let debug_log_headers = crate::commands::launch::util::resolve_debug_log_keypair()?.map(|k| k.header_values());
+    // Rerouted requests go through the local Reflex proxy when the organization runs Reflex on
+    // every session; it lives as long as the relay.
+    let reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
     let mut gateway = build_gateway_target(
-        &gateway_url,
+        reflex.base_url(),
         api_key,
         session_id.clone(),
         repo,
@@ -514,6 +517,8 @@ async fn run_with_reroute(
             Some(status) => {
                 task.abort();
                 if let Some(code) = status.code() {
+                    // `process::exit` runs no destructor: stop the Reflex proxy first.
+                    drop(reflex);
                     std::process::exit(code);
                 }
             }
@@ -582,6 +587,8 @@ async fn run_with_reroute(
                     let _ = agent_child.wait().await;
                 }
                 task.abort();
+                // `process::exit` runs no destructor: stop the Reflex proxy first.
+                drop(reflex);
                 std::process::exit(130);
             }
         };
@@ -602,9 +609,13 @@ async fn run_with_reroute(
                     if is_agy_desktop(&agent) { "relay" } else { "launch" }
                 )).yellow()
             );
+            // `process::exit` runs no destructor: stop the Reflex proxy first.
+            drop(reflex);
             std::process::exit(1);
         }
         if let Some(code) = status.code() {
+            // `process::exit` runs no destructor: stop the Reflex proxy first.
+            drop(reflex);
             std::process::exit(code);
         }
     } else {
@@ -646,6 +657,8 @@ async fn run_with_reroute(
             copilot.finish(&session_id).await;
         }
         if let Some(code) = status.code() {
+            // `process::exit` runs no destructor: stop the Reflex proxy first.
+            drop(reflex);
             std::process::exit(code);
         }
     }

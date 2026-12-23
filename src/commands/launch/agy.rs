@@ -540,7 +540,9 @@ async fn launch_gateway(
     let session_id = reroute.create_session(&creds, "antigravity").await?;
 
     // Step 4: agy has no model discovery in gateway mode, so hand it the list.
-    let launch_env = gateway_mode_env(&creds, &gateway_url, &api_key, &session_id, wire).await?;
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    let launch_env = gateway_mode_env(&creds, reflex.base_url(), &api_key, &session_id, wire).await?;
 
     let mut cmd = std::process::Command::new(binary);
     cmd.args(args).envs(launch_env);
@@ -549,7 +551,7 @@ async fn launch_gateway(
     cmd.env("EDGEE_CONSOLE_API_URL", crate::config::console_api_base_url());
 
     if matches!(client, Client::Desktop) {
-        return super::agy_desktop::run_app(cmd, &creds, &session_id).await;
+        return super::agy_desktop::run_app(cmd, &creds, &session_id, reflex).await;
     }
 
     // Step 5: register Edgee's MCP tools for the run.
@@ -602,6 +604,8 @@ async fn launch_gateway(
         super::print_session_stats(&creds, &session_id, "Antigravity CLI").await;
     }
 
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }

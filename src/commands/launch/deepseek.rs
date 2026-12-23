@@ -148,8 +148,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         headers["x-edgee-debug-salt"] = json!(debug.salt);
     }
 
+    // Through the local Reflex proxy when the organization runs Reflex on every session.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
     let overlay = serde_yaml::to_string(&build_patch(
-        &gateway_url,
+        reflex.base_url(),
         model,
         headers,
         &models,
@@ -192,6 +194,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     })?;
     drop(patch);
     super::print_session_stats(&creds, &session_id, "DeepSeek Harness").await;
+    // `process::exit` runs no destructor: stop the Reflex proxy first.
+    drop(reflex);
     if let Some(code) = status.code() {
         std::process::exit(code);
     }
