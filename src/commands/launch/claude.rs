@@ -259,6 +259,25 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     if let Some(proxy) = &local_proxy {
         cmd.env("EDGEE_REFLEX_SOCKET", &proxy.socket)
             .env("ANTHROPIC_BASE_URL", &proxy.base_url);
+        // The mod tells the page which turns there are: no mod, nothing to show. It can switch
+        // annotation on later, so the page is there even when the session starts without.
+        if use_mcp {
+            let page = proxy.open_page(reflex_proxy::page::Api {
+                url: crate::config::mcp_base_url(),
+                headers: super::mcp::edgee_http_headers(token, &session_id),
+                session_id: session_id.clone(),
+            });
+            match page {
+                Ok(url) if annotating => {
+                    eprintln!("  {} {url}", console::style("Annotate in your browser:").dim());
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!(
+                    "  {} {e:#}",
+                    console::style("Annotation page not started:").yellow()
+                ),
+            }
+        }
     }
     if direct {
         cmd.env_remove("EDGEE_REFLEX_SOCKET");
