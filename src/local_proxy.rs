@@ -1,5 +1,5 @@
 //! The local proxy `edgee launch claude` runs while the developer annotates their turns, and
-//! every launch target runs when the organization runs Reflex for the launch
+//! every launch target runs then or when the organization runs Reflex for the launch
 //! ([`reflex_proxy::proxy`], [`crate::commands::launch::org_reflex`]): the agent sends its
 //! requests through it to the gateway, and the Claude Code mod reaches it on a Unix socket in a
 //! new folder only this user can open, removed with it when dropped ([`reflex_proxy::session`]).
@@ -100,13 +100,13 @@ impl LocalProxy {
         })
     }
 
-    /// Serves the annotation page, saving its answers to `api`; its address, with a token only
-    /// this launch knows.
-    pub fn open_page(&self, api: Api) -> Result<String> {
+    /// Serves the annotation page, saving its answers to `api`, as `set_up` leaves it; its
+    /// address, with a token only this launch knows.
+    pub fn open_page(&self, api: Api, set_up: impl FnOnce(Page) -> Page) -> Result<String> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         Ok(self
             .session
-            .open_page(Page::new(&self.base_url, token, api)?))
+            .open_page(set_up(Page::new(&self.base_url, token, api)?)))
     }
 
     /// The proxy without Reflex, `why`: turns are claimed and their request ids kept, none

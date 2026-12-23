@@ -135,8 +135,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             format!(",\"x-edgee-debug-pubkey\"=\"{}\",\"x-edgee-debug-salt\"=\"{}\"", headers.pubkey, headers.salt)
         })
         .unwrap_or_default();
-    // Through the local Reflex proxy when the organization runs Reflex for this launch.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, "codex", &gateway_url).await;
+    // Through the local proxy when the developer annotates or the organization runs Reflex.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "codex", &gateway_url, "Codex", &session_id).await;
     let base_url = format!("{}/v1", reflex.base_url());
     let codex_bin = util::resolve_binary("codex");
     // Gateway auth is `x-edgee-api-key`; no ChatGPT login needed.

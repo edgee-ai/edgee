@@ -2,18 +2,20 @@
 //! the gateway, labelling each turn the developer starts with Reflex on this machine.
 //!
 //! `edgee launch claude` starts it while the developer annotates (the Claude Code mod drives
-//! it) or the organization runs Reflex for the launch. Every other target has no mod, so no
-//! annotation: it starts the proxy only when the organization runs Reflex ([`OrgProxy`]): for the
-//! whole org, or for the squads, members and coding-agent keys an admin picked, the launch naming
-//! its key. It points the agent's model requests at it. The proxy reads the Messages API, Chat
-//! Completions, Responses and Gemini requests alike ([`reflex_proxy::turns::Api`]).
+//! it) or the organization runs Reflex for the launch: for the whole org, or for the squads,
+//! members and coding-agent keys an admin picked, the launch naming its key. Every other target
+//! has no mod: it starts the proxy in the same two cases ([`OrgProxy`]), points the agent's model
+//! requests at it, and the developer annotates on the page the proxy serves
+//! ([`reflex_proxy::page`]). The proxy reads the Messages API, Chat Completions, Responses and
+//! Gemini requests alike ([`reflex_proxy::turns::Api`]).
 //!
 //! Best effort by construction: when the organization's setting cannot be read, Reflex is off,
 //! no model can be installed, or the proxy cannot start, the agent talks to the gateway
 //! directly, as it would without Reflex.
 
 /// Where an agent without the Claude Code mod sends its model requests: the local proxy when
-/// the organization runs Reflex for this launch, else the gateway itself. Keep it until the
+/// the organization runs Reflex for this launch or the developer annotates, else the gateway
+/// itself. Keep it until the
 /// agent exits, and drop it before `std::process::exit` (which runs no destructor) so the
 /// proxy's private folder is removed.
 pub(crate) struct OrgProxy {
@@ -24,32 +26,56 @@ pub(crate) struct OrgProxy {
 
 impl OrgProxy {
     /// Starts the proxy to `gateway` when the organization runs Reflex for this launch's
-    /// `provider` key (a [`crate::config::Profile::provider`] name). `edgee print-config`
-    /// starts nothing: it says so in its notes instead.
-    pub(crate) async fn start(creds: &crate::config::Credentials, provider: &str, gateway: &str) -> Self {
+    /// `provider` key (a [`crate::config::Profile::provider`] name) or the developer annotates
+    /// `agent`'s turns, on the annotation page then. `edgee print-config` starts nothing: it
+    /// says so in its notes instead.
+    pub(crate) async fn start(
+        creds: &crate::config::Credentials,
+        provider: &str,
+        gateway: &str,
+        agent: &str,
+        session_id: &str,
+    ) -> Self {
         let gateway = gateway.trim_end_matches('/').to_string();
-        #[cfg(all(feature = "reflex", unix))]
+        #[cfg(unix)]
         {
+            let annotating = annotates(creds);
+            #[cfg(feature = "reflex")]
             let (org_reflex, sources) = org_runs_reflex(creds, provider).await;
-            if !org_reflex {
+            #[cfg(not(feature = "reflex"))]
+            let (org_reflex, sources) = {
+                let _ = provider;
+                (false, None::<crate::api::ReflexSources>)
+            };
+            if !org_reflex && !annotating {
                 return Self::direct(gateway);
             }
             if super::preview::enabled() {
-                super::preview::note(
-                    "Your organization runs Reflex: model requests go through a local Reflex proxy (127.0.0.1, a new port each launch) that labels each turn, then to the gateway.",
-                );
+                if org_reflex {
+                    super::preview::note(
+                        "Your organization runs Reflex: model requests go through a local Reflex proxy (127.0.0.1, a new port each launch) that labels each turn, then to the gateway.",
+                    );
+                }
+                if annotating {
+                    super::preview::note(
+                        "Annotation is on: model requests go through a local proxy (127.0.0.1, a new port each launch) that serves the annotation page and sets x-edgee-annotate, then to the gateway.",
+                    );
+                }
                 return Self::direct(gateway);
             }
             let used = crate::local_proxy::Use {
-                annotating: false,
-                org_reflex: true,
+                annotating,
+                org_reflex,
             };
             let proxy = start_local_proxy(&gateway, used, sources.as_ref()).await;
+            if let Some(proxy) = proxy.as_ref().filter(|_| annotating) {
+                open_page(proxy, creds, agent, session_id);
+            }
             Self { gateway, proxy }
         }
-        #[cfg(not(all(feature = "reflex", unix)))]
+        #[cfg(not(unix))]
         {
-            let _ = (creds, provider);
+            let _ = (creds, provider, agent, session_id);
             Self::direct(gateway)
         }
     }
@@ -72,6 +98,49 @@ impl OrgProxy {
             return &proxy.base_url;
         }
         &self.gateway
+    }
+}
+
+/// Whether this launch annotates its turns: `EDGEE_ANNOTATE`, else the profile's `annotate`,
+/// else off.
+pub(super) fn annotates(creds: &crate::config::Credentials) -> bool {
+    annotate_turns(crate::config::annotate_env_override(), creds.annotate)
+}
+
+fn annotate_turns(env: Option<bool>, profile: Option<bool>) -> bool {
+    env.or(profile).unwrap_or(false)
+}
+
+/// Serves `agent`'s annotation page and says where. The agent soon draws over the terminal, so
+/// at a terminal the first turn also opens the page in the browser.
+#[cfg(unix)]
+fn open_page(
+    proxy: &crate::local_proxy::LocalProxy,
+    creds: &crate::config::Credentials,
+    agent: &str,
+    session_id: &str,
+) {
+    let token = creds.user_token.as_deref().unwrap_or("");
+    let at_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let on_first_turn = move |url: String| {
+        if at_terminal {
+            let _ = open::that_detached(url);
+        }
+    };
+    let page = proxy.open_page(super::mcp::page_api(token, session_id), |page| {
+        page.without_mod(agent, on_first_turn)
+    });
+    match page {
+        Ok(url) => {
+            eprintln!("  {} {url}", console::style("Annotate in your browser:").dim());
+            if at_terminal {
+                eprintln!("  {}", console::style("It opens with your first message.").dim());
+            }
+        }
+        Err(e) => eprintln!(
+            "  {} {e:#}",
+            console::style("Annotation page not started:").yellow()
+        ),
     }
 }
 
@@ -102,7 +171,7 @@ pub(crate) async fn start_local_proxy(
         Ok(proxy) => Some(proxy),
         Err(e) => {
             eprintln!(
-                "  {} {e:#}: `/edgee annotate off` will not reach the gateway this session.",
+                "  {} {e:#}: requests go straight to the gateway this session.",
                 console::style("Annotation proxy not started:").yellow()
             );
             None
@@ -193,7 +262,7 @@ async fn start_reflex(
         bundle
     } else {
         eprintln!(
-            "  {} no model installed: the band asks without suggestions. `edgee reflex pull` installs one.",
+            "  {} no model installed: annotation goes without suggestions. `edgee reflex pull` installs one.",
             console::style("Reflex:").dim()
         );
         return Err("No Reflex model installed".into());
@@ -202,7 +271,7 @@ async fn start_reflex(
         Ok(Some(_)) => {}
         Ok(None) => {
             eprintln!(
-                "  {} off ({}=off): the band asks without suggestions.",
+                "  {} off ({}=off): annotation goes without suggestions.",
                 console::style("Reflex:").dim(),
                 crate::reflex::SessionDevice::VARIABLE
             );
@@ -236,3 +305,15 @@ async fn start_reflex(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotates_from_the_env_else_the_profile_else_not() {
+        assert!(!annotate_turns(None, None));
+        assert!(annotate_turns(None, Some(true)));
+        assert!(annotate_turns(Some(true), Some(false)));
+        assert!(!annotate_turns(Some(false), Some(true)));
+    }
+}

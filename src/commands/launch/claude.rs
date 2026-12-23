@@ -188,7 +188,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     );
     let mcp_config_file = configure_mcp(&mut cmd, config)?;
 
-    let annotate = annotate_turns(crate::config::annotate_env_override(), creds.annotate);
+    let annotate = super::org_reflex::annotates(&creds);
     let mut annotating = false;
     if use_mcp {
         // The bundled mods drive the Edgee MCP server, so they ride along with
@@ -262,11 +262,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         // The mod tells the page which turns there are: no mod, nothing to show. It can switch
         // annotation on later, so the page is there even when the session starts without.
         if use_mcp {
-            let page = proxy.open_page(reflex_proxy::page::Api {
-                url: crate::config::mcp_base_url(),
-                headers: super::mcp::edgee_http_headers(token, &session_id),
-                session_id: session_id.clone(),
-            });
+            let page = proxy.open_page(super::mcp::page_api(token, &session_id), |page| page);
             match page {
                 Ok(url) if annotating => {
                     eprintln!("  {} {url}", console::style("Annotate in your browser:").dim());
@@ -343,12 +339,6 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     }
 
     Ok(())
-}
-
-/// Whether this launch annotates its turns: `EDGEE_ANNOTATE`, else the profile's `annotate`,
-/// else off.
-fn annotate_turns(env: Option<bool>, profile: Option<bool>) -> bool {
-    env.or(profile).unwrap_or(false)
 }
 
 /// The session's gateway headers plus the one marking it annotated.
@@ -945,14 +935,6 @@ mod tests {
         let without_mods = injected(Some(Path::new("/p")), false);
         assert!(without_mods.contains(&"--append-system-prompt-file=/p".to_string()));
         assert!(without_mods.contains(&format!("--allowedTools={EDGEE_ALLOWED_TOOLS}")));
-    }
-
-    #[test]
-    fn annotation_is_off_unless_the_env_then_the_profile_turns_it_on() {
-        assert!(!annotate_turns(None, None));
-        assert!(annotate_turns(None, Some(true)));
-        assert!(annotate_turns(Some(true), Some(false)));
-        assert!(!annotate_turns(Some(false), Some(true)));
     }
 
     #[test]
