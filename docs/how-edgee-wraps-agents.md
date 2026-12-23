@@ -11,8 +11,12 @@ through the configured transport.
 
 When an organization runs Reflex Code for a launch (an admin setting in the console: the whole
 organization, or selected squads, members and coding-agent keys, the launch naming its key), the
-launch also starts a local proxy on `127.0.0.1` between the agent and the Gateway, for as long as
-the agent runs. The agent's model base URL points at it, and it passes every request on unchanged,
+launch also goes through a local proxy on `127.0.0.1` between the agent and the Gateway. One
+background process (`edgee reflex daemon`) runs that proxy and the model for all of a user's
+sessions: the first launch that needs it starts it, its sessions start it again if it goes away,
+and it stops 15 minutes after the last one (`edgee reflex stop` stops it sooner). Claude Code
+sessions that annotate their turns use it too. The agent's model base URL points at its own path
+on the proxy, and it passes every request on unchanged,
 adding Reflex Code's label to the first request of each turn the developer starts. It reads the
 Messages API, Chat Completions, Responses and Gemini requests. CLI agents and relayed apps use it;
 `edgee launch omp`, `edgee launch cursor` and `edgee launch codex-desktop` do not, because they
@@ -54,8 +58,10 @@ Each launch target uses one of the following transports to connect to Edgee Gate
 Transport A covers the products that drive most enterprise coding-agent spend. Transport C is the
 compatibility path for GUI apps that expose no configuration surface at all.
 
-**Nothing runs as a daemon, a system extension, a kernel module, or an endpoint agent.** The relay
-is a foreground process started by the launch command and bound to loopback; it is never installed
+**Nothing runs as a system extension, a kernel module, or an endpoint agent.** The only background
+process is the Reflex Code proxy described above, for the launches that use it: it runs as the
+user, listens on loopback, is never installed or registered with the system, and stops when idle.
+The relay is a foreground process started by the launch command and bound to loopback; it is never installed
 or registered, and it does not survive the terminal. Edgee never modifies the agent's binary, its
 installed files, or its stored credentials. Two config files are the exceptions: `codex-desktop`'s,
 which is reverted about ten seconds later, and `omp`'s `models.yml`, which gains two namespaced
@@ -658,8 +664,9 @@ MCP servers have no CLI surface at all — both are `config.toml`, which Edgee w
 - **Relayed GUI apps:** by a local loopback proxy that decrypts known inference hosts and
   blind-tunnels everything else. Cursor's default launch uses its BYOK configuration instead.
 
-None of the three involves binary patching, code injection, credential extraction, an endpoint
-agent, or a daemon.
+None of the three involves binary patching, code injection, credential extraction, or an endpoint
+agent. Launches that use Reflex Code or annotation share one background proxy on loopback, which
+stops when idle.
 
 ### 2. Is it consistent with the providers' terms?
 
@@ -727,10 +734,12 @@ Yes, at very different severities per transport. See
 
 - **Wrapper:** yes — `edgee launch <agent>`, or a PATH shim installed by `edgee alias`.
 - **Local proxy:** for `copilot-vscode`, `claude-desktop`, and explicit `edgee relay cursor` Plan
-  launches. Loopback only, foreground, and it dies with the command.
+  launches. Loopback only, foreground, and it dies with the command. Launches that use Reflex Code
+  or annotation go through one shared background proxy, also loopback only, which stops 15 minutes
+  after the last session.
 - **Certificate:** only for those relayed paths. Process-scoped where supported; for Claude Desktop, one
   persistent, name-constrained, removable system root on macOS.
-- **Endpoint agent, daemon or kernel module:** **never**.
+- **Endpoint agent, system service or kernel module:** **never**.
 
 ### 5. Can providers block Edgee, technically or contractually?
 

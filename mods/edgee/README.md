@@ -55,7 +55,7 @@ question or turn, Esc goes back to the prompt. Opened from the band's `more…`,
 the pane closes on the pick.
 
 With a Reflex model installed, the launch points Claude Code at a proxy on
-127.0.0.1 that passes every request on to the gateway: on the way, Reflex
+127.0.0.1, one for all sessions in Reflex's daemon, that passes every request on to the gateway: on the way, Reflex
 labels each message that starts a turn, with the exchange before it (the
 previous message and the agent's last reply) for its reaction. That request
 waits for the label at most 3 s and carries it to the gateway in
