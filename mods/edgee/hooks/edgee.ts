@@ -8,7 +8,7 @@
 //   /edgee off                route normally again
 //   /edgee panel              open and focus the side pane: a model selector, each API request and the model that served it
 //   /edgee minimize           fold the pane into one line above the prompt (its [–] and Esc do too; the line's [+] unfolds it)
-//   /edgee annotate [on|off]  open the annotation pane, or switch annotation mode for this session
+//   /edgee annotate [on|off]  open the annotation pane (and give the annotation page's address), or switch annotation mode for this session
 //
 // Annotation mode (`EDGEE_ANNOTATE=1 edgee launch claude`): after each turn the band asks how hard the
 // turn was and its kind of work, and after each message what it says about the turn before,
@@ -74,10 +74,14 @@ const TASK_TYPES = ["code_review", "debugging", "testing", "documentation", "que
 const REACTIONS = ["approval", "refinement", "correction", "abandon", "question", "new_task", "other"];
 const KEPT_TURNS = 50;
 const PANE_TURNS = 12;
+const MAX_REPLY = 20_000; // characters of the agent's reply the annotation page shows
 const MOD_VERSION = "edgee-mod/annotate-1";
 // A turn's request id is known once its first request completes and its usage row is written.
 const REQUEST_ID_DELAYS_MS = [3_000, 15_000, 60_000];
 let requestIdsRound = 0;
+// How often the band hears from the annotation page while it has a question to ask.
+const PAGE_SYNC_MS = 2_000;
+let pageRound = 0;
 
 export function register(on: On) {
   registerSessionMetadata(on);
@@ -92,6 +96,8 @@ export function register(on: On) {
     await restoreView($);
     // A resumed session keeps the annotation it had: launch's new proxy hears it.
     void tellProxy($, (await annotationState($)).on).catch(() => {});
+    // And its page is this launch's, at another address.
+    if ((await annotationState($)).page) await updateAnnotation($, (a) => ({ ...a, page: undefined }));
     return result;
   });
 
@@ -110,7 +116,7 @@ export function register(on: On) {
       // The models are served per session key, known once a request went through.
       const { value } = await $.state.get(picker);
       if (value?.failed && !(await $.state.get(catalog)).value?.length) void loadCatalog($, 1);
-      if ((await annotationState($)).on) await endTurn($, e.turnId, e.isAborted);
+      if ((await annotationState($)).on) await endTurn($, e.turnId, e.isAborted, e.answer);
     }
     // A subagent's turn too: its requests can land after the main turn ended.
     scheduleSavings($);
@@ -952,6 +958,7 @@ async function startTurn($: $, turnId: string, text: string): Promise<void> {
     return { ...a, turns: [...a.turns, turn].slice(-KEPT_TURNS), surveys: previous ? [{ field: "reaction", turnId }] : [], notice: undefined };
   });
   void askReflex($, turnId, text).catch(() => {});
+  followPage($);
   scheduleRequestIds($);
 }
 
@@ -1042,20 +1049,21 @@ function parseReflexLabel(body: unknown): EdgeeReflexLabel | null {
 }
 
 // A turn ended: ask how hard it was and its kind of work, after any question still open about its message.
-async function endTurn($: $, turnId: string, aborted: boolean): Promise<void> {
+async function endTurn($: $, turnId: string, aborted: boolean, reply?: string): Promise<void> {
   const a = await updateAnnotation($, (a) => ({
     ...updateTurn(a, turnId, (t) => ({ ...t, ended: true, aborted })),
     surveys: [...a.surveys, { field: "tier", turnId }, { field: "task_type", turnId }],
   }));
   const turn = a.turns.find((t) => t.turnId === turnId);
   if (turn && aborted) void saveAnswers($, turn, []).catch(() => {});
+  followPage($, reply ? { turnId, text: reply.slice(0, MAX_REPLY) } : undefined);
   scheduleRequestIds($);
 }
 
 // The question the band asks now: the first one still unanswered about a turn the mod knows.
 async function currentSurvey($: $): Promise<{ survey: EdgeeSurvey; turn: EdgeeAnnotatedTurn; choices: string[] } | null> {
   const { value: a } = await $.state.get(annotation);
-  if (!a?.on) return null;
+  if (!a?.on || a.page?.inView) return null;
   for (const survey of a.surveys) {
     const turn = a.turns.find((t) => t.turnId === survey.turnId);
     if (!turn || turn.answers[survey.field] !== undefined) continue;
@@ -1064,6 +1072,62 @@ async function currentSurvey($: $): Promise<{ survey: EdgeeSurvey; turn: EdgeeAn
     return { survey, turn: shown, choices };
   }
   return null;
+}
+
+// The annotation page, which launch's proxy serves to the browser: the mod tells it the turns and the answers
+// given here (and the reply to a turn that just ended, which stays on this machine), and hears the answers
+// given there, already saved, and whether the page is in view.
+async function syncPage($: $, reply?: { turnId: string; text: string }): Promise<void> {
+  const socketPath = await $.env.get("EDGEE_REFLEX_SOCKET");
+  if (!socketPath) return;
+  const { turns } = await annotationState($);
+  const response = await $.http.fetch("http://reflex/v1/page", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      turns: turns.map(({ turnId, startedAt, ended, aborted, follows, answers }) => ({
+        turnId, startedAt: new Date(startedAt).toISOString(), ended, aborted, follows, answers,
+      })),
+      reply,
+    }),
+    socketPath,
+  });
+  if (!response.ok) return;
+  const heard = JSON.parse(response.text) as { url?: unknown; inView?: unknown; answers?: Record<string, Record<string, string>> };
+  if (typeof heard.url !== "string") return;
+  const page = { url: heard.url, inView: heard.inView === true };
+  const given = Object.entries(heard.answers ?? {}).flatMap(([turnId, answers]) =>
+    (Object.entries(answers) as [EdgeeAnnotationField, string][])
+      .filter(([field, value]) => vocabulary(field).includes(value))
+      .map(([field, value]) => ({ turnId, field, value })));
+  const { page: known } = await annotationState($);
+  if (!given.length && known?.url === page.url && known.inView === page.inView) return;
+  await updateAnnotation($, (a) => ({
+    ...given.reduce((a, { turnId, field, value }) => updateTurn(a, turnId, (t) => ({
+      ...t,
+      answers: { ...t.answers, [field]: value },
+      unsaved: t.unsaved?.filter((f) => f !== field),
+    })), a),
+    surveys: a.surveys.filter((s) => !given.some((g) => g.turnId === s.turnId && g.field === s.field)),
+    page,
+  }));
+  for (const { field, value } of given) if (field === "task_type") await countKindOfWork($, value);
+  if (given.length) await fixKindOfWorkChoices($);
+}
+
+// Syncs with the page now, then as long as the band has a question the page may answer first.
+function followPage($: $, reply?: { turnId: string; text: string }): void {
+  const round = ++pageRound;
+  const again = async (): Promise<void> => {
+    if (round !== pageRound) return;
+    const { on, surveys, page } = await annotationState($);
+    // No page: this launch has no proxy, or an older one.
+    if (!on || !page || !surveys.length) return;
+    $.clock.after(PAGE_SYNC_MS, () => {
+      if (round === pageRound) void syncPage($).catch(() => {}).then(again);
+    });
+  };
+  void syncPage($, reply).catch(() => {}).then(again).catch(() => {});
 }
 
 // The kinds of work the band offers on keys, likeliest first: Reflex's top ones when it answered on this
@@ -1110,6 +1174,7 @@ async function answer($: $, turnId: string, field: EdgeeAnnotationField, value: 
   }));
   const saved = updated.turns.find((t) => t.turnId === turnId)!;
   await fixKindOfWorkChoices($);
+  followPage($);
   await saveAnswers($, saved, [...new Set([...(saved.unsaved ?? []), field])]);
 }
 
@@ -1229,7 +1294,10 @@ async function openAnnotationPane($: $, focus?: string, field?: EdgeeAnnotationF
   }));
   void matchRequestIds($).catch(() => {});
   const opened = await $.ui.open({ id: ANNOTATE_PANE, title: "Edgee annotations", focus: true, closeOnEscape: true });
-  return opened.isPlaced ? "Edgee annotations pane opened." : `Edgee annotations pane waits: ${opened.reason}`;
+  const said = opened.isPlaced ? "Edgee annotations pane opened." : `Edgee annotations pane waits: ${opened.reason}`;
+  await syncPage($).catch(() => {});
+  const { page } = await annotationState($);
+  return page ? `${said}\nIn your browser: ${page.url}` : said;
 }
 
 async function annotateCommand($: $, arg: string | undefined): Promise<string> {
