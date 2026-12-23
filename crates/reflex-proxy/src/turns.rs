@@ -1,17 +1,20 @@
 //! The developer's messages as the session's proxy sees them go to the gateway, and Reflex's
 //! labels for them.
 //!
-//! The proxy reads each Messages API request: when its last message is one the developer
-//! typed (not tool results), it is a new turn, labelled once with the exchange before it. The
-//! proxy hands the label to the gateway with the request, and keeps the id the gateway gives
-//! the request's usage row (`x-edgee-request-id`).
+//! The proxy reads each model request in any of the APIs coding agents speak ([`Api`]): the
+//! Messages API (Claude Code, and agents on an Anthropic transport), Chat Completions and
+//! Responses (OpenAI-compatible agents), and Gemini's `generateContent`. When its last message
+//! is one the developer typed (not tool results), it is a new turn, labelled once with the
+//! exchange before it. The proxy hands the label to the gateway with the request, and keeps the
+//! id the gateway gives the request's usage row (`x-edgee-request-id`).
 //!
 //! The Claude Code mod claims its turn with its own turn id and the message's text
 //! ([`Turns::claim`]): the oldest turn with that text no one claimed yet, that started at most
 //! [`CLAIM_GRACE`] before the mod asked, or else the next one to start. Two turns with the same
 //! message ("continue") are then two turns, each with its own label and request id, whichever of
-//! the mod and the request comes first. Texts stay in this process's memory, a few turns deep,
-//! and are never logged.
+//! the mod and the request comes first. Other agents have no mod: their turns are labelled, and
+//! no one claims them. Texts stay in this process's memory, a few turns deep, and are never
+//! logged.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -36,6 +39,37 @@ pub type Labelled = Result<Label, String>;
 /// A turn's label: None until Reflex has answered.
 pub type Pending = watch::Receiver<Option<Labelled>>;
 
+/// The model API a request speaks, told by its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Api {
+    /// Anthropic's Messages API: `…/messages`.
+    Messages,
+    /// OpenAI's Chat Completions: `…/chat/completions`.
+    ChatCompletions,
+    /// OpenAI's Responses API: `…/responses`.
+    Responses,
+    /// Gemini's `…:generateContent` and `…:streamGenerateContent`.
+    GenerateContent,
+}
+
+impl Api {
+    /// The API of a request to `path` (without its query), if it is a model request.
+    pub fn of_path(path: &str) -> Option<Self> {
+        let path = path.trim_end_matches('/');
+        if path.ends_with("/messages") {
+            Some(Self::Messages)
+        } else if path.ends_with("/chat/completions") {
+            Some(Self::ChatCompletions)
+        } else if path.ends_with("/responses") {
+            Some(Self::Responses)
+        } else if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
+            Some(Self::GenerateContent)
+        } else {
+            None
+        }
+    }
+}
+
 /// A message the developer typed, with the exchange before it when there is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -48,46 +82,105 @@ pub struct Prompt {
     pub reply: Option<String>,
 }
 
-impl Prompt {
-    /// The new turn a Messages API request body starts, if it starts one: its last message is
-    /// the developer's, with text of their own. A request that carries tools' results continues
-    /// a turn; one without tools is Claude Code's own (a title, a summary), not the agent's.
-    pub fn from_request(body: &[u8]) -> Option<Self> {
-        let body: Value = serde_json::from_slice(body).ok()?;
-        if body["tools"].as_array().is_none_or(|t| t.is_empty()) {
-            return None;
+/// Who wrote a message of the conversation, whatever the API calls them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// The developer, or a tool's result handed back on their side.
+    User,
+    /// The agent: its replies and its tool calls.
+    Assistant,
+}
+
+/// One message of the conversation, in any API: who wrote it and its text blocks (trimmed,
+/// empty ones left out). A tool's result is a user message without text; a tool call an
+/// assistant message without text.
+struct Message {
+    role: Role,
+    texts: Vec<String>,
+}
+
+impl Message {
+    fn new(role: Role, texts: Vec<String>) -> Self {
+        Self { role, texts }
+    }
+
+    /// What the developer typed in it: its text, without what agents add to it (system
+    /// reminders, the note that a turn was interrupted, the environment and project
+    /// instructions). Empty for an assistant message.
+    fn typed(&self) -> Vec<String> {
+        if self.role != Role::User {
+            return Vec::new();
         }
-        // Only the conversation: Claude Code also sends its environment as a `system` message,
-        // after the developer's.
-        let messages: Vec<&Value> = body["messages"]
-            .as_array()?
+        self.texts
             .iter()
-            .filter(|m| m["role"] == "user" || m["role"] == "assistant")
-            .collect();
-        let (last, before) = messages.split_last()?;
-        if last["role"] != "user" {
+            .filter(|t| !ADDED.iter().any(|added| t.starts_with(added)))
+            .cloned()
+            .collect()
+    }
+}
+
+/// How the text agents add to the developer's messages starts: Claude Code's reminders and
+/// interruptions, Codex's environment, instructions and aborted turns.
+const ADDED: [&str; 7] = [
+    "<system-reminder>",
+    "[Request interrupted",
+    "<environment_context>",
+    "<user_instructions>",
+    "# AGENTS.md instructions",
+    "<turn_aborted>",
+    "<INSTRUCTIONS>",
+];
+
+impl Prompt {
+    /// The new turn a Messages API request body starts, if it starts one; see
+    /// [`Prompt::from_api`].
+    pub fn from_request(body: &[u8]) -> Option<Self> {
+        Self::from_api(Api::Messages, body)
+    }
+
+    /// The new turn a request body in `api` starts, if it starts one: its last message is the
+    /// developer's, with text of their own. A request that carries tools' results continues a
+    /// turn; one without tools is the agent's own (a title, a summary), not the agent's loop.
+    pub fn from_api(api: Api, body: &[u8]) -> Option<Self> {
+        let body: Value = serde_json::from_slice(body).ok()?;
+        // Code Assist wraps Gemini's request in `request`.
+        let body = match api {
+            Api::GenerateContent if body["contents"].is_null() => &body["request"],
+            _ => &body,
+        };
+        if !has_tools(body) {
             return None;
         }
-        let blocks = typed(last);
+        let messages = match api {
+            Api::Messages | Api::ChatCompletions => chat_messages(body)?,
+            Api::Responses => response_items(body)?,
+            Api::GenerateContent => gemini_contents(body)?,
+        };
+        Self::from_messages(&messages)
+    }
+
+    fn from_messages(messages: &[Message]) -> Option<Self> {
+        let (last, before) = messages.split_last()?;
+        if last.role != Role::User {
+            return None;
+        }
+        let blocks = last.typed();
         if blocks.is_empty() {
             return None;
         }
-        let previous = before
-            .iter()
-            .rev()
-            .find(|m| m["role"] == "user" && !typed(m).is_empty());
+        let previous = before.iter().rev().find(|m| !m.typed().is_empty());
         let reply = previous.and_then(|_| {
             before
                 .iter()
                 .rev()
-                .take_while(|m| m["role"] != "user" || typed(m).is_empty())
-                .filter(|m| m["role"] == "assistant")
-                .map(|m| texts(m).join("\n"))
+                .take_while(|m| m.typed().is_empty())
+                .filter(|m| m.role == Role::Assistant)
+                .map(|m| m.texts.join("\n"))
                 .find(|t| !t.trim().is_empty())
         });
         Some(Self {
             text: blocks.join("\n"),
-            previous: previous.map(|m| typed(m).join("\n")),
+            previous: previous.map(|m| m.typed().join("\n")),
             reply,
             blocks,
         })
@@ -98,27 +191,116 @@ impl Prompt {
     }
 }
 
-/// A message's text blocks, trimmed, empty ones left out.
-fn texts(message: &Value) -> Vec<String> {
+/// Whether a request offers the model tools: in `tools`, or, in a Responses request, in an
+/// input item that carries them (Codex sends its tools as an `additional_tools` item).
+fn has_tools(body: &Value) -> bool {
+    let offers = |v: &Value| v["tools"].as_array().is_some_and(|t| !t.is_empty());
+    offers(body)
+        || body["input"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(offers))
+}
+
+/// A content's text blocks, trimmed, empty ones left out: a string, or blocks of text
+/// (`text`, `input_text`, `output_text`). Images, tool calls and results carry none.
+fn texts(content: &Value) -> Vec<String> {
     let trimmed = |t: &str| Some(t.trim().to_string()).filter(|t| !t.is_empty());
-    match &message["content"] {
+    match content {
         Value::String(s) => trimmed(s).into_iter().collect(),
         Value::Array(blocks) => blocks
             .iter()
-            .filter(|b| b["type"] == "text")
+            .filter(|b| {
+                matches!(
+                    b["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
             .filter_map(|b| b["text"].as_str().and_then(trimmed))
             .collect(),
         _ => Vec::new(),
     }
 }
 
-/// What the developer typed in a user message: its text, without what Claude Code adds to it
-/// (system reminders, the note that a turn was interrupted).
-fn typed(message: &Value) -> Vec<String> {
-    texts(message)
-        .into_iter()
-        .filter(|t| !t.starts_with("<system-reminder>") && !t.starts_with("[Request interrupted"))
-        .collect()
+/// The conversation of a Messages or Chat Completions request. Only the conversation: system
+/// and developer messages are the agent's (Claude Code sends its environment as one, after the
+/// developer's). A Chat Completions tool result (`tool`, `function`) is on the user's side.
+fn chat_messages(body: &Value) -> Option<Vec<Message>> {
+    Some(
+        body["messages"]
+            .as_array()?
+            .iter()
+            .filter_map(|m| match m["role"].as_str()? {
+                "user" => Some(Message::new(Role::User, texts(&m["content"]))),
+                "assistant" => Some(Message::new(Role::Assistant, texts(&m["content"]))),
+                "tool" | "function" => Some(Message::new(Role::User, Vec::new())),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// The conversation of a Responses request: `input` as one message, or its items. Tool calls
+/// are the assistant's, their outputs the user's side; reasoning and the agent's own messages
+/// (system, developer) are left out.
+fn response_items(body: &Value) -> Option<Vec<Message>> {
+    match &body["input"] {
+        Value::String(text) => Some(vec![Message::new(
+            Role::User,
+            texts(&Value::from(text.as_str())),
+        )]),
+        Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|item| {
+                    let kind = item["type"].as_str().unwrap_or("message");
+                    if kind == "message" {
+                        return match item["role"].as_str()? {
+                            "user" => Some(Message::new(Role::User, texts(&item["content"]))),
+                            "assistant" => {
+                                Some(Message::new(Role::Assistant, texts(&item["content"])))
+                            }
+                            _ => None,
+                        };
+                    }
+                    if kind.ends_with("_output") {
+                        Some(Message::new(Role::User, Vec::new()))
+                    } else if kind.ends_with("_call") {
+                        Some(Message::new(Role::Assistant, Vec::new()))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// The conversation of a Gemini request: its `contents`, `user` or `model`. A function's
+/// response is a user content without text; the model's thoughts are not its reply.
+fn gemini_contents(body: &Value) -> Option<Vec<Message>> {
+    let trimmed = |t: &str| Some(t.trim().to_string()).filter(|t| !t.is_empty());
+    Some(
+        body["contents"]
+            .as_array()?
+            .iter()
+            .filter_map(|c| {
+                let role = match c["role"].as_str().unwrap_or("user") {
+                    "user" => Role::User,
+                    "model" => Role::Assistant,
+                    _ => return None,
+                };
+                let texts = c["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["thought"] != true)
+                    .filter_map(|p| p["text"].as_str().and_then(trimmed))
+                    .collect();
+                Some(Message::new(role, texts))
+            })
+            .collect(),
+    )
 }
 
 /// The gateway's id for the usage row of a turn's first request, once it answered: set once.
@@ -364,6 +546,122 @@ mod tests {
         let no_tools = json!({"messages": [{"role": "user", "content": "go"}]}).to_string();
         assert!(Prompt::from_request(no_tools.as_bytes()).is_none());
         assert!(Prompt::from_request(b"not json").is_none());
+    }
+
+    #[test]
+    fn each_api_is_told_by_its_path() {
+        assert_eq!(Api::of_path("/v1/messages"), Some(Api::Messages));
+        assert_eq!(
+            Api::of_path("/v1/chat/completions"),
+            Some(Api::ChatCompletions)
+        );
+        assert_eq!(
+            Api::of_path("/chat/completions"),
+            Some(Api::ChatCompletions)
+        );
+        assert_eq!(Api::of_path("/v1/responses"), Some(Api::Responses));
+        assert_eq!(
+            Api::of_path("/v1beta/models/gemini-3-pro:streamGenerateContent"),
+            Some(Api::GenerateContent)
+        );
+        assert_eq!(
+            Api::of_path("/v1internal:streamGenerateContent"),
+            Some(Api::GenerateContent)
+        );
+        assert_eq!(Api::of_path("/v1/messages/count_tokens"), None);
+        assert_eq!(Api::of_path("/v1/models"), None);
+    }
+
+    #[test]
+    fn a_chat_completions_follow_up_carries_the_exchange_before_it() {
+        let body = json!({"tools": [{"type": "function"}], "messages": [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "add a login page"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "a"}]},
+            {"role": "tool", "tool_call_id": "a", "content": "file written"},
+            {"role": "assistant", "content": "I added /login."},
+            {"role": "user", "content": [{"type": "text", "text": "make the button bigger"}]}
+        ]});
+        let prompt = Prompt::from_api(Api::ChatCompletions, body.to_string().as_bytes()).unwrap();
+        assert_eq!(prompt.text, "make the button bigger");
+        assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
+        assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
+
+        let tool_result = json!({"tools": [{"type": "function"}], "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "tool_calls": [{"id": "a"}]},
+            {"role": "tool", "tool_call_id": "a", "content": "done"}
+        ]});
+        assert!(
+            Prompt::from_api(Api::ChatCompletions, tool_result.to_string().as_bytes()).is_none()
+        );
+    }
+
+    #[test]
+    fn a_responses_follow_up_skips_codexs_own_messages() {
+        let body = json!({"tools": [{"type": "function"}], "input": [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "rules"}]},
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "<environment_context>cwd</environment_context>"}
+            ]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "add a login page"}]},
+            {"type": "reasoning", "summary": []},
+            {"type": "function_call", "call_id": "a", "name": "shell"},
+            {"type": "function_call_output", "call_id": "a", "output": "ok"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I added /login."}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "make the button bigger"}]}
+        ]});
+        let prompt = Prompt::from_api(Api::Responses, body.to_string().as_bytes()).unwrap();
+        assert_eq!(prompt.text, "make the button bigger");
+        assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
+        assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
+
+        // Codex sends its tools as an input item, not in `tools`.
+        let codex = json!({"input": [
+            {"type": "additional_tools", "role": "developer", "tools": [{"type": "function"}]},
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "<environment_context>cwd</environment_context>"}
+            ]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "say hi"}]}
+        ]});
+        let prompt = Prompt::from_api(Api::Responses, codex.to_string().as_bytes()).unwrap();
+        assert_eq!(prompt.text, "say hi");
+        let no_tools = json!({"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "title this"}]}
+        ]});
+        assert!(Prompt::from_api(Api::Responses, no_tools.to_string().as_bytes()).is_none());
+
+        let bare = json!({"tools": [{"type": "function"}], "input": "fix it"});
+        let prompt = Prompt::from_api(Api::Responses, bare.to_string().as_bytes()).unwrap();
+        assert_eq!(prompt.text, "fix it");
+
+        let output = json!({"tools": [{"type": "function"}], "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            {"type": "function_call", "call_id": "a"},
+            {"type": "function_call_output", "call_id": "a", "output": "ok"}
+        ]});
+        assert!(Prompt::from_api(Api::Responses, output.to_string().as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_gemini_follow_up_carries_the_exchange_before_it() {
+        let contents = json!([
+            {"role": "user", "parts": [{"text": "add a login page"}]},
+            {"role": "model", "parts": [{"text": "thinking", "thought": true}, {"functionCall": {"name": "write"}}]},
+            {"role": "user", "parts": [{"functionResponse": {"name": "write"}}]},
+            {"role": "model", "parts": [{"text": "I added /login."}]},
+            {"role": "user", "parts": [{"text": "make the button bigger"}]}
+        ]);
+        let direct = json!({"tools": [{"functionDeclarations": []}], "contents": contents});
+        // Code Assist wraps the same request.
+        let wrapped = json!({"model": "m", "request": direct});
+        for body in [direct.clone(), wrapped] {
+            let prompt =
+                Prompt::from_api(Api::GenerateContent, body.to_string().as_bytes()).unwrap();
+            assert_eq!(prompt.text, "make the button bigger");
+            assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
+            assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
+        }
     }
 
     fn prompt(text: &str) -> Prompt {
