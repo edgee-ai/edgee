@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Reflex annotations · Edgee</title>
+<link rel="icon" href="{{base}}/reflex-icon.svg">
+<link rel="stylesheet" href="{{base}}/page.css">
+<script src="{{base}}/page.js" data-base="{{base}}" defer></script>
+</head>
+<body>
+<header>
+  <img class="edgee" src="{{base}}/edgee.svg" alt="Edgee" width="120" height="28">
+  <p id="status" class="status" role="status"></p>
+</header>
+<div class="banner">
+  <div class="brand">
+    <img class="reflex" src="{{base}}/reflex.svg" alt="Reflex" width="930" height="354">
+    <span class="tag">Research preview</span>
+  </div>
+  <p>Reflex Code identifies the task, estimates its difficulty and interprets your feedback on device. Tell it where it is right or wrong.</p>
+</div>
+<main>
+  <nav aria-label="Session turns">
+    <div class="nav-head">
+      <h1>Your turns</h1>
+      <p id="count"></p>
+    </div>
+    <ol id="turns"></ol>
+  </nav>
+  <section id="turn" aria-label="Selected turn"></section>
+</main>
+<footer>
+  <p>Your answers are saved as labels. They never include message text.</p>
+  <p class="keys"><kbd>1</kbd> to <kbd>9</kbd> answer <kbd>↑</kbd> <kbd>↓</kbd> change turn</p>
+</footer>
+</body>
+</html>

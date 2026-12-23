@@ -13,8 +13,8 @@
 //! [`CLAIM_GRACE`] before the mod asked, or else the next one to start. Two turns with the same
 //! message ("continue") are then two turns, each with its own label and request id, whichever of
 //! the mod and the request comes first. Other agents have no mod: their turns are labelled, and
-//! no one claims them. Texts stay in this process's memory, a few turns deep, and are never
-//! logged.
+//! no one claims them. Texts stay in this process's memory, for the session's recent turns, and
+//! are never logged.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -25,8 +25,12 @@ use tokio::sync::{watch, Notify};
 
 use crate::Label;
 
-/// How many recent turns are kept.
-const KEPT: usize = 16;
+/// How many recent turns are kept: the annotation page shows the developer's last 50, and
+/// subagents start turns too.
+const KEPT: usize = 200;
+
+/// How many recent turns a request may be a resend of.
+const RESENT: usize = 16;
 
 /// How long before the mod claims its turn the request may have started it: Claude Code's
 /// turn start and its first request race. An older unclaimed turn is one the mod never asked
@@ -323,6 +327,11 @@ impl RequestId {
         });
     }
 
+    /// The id, if the gateway answered already.
+    fn get(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+
     /// The id, waiting at most `within` for the gateway to answer.
     pub async fn wait(&self, within: Duration) -> Option<String> {
         let mut id = self.0.subscribe();
@@ -341,6 +350,14 @@ pub struct Begun {
     /// Takes the label, when the turn is new; None for a resent request.
     pub sender: Option<watch::Sender<Option<Labelled>>>,
     pub request: RequestId,
+}
+
+/// What is known by now of a turn the mod claimed.
+pub struct Snapshot {
+    pub prompt: Prompt,
+    /// None until Reflex has answered.
+    pub label: Option<Labelled>,
+    pub request_id: Option<String>,
 }
 
 struct Entry {
@@ -365,7 +382,12 @@ impl Turns {
     /// has no sender.
     pub fn begin(&self, prompt: Prompt) -> Begun {
         let mut entries = self.entries.lock().unwrap();
-        if let Some(entry) = entries.iter().find(|e| e.prompt == prompt) {
+        if let Some(entry) = entries
+            .iter()
+            .rev()
+            .take(RESENT)
+            .find(|e| e.prompt == prompt)
+        {
             return Begun {
                 label: entry.label.clone(),
                 sender: None,
@@ -439,6 +461,20 @@ impl Turns {
             .find(|e| e.claimed.as_deref() == Some(turn_id))
             .map(|e| e.request.clone())?;
         request.wait(within).await
+    }
+
+    /// The turn the mod claimed as `turn_id`, as it stands.
+    pub fn claimed(&self, turn_id: &str) -> Option<Snapshot> {
+        let entries = self.entries.lock().unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.claimed.as_deref() == Some(turn_id))?;
+        let label = entry.label.borrow().clone();
+        Some(Snapshot {
+            prompt: entry.prompt.clone(),
+            label,
+            request_id: entry.request.get(),
+        })
     }
 
     /// The label of the newest turn whose message is `text`: once its request has gone through

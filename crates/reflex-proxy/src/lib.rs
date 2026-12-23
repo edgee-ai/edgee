@@ -7,6 +7,7 @@
 //! - [`session`]: the labeller (behind [`session::Labeller`]) and the turns it labelled, served
 //!   to the Claude Code mod on a Unix socket.
 //! - [`turns`]: which requests start a turn, in each API agents speak, and their labels.
+//! - [`page`]: the annotation page the proxy serves to the developer's browser.
 //! - [`daemon`]: one model for every session on the machine, served on a Unix socket, and
 //!   [`daemon::Remote`], the labeller a session asks it with.
 //! - [`model`]: a labeller, loading or loaded, labelling one message at a time.
@@ -20,11 +21,21 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 pub mod daemon;
 pub mod model;
+pub mod page;
 pub mod proxy;
 // The mod socket is Unix only: elsewhere its handler goes unused.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub mod session;
 pub mod turns;
+
+/// `value` as a header or the API takes a name: letters, digits, `.`, `_`, `-`, at most 80.
+fn clean(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(80)
+        .collect()
+}
 
 /// What to label: a message and, after a turn, the exchange that led to it.
 #[derive(Debug, Clone, Copy, Default)]
