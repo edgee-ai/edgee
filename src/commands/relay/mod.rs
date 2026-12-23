@@ -391,9 +391,28 @@ async fn run_with_reroute(
     // backend, so record the original upstream.
     let passthrough_to_upstream = uses_upstream_credentials(&agent);
     let debug_log_headers = crate::commands::launch::util::resolve_debug_log_keypair()?.map(|k| k.header_values());
+    // Hold the relay's port before Reflex starts: installing the organization's model can take a
+    // while, and the port (fixed by `--port` or a desktop wrapper) must not go to someone else
+    // meanwhile. `edgee print-config` binds nothing.
+    let bound = if preview::enabled() {
+        None
+    } else {
+        let spec = ca_spec(&agent);
+        let (cert_pem, key_pem, cert_path) = ensure_ca_named(spec.file_stem, spec.common_name, spec.permitted_dns)?;
+        if spec.system_trust {
+            ensure_ca_trusted(&cert_path, spec.common_name)?;
+        }
+        let ca = build_ca(&cert_pem, &key_pem)?;
+        let listener = bind_listener(&agent, opts.port).await?;
+        Some((ca, cert_pem, key_pem, cert_path, listener))
+    };
     // Rerouted requests go through the local Reflex proxy when the organization runs Reflex on
-    // every session; it lives as long as the relay.
-    let reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    // every session; it lives as long as the relay. Ctrl-C while its model installs stops the
+    // relay: the partial download is a temporary folder, removed when the install is dropped.
+    let reflex = tokio::select! {
+        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &gateway_url) => reflex,
+        _ = tokio::signal::ctrl_c() => std::process::exit(130),
+    };
     let mut gateway = build_gateway_target(
         reflex.base_url(),
         api_key,
@@ -412,13 +431,7 @@ async fn run_with_reroute(
         return preview_relay(&agent, &opts.extra_args, &gateway, &session_id, &org_slug, &creds, &gateway_url).await;
     }
 
-    let spec = ca_spec(&agent);
-    let (cert_pem, key_pem, cert_path) = ensure_ca_named(spec.file_stem, spec.common_name, spec.permitted_dns)?;
-    if spec.system_trust {
-        ensure_ca_trusted(&cert_path, spec.common_name)?;
-    }
-    let ca = build_ca(&cert_pem, &key_pem)?;
-    let listener = bind_listener(&agent, opts.port).await?;
+    let (ca, cert_pem, key_pem, cert_path, listener) = bound.context("relay listener not bound")?;
     let addr = listener.local_addr().context("reading relay listen address")?;
     let port = addr.port();
 
