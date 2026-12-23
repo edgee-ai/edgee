@@ -220,7 +220,7 @@ impl Session {
 
     /// Whether the developer annotates this session's turns. Off, the proxy does not tell the
     /// gateway the session is annotated, and labels a turn only when the organization runs
-    /// Reflex on every session ([`Session::labels`]).
+    /// Reflex for the session ([`Session::labels`]).
     pub fn annotating(&self) -> bool {
         self.annotating.load(Ordering::Relaxed)
     }
