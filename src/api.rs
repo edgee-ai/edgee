@@ -29,12 +29,13 @@ pub struct ApiClient {
     base_url: String,
 }
 
-/// The organization's Reflex setting, as `GET /v1/organizations/{org}/ai-gateway-settings`
-/// gives it.
+/// The organization's Reflex setting for this user, as
+/// `GET /v1/organizations/{org}/ai-gateway-settings` gives it.
 #[cfg(all(feature = "reflex", unix))]
 #[derive(Debug, Default, Deserialize)]
 pub struct OrgReflex {
-    /// Reflex Code runs on every session.
+    /// Reflex Code runs for this user's sessions: the organization runs it for everyone, or
+    /// for this member, their squad, or the key named in the request.
     #[serde(default, rename = "reflex_enabled")]
     pub enabled: bool,
     /// Where to install the model from, per bundle format (`hf://owner/repo[@revision]` or an
@@ -954,19 +955,24 @@ impl ApiClient {
         resp.json().await.context("Invalid organization response")
     }
 
-    /// Whether the organization runs Reflex Code on every developer's machine, and where to
-    /// install it from (`reflex_enabled` and `reflex_model_sources` on
-    /// `GET /v1/organizations/{org}/ai-gateway-settings`, which an admin sets and every member
-    /// reads). Absent on an older API: off, and the CLI's own source.
+    /// Whether the organization runs Reflex Code for this user, and where to install it from
+    /// (`reflex_enabled` and `reflex_model_sources` on
+    /// `GET /v1/organizations/{org}/ai-gateway-settings`). An admin runs it for the whole org,
+    /// or for squads, members and keys: `key_id`, the coding-agent key this launch uses, lets a
+    /// key-scoped assignment count (an API that predates scopes ignores it). Absent on an older
+    /// API: off, and the CLI's own source.
     #[cfg(all(feature = "reflex", unix))]
-    pub async fn get_org_reflex(&self, org_id: &str) -> Result<OrgReflex> {
-        let url = format!(
+    pub async fn get_org_reflex(&self, org_id: &str, key_id: Option<&str>) -> Result<OrgReflex> {
+        let mut url = reqwest::Url::parse(&format!(
             "{}/v1/organizations/{org_id}/ai-gateway-settings",
             self.base_url
-        );
+        ))?;
+        if let Some(key_id) = key_id.filter(|k| !k.is_empty()) {
+            url.query_pairs_mut().append_pair("key_id", key_id);
+        }
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .send()
             .await
             .context("Failed to ask Edgee whether Reflex is on")?;

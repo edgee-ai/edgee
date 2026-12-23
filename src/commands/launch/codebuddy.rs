@@ -61,8 +61,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             format!("\nx-edgee-debug-pubkey: {}\nx-edgee-debug-salt: {}", headers.pubkey, headers.salt)
         })
         .unwrap_or_default();
-    // Through the local Reflex proxy when the organization runs Reflex on every session.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, &gateway_url).await;
+    // Through the local Reflex proxy when the organization runs Reflex for this launch.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "codebuddy", &gateway_url).await;
     let base_url = format!("{}/v1", reflex.base_url());
     let mut cmd = std::process::Command::new(util::resolve_binary("codebuddy"));
     cmd.env("EDGEE_SESSION_ID", &session_id);

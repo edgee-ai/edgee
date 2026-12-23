@@ -636,11 +636,11 @@ async fn edgee_source() -> Result<String> {
     ) else {
         return source_for_this_edgee(None);
     };
-    let org = ApiClient::new(token)?.get_org_reflex(org_id).await?;
+    let org = ApiClient::new(token)?.get_org_reflex(org_id, None).await?;
     source_for_this_edgee(org.model_sources.as_ref())
 }
 
-/// The model `edgee launch claude` runs when the organization runs Reflex on every session: the
+/// The model `edgee launch` runs when the organization runs Reflex for the launch: the
 /// bundle Edgee names among `sources`, checked at each launch (its `reflex.json` and `files.json`)
 /// and installed when it is not yet, the launch waiting, so a new source reaches machines that
 /// already have a model. When Edgee or the source cannot be reached in time, the installed model.

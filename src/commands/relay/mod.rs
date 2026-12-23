@@ -406,11 +406,11 @@ async fn run_with_reroute(
         let listener = bind_listener(&agent, opts.port).await?;
         Some((ca, cert_pem, key_pem, cert_path, listener))
     };
-    // Rerouted requests go through the local Reflex proxy when the organization runs Reflex on
-    // every session; it lives as long as the relay. Ctrl-C while its model installs stops the
+    // Rerouted requests go through the local Reflex proxy when the organization runs Reflex for
+    // this relay's key; it lives as long as the relay. Ctrl-C while its model installs stops the
     // relay: the partial download is a temporary folder, removed when the install is dropped.
     let reflex = tokio::select! {
-        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &gateway_url) => reflex,
+        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &provider, &gateway_url) => reflex,
         _ = tokio::signal::ctrl_c() => std::process::exit(130),
     };
     let mut gateway = build_gateway_target(

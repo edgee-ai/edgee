@@ -9,7 +9,8 @@ team policies. The transports below work independently of the
 In the preview, Reflex Code classifies tasks locally. The agent’s requests still travel
 through the configured transport.
 
-When an organization runs Reflex Code on every session (an admin setting in the console), the
+When an organization runs Reflex Code for a launch (an admin setting in the console: the whole
+organization, or selected squads, members and coding-agent keys, the launch naming its key), the
 launch also starts a local proxy on `127.0.0.1` between the agent and the Gateway, for as long as
 the agent runs. The agent's model base URL points at it, and it passes every request on unchanged,
 adding Reflex Code's label to the first request of each turn the developer starts. It reads the

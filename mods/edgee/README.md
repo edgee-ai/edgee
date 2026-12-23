@@ -72,7 +72,8 @@ its request ids only). `x-edgee-annotate: 1` marks annotated requests. It does
 not ask the gateway to evaluate the previous exchange. The local proxy sets
 the marker even without a Reflex model. `/edgee annotate off` tells the proxy
 to stop marking requests and `/edgee annotate on` resumes marking them.
-If the organization runs Reflex on every session, local labelling continues
+If the organization runs Reflex for the launch (the whole organization, or a
+squad, member or key an admin picked), local labelling continues
 even when annotation is off. Without the Edgee MCP integration the mod does
 not load, and the launch says so.
 

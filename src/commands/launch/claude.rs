@@ -219,7 +219,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // The local proxy forwards requests to the gateway, sets the annotation marker
     // while the mod asks questions and runs Reflex locally when available.
     #[cfg(all(feature = "reflex", unix))]
-    let (org_reflex, reflex_sources) = super::org_reflex::org_runs_reflex(&creds).await;
+    let (org_reflex, reflex_sources) = super::org_reflex::org_runs_reflex(&creds, "claude").await;
     #[cfg(all(not(feature = "reflex"), unix))]
     let (org_reflex, reflex_sources) = (false, None::<crate::api::ReflexSources>);
     #[cfg(unix)]
