@@ -11,7 +11,8 @@
 //! the gateway's id for the usage row of the turn's first request, once the gateway answered.
 //! `POST /v1/annotate` with `{"on"}` follows `/edgee annotate on|off`: off, the proxy stops
 //! marking the session annotated ([`Session::annotating`]), and stops labelling its turns
-//! unless the organization runs Reflex for the session ([`Session::labels`]).
+//! unless the organization runs Reflex for the session ([`Session::labels`]). `POST /v1/page`
+//! keeps the annotation page and the mod in step ([`Page::sync`]), 404 without a page.
 //!
 //! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
 //! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
@@ -19,7 +20,7 @@
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -31,6 +32,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::model::Model;
+use crate::page::{self, Page};
 use crate::turns::{Api, Pending, Prompt, RequestId, Turns};
 use crate::{Ask, Label};
 
@@ -161,6 +163,8 @@ pub struct Session {
     /// Whether the organization runs Reflex for this session ([`Session::labelling_always`]):
     /// its turns are labelled whether the developer annotates or not.
     always: bool,
+    /// The annotation page, once the launch opened it.
+    page: Arc<OnceLock<Page>>,
 }
 
 impl Default for Session {
@@ -170,6 +174,7 @@ impl Default for Session {
             turns: Turns::default(),
             annotating: Arc::new(AtomicBool::new(true)),
             always: false,
+            page: Arc::default(),
         }
     }
 }
@@ -235,13 +240,47 @@ impl Session {
         self.annotating.store(on, Ordering::Relaxed);
     }
 
+    /// Serves `page` for this session; its address.
+    pub fn open_page(&self, page: Page) -> String {
+        self.page.get_or_init(|| page).url()
+    }
+
+    /// Answers a browser's request for the annotation page.
+    pub(crate) async fn page(
+        &self,
+        parts: &hyper::http::request::Parts,
+        body: &[u8],
+    ) -> Response<Bytes> {
+        let Some(page) = self.page.get() else {
+            return page::not_found();
+        };
+        let annotating = self.annotating();
+        page.handle(parts, body, &self.turns, annotating).await
+    }
+
+    /// Exchanges answers between the mod and the page; None without a page.
+    pub(crate) fn sync_page(&self, sync: page::Sync) -> Option<Value> {
+        Some(self.page.get()?.sync(sync))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn claim(&self, turn_id: &str, text: &str) {
+        self.turn(text, Some(turn_id)).await;
+    }
+
     /// A model request in `api` on its way to the gateway: the label of the turn it starts, if
     /// it starts one. A new turn has Reflex label its message in the background, with the
     /// exchange before it when the model reads one; a resent request shares the first one's.
-    pub fn observe(&self, api: Api, body: &[u8]) -> Option<(Pending, RequestId)> {
+    /// Without a mod, the annotation page lists the turn, unless a `subagent` started it.
+    pub fn observe(&self, api: Api, body: &[u8], subagent: bool) -> Option<(Pending, RequestId)> {
         let prompt = Prompt::from_api(api, body)?;
-        let begun = self.turns.begin(prompt.clone());
+        let page = self.page.get().filter(|_| !subagent);
+        let turn_id = page.and_then(Page::next_turn);
+        let begun = self.turns.begin_as(prompt.clone(), turn_id.clone());
         if let Some(sender) = begun.sender {
+            if let (Some(page), Some(turn_id)) = (page, turn_id) {
+                page.started(turn_id, &prompt, &self.turns);
+            }
             let session = self.clone();
             tokio::task::spawn_blocking(move || {
                 let labelled = session.label(&prompt).map_err(|e| format!("{e:#}"));
@@ -283,7 +322,7 @@ impl Session {
         }
         let route = (request.method().clone(), request.uri().path().to_string());
         let body = match (&route.0, route.1.as_str()) {
-            (&Method::POST, "/v1/turn" | "/v1/turn/request" | "/v1/annotate") => {
+            (&Method::POST, "/v1/turn" | "/v1/turn/request" | "/v1/annotate" | "/v1/page") => {
                 Limited::new(request.into_body(), MAX_BODY).collect().await
             }
             _ => return Ok(reply(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))),
@@ -303,6 +342,18 @@ impl Session {
                 Err(_) => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     json!({"detail": "Expected {\"on\": true|false}"}),
+                ),
+            }
+        } else if route.1 == "/v1/page" {
+            match serde_json::from_slice(&body).map(|sync| self.sync_page(sync)) {
+                Ok(Some(answer)) => (StatusCode::OK, answer),
+                Ok(None) => (
+                    StatusCode::NOT_FOUND,
+                    json!({"detail": "This session has no annotation page"}),
+                ),
+                Err(_) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail": "Expected {\"turns\": [...]}"}),
                 ),
             }
         } else if route.1 == "/v1/turn" {
@@ -475,7 +526,7 @@ mod tests {
     }
 
     async fn labelled(session: &Session, body: &[u8]) -> Result<Label, String> {
-        let (pending, _) = session.observe(Api::Messages, body).unwrap();
+        let (pending, _) = session.observe(Api::Messages, body, false).unwrap();
         wait(pending, Duration::from_secs(5)).await.unwrap()
     }
 
@@ -520,7 +571,9 @@ mod tests {
             {"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a"}]}
         ]));
-        assert!(session.observe(Api::Messages, &tool_results).is_none());
+        assert!(session
+            .observe(Api::Messages, &tool_results, false)
+            .is_none());
     }
 
     #[tokio::test]
@@ -584,7 +637,7 @@ mod tests {
                 .clone()
                 .serve_unix(tokio::net::UnixListener::bind(&socket).unwrap()),
         );
-        session.observe(Api::Messages, &follow_up());
+        session.observe(Api::Messages, &follow_up(), false);
         let ask = |body: &'static str| {
             let socket = socket.clone();
             async move {

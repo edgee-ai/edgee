@@ -1,8 +1,10 @@
 //! The local proxy `edgee launch claude` runs while the developer annotates their turns, and
-//! every launch target runs when the organization runs Reflex for the launch
+//! every launch target runs then or when the organization runs Reflex for the launch
 //! ([`reflex_proxy::proxy`], [`crate::commands::launch::org_reflex`]): the agent sends its
 //! requests through it to the gateway, and the Claude Code mod reaches it on a Unix socket in a
 //! new folder only this user can open, removed with it when dropped ([`reflex_proxy::session`]).
+//!
+//! It serves the annotation page to the developer's browser ([`reflex_proxy::page`]).
 //!
 //! It owns `x-edgee-annotate`, so `/edgee annotate off` clears the marker on the next request.
 //! It keeps request ids for the mod's answers and, with Reflex, labels turns on this machine.
@@ -12,6 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use reflex_proxy::page::{Api, Page};
 use reflex_proxy::session::Session;
 
 /// What the session's proxy is for: the developer annotates, the organization runs Reflex for
@@ -57,6 +60,7 @@ pub struct LocalProxy {
     pub base_url: String,
     /// Reflex, when it labels the session's turns.
     pub reflex: Option<ReflexInfo>,
+    session: Session,
     _folder: tempfile::TempDir,
     /// What keeps the session's model up (its lease on Reflex's daemon), stopped with it.
     keep_alive: Option<tokio::task::JoinHandle<()>>,
@@ -85,15 +89,25 @@ impl LocalProxy {
         let base_url = format!("http://{}", proxy_listener.local_addr()?);
         let proxy_listener = tokio::net::TcpListener::from_std(proxy_listener)?;
         let proxy = reflex_proxy::proxy::Proxy::new(gateway, session.clone())?;
-        tokio::spawn(session.serve_unix(listener));
+        tokio::spawn(session.clone().serve_unix(listener));
         tokio::spawn(proxy.serve(proxy_listener));
         Ok(Self {
             socket,
             base_url,
             reflex: None,
+            session,
             _folder: folder,
             keep_alive: None,
         })
+    }
+
+    /// Serves the annotation page, saving its answers to `api`, as `set_up` leaves it; its
+    /// address, with a token only this launch knows.
+    pub fn open_page(&self, api: Api, set_up: impl FnOnce(Page) -> Page) -> Result<String> {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        Ok(self
+            .session
+            .open_page(set_up(Page::new(&self.base_url, token, api)?)))
     }
 
     /// The proxy without Reflex, `why`: turns are claimed and their request ids kept, none

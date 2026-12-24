@@ -1,0 +1,264 @@
+"use strict";
+
+const BASE = document.currentScript.dataset.base;
+const POLL_MS = 1500;
+const QUESTIONS = [
+  { field: "tier", ask: "Difficulty", values: ["low", "medium", "high", "max"] },
+  {
+    field: "task_type",
+    ask: "Kind of work",
+    values: ["code_review", "debugging", "testing", "documentation", "question", "frontend", "backend", "data", "infrastructure", "refactoring", "other"],
+  },
+  {
+    field: "reaction",
+    ask: "Reaction to the turn before",
+    values: ["approval", "refinement", "correction", "abandon", "question", "new_task", "other"],
+  },
+];
+const KEYS = "1234567890-";
+
+let state = null; // what the proxy last said
+let drawn = ""; // the state on screen, as text
+let connected = true;
+let selected = null; // a turn id
+let following = true; // showing the newest turn, and moving on with it
+let active = null; // the field the digit keys answer
+const saving = new Map(); // "turn field" → value on its way
+const failed = new Map(); // "turn field" → { value, why }
+const open = new Set(); // the replies unfolded
+
+const $ = (id) => document.getElementById(id);
+const slot = (turn, field) => `${turn.id} ${field}`;
+const human = (value) => {
+  const words = value.replaceAll("_", " ");
+  return words[0].toUpperCase() + words.slice(1);
+};
+const asked = (turn) => QUESTIONS.filter((q) => q.field !== "reaction" || turn.follows);
+const answer = (turn, field) => saving.get(slot(turn, field)) ?? turn.answers[field];
+const unanswered = (turn) => asked(turn).find((q) => !answer(turn, q.field));
+const current = () => state?.turns.find((t) => t.id === selected);
+
+// Text goes in as text: messages are never parsed as HTML.
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props)) {
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else if (value === true) node.setAttribute(name, "");
+    else if (value !== false && value != null) node.setAttribute(name, value);
+  }
+  node.append(...children.filter((c) => c != null));
+  return node;
+}
+
+const reflexIcon = (alt = "") => el("img", { src: `${BASE}/reflex-icon.svg`, alt });
+
+function select(id) {
+  selected = id;
+  following = id === state.turns.at(-1)?.id;
+  active = null;
+  draw();
+}
+
+function drawTurns() {
+  const list = $("turns");
+  const top = list.scrollTop;
+  const done = state.turns.filter((t) => !unanswered(t)).length;
+  $("count").textContent = `${done} of ${state.turns.length} labeled`;
+  list.replaceChildren(
+    ...state.turns.toReversed().map((turn) => {
+      const answered = asked(turn).filter((q) => answer(turn, q.field)).length;
+      const when = new Date(turn.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const phase = turn.aborted ? ", interrupted" : turn.ended ? "" : ", in progress";
+      return el("li", {},
+        el("button", { class: "row", "data-key": `row ${turn.id}`, "aria-current": turn.id === selected ? "true" : null, onclick: () => select(turn.id) },
+          el("span", { class: "said" }, turn.message?.slice(0, 120) || "Message unavailable"),
+          el("span", { class: "dots", role: "img", "aria-label": `${answered} of ${asked(turn).length} answered` },
+            ...asked(turn).map((q) => el("i", { class: answer(turn, q.field) ? "done" : null }))),
+          el("span", { class: "when" }, when + phase)));
+    }),
+  );
+  list.scrollTop = top;
+}
+
+function fold(turn, name, title, text) {
+  if (!text) return null;
+  const key = `${name} ${turn.id}`;
+  return el("details", {
+    open: open.has(key),
+    ontoggle: (e) => (e.target.open ? open.add(key) : open.delete(key)),
+  }, el("summary", { "data-key": key }, title), el("div", {}, text));
+}
+
+function hint(turn, question) {
+  const suggestion = turn.suggested[question.field];
+  if (suggestion) return el("p", { class: "hint" }, reflexIcon(), `Reflex: ${human(suggestion)}`);
+  if (turn.reflex === "reading") return el("p", { class: "hint" }, "Reflex is reading this message");
+  return el("p", { class: "hint" }, "No suggestion");
+}
+
+function drawQuestion(turn, question) {
+  const { field, ask, values } = question;
+  const given = answer(turn, field);
+  const failure = failed.get(slot(turn, field));
+  return el("div", { class: `question${active === field ? " active" : ""}`, role: "group", "aria-label": ask },
+    el("div", {}, el("h3", {}, ask), hint(turn, question)),
+    el("div", { class: "choices" }, ...values.map((value, i) => {
+      const suggested = value === turn.suggested[field];
+      return el("button", {
+        class: `choice${suggested ? " suggested" : ""}`,
+        "data-key": `choice ${turn.id} ${field} ${value}`,
+        "aria-pressed": String(value === given),
+        disabled: !connected,
+        onclick: () => save(turn.id, field, value),
+      }, el("kbd", { "aria-hidden": "true" }, KEYS[i]), human(value), suggested ? reflexIcon("suggested by Reflex") : null);
+    })),
+    failure
+      ? el("p", { class: "error", role: "alert" }, `${human(failure.value)} was not saved. ${failure.why}.`,
+        el("button", { onclick: () => save(turn.id, field, failure.value) }, "Try again"))
+      : null);
+}
+
+function drawNext(turn) {
+  if (unanswered(turn)) return null;
+  const next = state.turns.findLast((t) => t.id !== turn.id && unanswered(t));
+  return el("div", { class: "next" },
+    el("p", {}, next ? "This turn is labeled." : "Every turn is labeled. The next one appears here."),
+    next ? el("button", { class: "go", "data-key": "next", onclick: () => select(next.id) }, "Label another turn") : null);
+}
+
+function drawEmpty() {
+  const [title, text] = state.annotating
+    ? ["No turns yet", `Send a message in ${state.agent}. It appears here with what Reflex makes of it.`]
+    : ["Annotation is off", "Run /edgee annotate on in Claude Code to label your next turns."];
+  return [el("div", { class: "empty" }, reflexIcon(), el("h2", {}, title), el("p", {}, text))];
+}
+
+function drawTurn(turn) {
+  const long = (turn.message?.length ?? 0) > 280;
+  const message = turn.message ?? "This message is no longer in memory. You can still label the turn.";
+  return [
+    el("div", { class: "exchange" },
+      el("p", { class: "label" }, "Your message"),
+      el("blockquote", { class: turn.message == null ? "gone" : null, tabindex: long ? "0" : null }, message),
+      fold(turn, "reply", "Agent reply", turn.reply),
+      fold(turn, "before", "Agent reply before this message", turn.before)),
+    el("div", { class: "card", "data-reflex": turn.reflex }, ...asked(turn).map((q) => drawQuestion(turn, q))),
+    drawNext(turn),
+  ].filter(Boolean);
+}
+
+function drawStatus() {
+  const [is, text] = !connected
+    ? ["ended", `Disconnected. The ${state?.agent ?? "agent"} session may have ended.`]
+    : state?.annotating === false
+      ? ["off", "Annotation is off"]
+      : ["live", "Following your session"];
+  const status = $("status");
+  if (status.textContent !== text) status.textContent = text;
+  status.dataset.is = is;
+}
+
+function draw() {
+  drawStatus();
+  if (!state) return;
+  if (following || !current()) selected = state.turns.at(-1)?.id ?? null;
+  const turn = current();
+  if (turn && (!active || !asked(turn).some((q) => q.field === active))) {
+    active = (unanswered(turn) ?? asked(turn)[0]).field;
+  }
+  // The keyboard and the reader's place survive a redraw.
+  const focused = document.activeElement?.dataset?.key;
+  const scrolled = document.querySelector("blockquote")?.scrollTop ?? 0;
+  const shown = $("turn").dataset.turn;
+  document.body.classList.toggle("empty-page", !turn);
+  drawTurns();
+  $("turn").dataset.turn = selected ?? "";
+  $("turn").replaceChildren(...(turn ? drawTurn(turn) : drawEmpty()));
+  if (turn && shown === selected) document.querySelector("blockquote").scrollTop = scrolled;
+  if (focused) document.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+}
+
+function take(next) {
+  const text = JSON.stringify(next);
+  const back = !connected;
+  connected = true;
+  // A finished turn gives way to the newest; one still being labeled stays.
+  const before = current();
+  const added = next.turns.at(-1)?.id !== state?.turns.at(-1)?.id;
+  if (added && following && before && unanswered(before) && before.ended) following = false;
+  state = next;
+  if (text === drawn && !back) return;
+  drawn = text;
+  draw();
+}
+
+async function save(id, field, value) {
+  const key = `${id} ${field}`;
+  if (!connected || saving.has(key)) return;
+  failed.delete(key);
+  saving.set(key, value);
+  const turn = current();
+  if (turn?.id === id) active = unanswered(turn)?.field ?? field;
+  draw();
+  try {
+    const response = await fetch(`${BASE}/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ turnId: id, field, value }),
+    });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.detail);
+    state = body;
+  } catch (err) {
+    const why = err instanceof TypeError ? "The session did not answer" : String(err.message).replace(/\.$/, "");
+    failed.set(key, { value, why });
+    if (current()?.id === id) active = field;
+  }
+  saving.delete(key);
+  drawn = JSON.stringify(state);
+  draw();
+}
+
+let timer;
+async function poll() {
+  clearTimeout(timer);
+  try {
+    const response = await fetch(`${BASE}/state?visible=${document.hidden ? 0 : 1}`);
+    if (!response.ok) throw new Error(String(response.status));
+    const next = await response.json();
+    // An answer on its way is newer than what was just read.
+    if (saving.size === 0) take(next);
+  } catch {
+    if (connected) {
+      connected = false;
+      draw();
+    }
+  }
+  clearTimeout(timer);
+  timer = setTimeout(poll, POLL_MS);
+}
+
+document.addEventListener("visibilitychange", poll);
+
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || !current()) return;
+  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    // A long message or reply in focus scrolls instead.
+    if (e.target.closest?.("blockquote, details")) return;
+    // Newest first in the list: up is a newer turn.
+    const at = state.turns.findIndex((t) => t.id === selected) + (e.key === "ArrowUp" ? 1 : -1);
+    if (state.turns[at]) {
+      e.preventDefault();
+      select(state.turns[at].id);
+      document.querySelector('.row[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+    }
+    return;
+  }
+  const value = e.key.length === 1 && QUESTIONS.find((q) => q.field === active)?.values[KEYS.indexOf(e.key)];
+  if (value) {
+    e.preventDefault();
+    save(selected, active, value);
+  }
+});
+
+poll();

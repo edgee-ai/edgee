@@ -10,7 +10,8 @@ In the preview, Reflex Code classifies tasks locally. The agent’s requests sti
 through the configured transport.
 
 When an organization runs Reflex Code for a launch (an admin setting in the console: the whole
-organization, or selected squads, members and coding-agent keys, the launch naming its key), the
+organization, or selected squads, members and coding-agent keys, the launch naming its key), or
+the developer annotates their turns (`EDGEE_ANNOTATE=1`, or `annotate = true` in the profile), the
 launch also starts a local proxy on `127.0.0.1` between the agent and the Gateway, for as long as
 the agent runs. The agent's model base URL points at it, and it passes every request on unchanged,
 adding Reflex Code's label to the first request of each turn the developer starts. It reads the
@@ -18,6 +19,13 @@ Messages API, Chat Completions, Responses and Gemini requests. CLI agents and re
 `edgee launch omp`, `edgee launch cursor` and `edgee launch codex-desktop` do not, because they
 write a lasting config file rather than a per-launch one. When the proxy cannot start, the agent
 talks to the Gateway directly.
+
+While the developer annotates, the same proxy serves a page in the browser that lists the session's
+turns and asks how hard each was, its kind of work and the reaction to the turn before. Claude Code's
+mod tells the page its turns. For the other agents the page lists the turns the proxy sees start,
+the agent's reply appears once the next message is sent, and the page opens with the first message.
+Requests that Codex, OpenCode or Claude mark as a subagent's are left out; other agents do not mark
+theirs, so a subagent's first message can appear as a turn. Only labels are saved, never text.
 
 This document answers six questions, mechanism by mechanism, with links to each vendor's own
 documentation. The [FAQ](#faq) answers them in this order:

@@ -6,6 +6,8 @@
 //! (`tier=…;confidence=…;task=…;reaction=…;run=…`); later, or without one, it goes without.
 //! Only that one request of a turn waits: the tool loop's do not.
 //!
+//! Paths under `/_edgee/` are the annotation page's ([`crate::page`]) and never passed on.
+//!
 //! It listens on 127.0.0.1 only. The agent sends the gateway's headers (the Edgee key among
 //! them) itself: the proxy adds only `x-edgee-reflex`, and `x-edgee-annotate` while the
 //! developer annotates ([`Session::annotating`]), and keeps none.
@@ -25,7 +27,7 @@ use serde_json::json;
 
 use crate::session::Session;
 use crate::turns::{wait, Api};
-use crate::{Answer, Label};
+use crate::{clean, page, Answer, Label};
 
 /// Longest a turn's first request waits for Reflex's label before going without it.
 pub const LABEL_BUDGET: Duration = Duration::from_secs(3);
@@ -38,6 +40,13 @@ const ANNOTATE_HEADER: &str = "x-edgee-annotate";
 
 /// The gateway's id for a request's usage row, on its response.
 const REQUEST_ID_HEADER: &str = "x-edgee-request-id";
+
+/// What agents mark their subagents' requests with: Codex the first two, OpenCode the last.
+const SUBAGENT_HEADERS: [&str; 3] = [
+    "x-openai-subagent",
+    "x-codex-parent-thread-id",
+    "x-parent-session-id",
+];
 
 /// The largest request passed on: a long session with images stays far below it.
 const MAX_BODY: usize = 256 << 20;
@@ -96,6 +105,15 @@ impl Proxy {
 
     async fn forward(self, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
         let (parts, body) = request.into_parts();
+        // The annotation page's requests stop here: their path holds its token.
+        if parts.uri.path().starts_with(page::PREFIX) {
+            let body = match Limited::new(body, page::MAX_BODY).collect().await {
+                Ok(body) => body.to_bytes(),
+                Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
+            };
+            let response = self.reflex.page(&parts, &body).await;
+            return Ok(response.map(|b| Full::new(b).map_err(|e| match e {}).boxed()));
+        }
         let body = match Limited::new(body, MAX_BODY).collect().await {
             Ok(body) => body.to_bytes(),
             Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
@@ -107,7 +125,8 @@ impl Proxy {
         let api = Api::of_path(parts.uri.path()).filter(|_| labels && parts.method == Method::POST);
         let turn = api.and_then(|api| {
             let json = decoded(&parts.headers, &body)?;
-            self.reflex.observe(api, &json)
+            let subagent = from_subagent(&parts.headers, &json);
+            self.reflex.observe(api, &json, subagent)
         });
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let mut headers = parts.headers;
@@ -161,16 +180,34 @@ impl Proxy {
     }
 }
 
+/// Whether a request says a subagent sent it. Agents that do not say are taken at their word:
+/// their subagents' first messages read as the developer's.
+fn from_subagent(headers: &HeaderMap, body: &[u8]) -> bool {
+    SUBAGENT_HEADERS.iter().any(|h| headers.contains_key(*h)) || claude_subagent(body)
+}
+
+/// Claude Code marks a subagent's request in the attribution line that opens its system prompt.
+fn claude_subagent(body: &[u8]) -> bool {
+    const MARK: &str = "cc_is_subagent=true";
+    if !body.windows(MARK.len()).any(|w| w == MARK.as_bytes()) {
+        return false;
+    }
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let marks = |text: &serde_json::Value| {
+        text.as_str().is_some_and(|t| {
+            t.trim_start().starts_with("x-anthropic-billing-header:") && t.contains(MARK)
+        })
+    };
+    let system = &body["system"];
+    marks(system)
+        || system
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|b| marks(&b["text"])))
+}
+
 /// A label as `x-edgee-reflex` gives it: `tier=…;confidence=…;task=…;reaction=…;run=…`, each
 /// field only when Reflex answered it. None without a tier.
 fn reflex_header(label: &Label) -> Option<HeaderValue> {
-    let clean = |value: &str| -> String {
-        value
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            .take(80)
-            .collect()
-    };
     let choice = |question: &str| match label.answers.get(question) {
         Some(Answer::Choice { choice, .. }) => Some(clean(choice)),
         _ => None,
@@ -398,6 +435,21 @@ mod tests {
             {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
             {"role": "user", "content": "no, the button is wrong"}
         ]})
+    }
+
+    #[test]
+    fn a_subagents_request_is_told_by_its_marks() {
+        let none = HeaderMap::new();
+        let mut codex = HeaderMap::new();
+        codex.insert("x-openai-subagent", HeaderValue::from_static("review"));
+        assert!(from_subagent(&codex, b"{}"));
+        let line = "x-anthropic-billing-header: cc_version=2; cc_is_subagent=true;";
+        let marked = json!({"system": [{"type": "text", "text": line}]}).to_string();
+        assert!(from_subagent(&none, marked.as_bytes()));
+        // The developer may talk about the mark.
+        let quoted =
+            json!({"system": "Be brief.", "messages": [{"role": "user", "content": line}]});
+        assert!(!from_subagent(&none, quoted.to_string().as_bytes()));
     }
 
     #[tokio::test]

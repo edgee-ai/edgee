@@ -510,6 +510,7 @@ describe("edgee", () => {
       env = { ...env, EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock" };
       on("http.fetch", async ($: any, e: any) => {
         if (e.url === "http://reflex/v1/annotate") return { value: { status: 200, ok: true, headers: {}, text: e.init.body } };
+        if (e.url === "http://reflex/v1/page") return { value: { status: 404, ok: false, headers: {}, text: "{}" } };
         const answers = await reflex(JSON.parse(e.init.body));
         return answers
           ? { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ run: "run-1", answers }) } }
@@ -795,6 +796,52 @@ describe("edgee", () => {
     await $.turn.start({ text: "no, the other file", turnId: "t2" } as any);
     expect(await band.find({ type: "Text", text: /about the turn before/ })).toBeDefined();
     expect(await band.find({ type: "Text", text: /correction \(/ })).toBeUndefined();
+    await band.unmount();
+  });
+
+  test("the annotation page's answers land in the band, which stays quiet while the page is in view", async ($, on) => {
+    const pushed: any[] = [];
+    const url = "http://127.0.0.1:4000/_edgee/annotate/secret";
+    let heard: any = { url, inView: false, answers: {} };
+    on("http.fetch", ($: any, e: any) => {
+      if (e.url !== "http://reflex/v1/page") return { value: { status: 404, ok: false, headers: {}, text: "{}" } };
+      pushed.push(JSON.parse(e.init.body));
+      const said = heard;
+      heard = { ...heard, answers: {} }; // each answer is told once
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(said) } };
+    });
+    const { saved, clock, band, settle, turn } = await annotating($, on, {
+      EDGEE_SESSION_ID: "sess-1", EDGEE_ANNOTATE: "1", EDGEE_REFLEX_SOCKET: "/tmp/edgee-reflex-x/reflex.sock",
+    });
+    await turn("t1");
+    await settle();
+    expect(pushed.some((p) => p.reply?.turnId === "t1" && p.reply.text === "ok")).toBe(true);
+    expect(pushed.at(-1).turns[0]).toMatchObject({ turnId: "t1", ended: true, answers: {} });
+    expect(await band.find({ type: "Text", text: /How hard was the last turn/ })).toBeDefined();
+
+    // Answered on the page, which saved it: the band moves on and does not save it again.
+    heard = { url, inView: false, answers: { t1: { tier: "high" } } };
+    await clock.advance(2_000);
+    await settle();
+    expect(await band.find({ type: "Text", text: /Kind of work for the last turn/ })).toBeDefined();
+    expect(saved.length).toBe(0);
+
+    // In view, the page asks; out of view, the band asks again.
+    heard = { url, inView: true, answers: {} };
+    await clock.advance(2_000);
+    await settle();
+    expect(await band.find({ type: "Text", text: /Kind of work for the last turn/ })).toBeUndefined();
+    heard = { url, inView: false, answers: {} };
+    await clock.advance(2_000);
+    await settle();
+    // An answer on the band goes to the page, with the page's own.
+    await band.press({ key: "annot:task_type:t1:testing" });
+    await settle();
+    expect(pushed.at(-1).turns[0].answers).toEqual({ tier: "high", task_type: "testing" });
+    expect(saved.length).toBe(1);
+
+    const reply = await $.command.run({ command: "edgee", args: "annotate" } as any);
+    expect(reply.text).toContain(`In your browser: ${url}`);
     await band.unmount();
   });
 

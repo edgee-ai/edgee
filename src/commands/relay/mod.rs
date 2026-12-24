@@ -193,6 +193,21 @@ fn editor_app_name(agent: &str) -> &'static str {
     }
 }
 
+/// The agent's name on the annotation page.
+fn annotated_name(agent: &str) -> &str {
+    if is_gui_editor(agent) {
+        editor_app_name(agent)
+    } else if is_claude_desktop(agent) {
+        "Claude"
+    } else if is_copilot_app(agent) || is_copilot_cli(agent) {
+        "Copilot"
+    } else if is_antigravity(agent) {
+        "Antigravity"
+    } else {
+        agent
+    }
+}
+
 /// How to put Cursor's `cursor` CLI on `PATH` from inside the editor. macOS-only:
 /// the other platforms' packages ship the CLI on `PATH`, so the hint would be dead
 /// code there.
@@ -406,11 +421,12 @@ async fn run_with_reroute(
         let listener = bind_listener(&agent, opts.port).await?;
         Some((ca, cert_pem, key_pem, cert_path, listener))
     };
-    // Rerouted requests go through the local Reflex proxy when the organization runs Reflex for
-    // this relay's key; it lives as long as the relay. Ctrl-C while its model installs stops the
-    // relay: the partial download is a temporary folder, removed when the install is dropped.
+    // Rerouted requests go through the local proxy when the developer annotates or the
+    // organization runs Reflex for this relay's key; it lives as long as the relay. Ctrl-C while
+    // its model installs stops the relay: the partial download is a temporary folder, removed
+    // when the install is dropped.
     let reflex = tokio::select! {
-        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &provider, &gateway_url) => reflex,
+        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &provider, &gateway_url, annotated_name(&agent), &session_id) => reflex,
         _ = tokio::signal::ctrl_c() => std::process::exit(130),
     };
     let mut gateway = build_gateway_target(

@@ -66,6 +66,8 @@ export type EdgeeAnnotation = {
   // The one question the pane was opened for (the band's "change…"): picking it closes the pane.
   pick?: { turnId: string; field: EdgeeAnnotationField };
   notice?: string;
+  // The annotation page launch's proxy serves: while it is in view, it asks and the band stays quiet.
+  page?: { url: string; inView: boolean };
 };
 
 // What the session page already has, so each value is sent once; `pending` waits for a call that failed.
@@ -90,6 +92,7 @@ declare module "claude-code" {
       savings: EdgeeSavings;
       annotation: EdgeeAnnotation;
       reflexLabel: StateFamily<EdgeeReflexLabel>; // per turn, Reflex on this machine's label for its message
+      turnRequestId: StateFamily<string>; // per turn, the gateway's id for its first request, as launch's proxy kept it
     };
   }
 }
