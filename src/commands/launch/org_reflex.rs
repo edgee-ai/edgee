@@ -221,7 +221,7 @@ async fn start_reflex(
                 eprintln!(
                     "  {} {} answers on this machine's {place} (shared by your sessions{loading})",
                     console::style("Reflex:").dim(),
-                    reflex.run
+                    reflex.name
                 );
                 if let Some(shared) = &reflex.shared {
                     eprintln!("  {} {shared}", console::style("Reflex:").dim());

@@ -144,7 +144,11 @@ fn difference(status: &Status, run: &str, setting: &str) -> Option<String> {
     let edgee = env!("CARGO_PKG_VERSION");
     let mut differs = Vec::new();
     if status.run != run {
-        differs.push(format!("{} (not {run})", status.run));
+        differs.push(format!(
+            "{} (not {})",
+            super::name_of_run(&status.run),
+            super::name_of_run(run)
+        ));
     }
     if status.setting != setting {
         let theirs = if status.setting.is_empty() {

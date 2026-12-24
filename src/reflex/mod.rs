@@ -71,6 +71,24 @@ pub struct Question {
 }
 
 impl Manifest {
+    /// The model as people read it: `reflex-code 0.2.1`, or the run's name for a bundle
+    /// exported before names and versions.
+    pub fn display_name(&self) -> String {
+        match (&self.name, &self.version) {
+            (Some(name), Some(version)) => format!("{name} {version}"),
+            _ => self.run.clone(),
+        }
+    }
+
+    /// The model as its labels name it, to the gateway and the console: `reflex-code-0.2.1`,
+    /// in the characters a label's `run` may hold (no space), or the run's name without one.
+    pub fn label_name(&self) -> String {
+        match (&self.name, &self.version) {
+            (Some(name), Some(version)) => format!("{name}-{version}"),
+            _ => self.run.clone(),
+        }
+    }
+
     /// Reads `<dir>/reflex.json` and checks it is a manifest this build can serve.
     pub fn read(dir: &Path) -> Result<Self> {
         let path = dir.join("reflex.json");
@@ -230,6 +248,26 @@ pub fn models_dir() -> PathBuf {
         .join("reflex")
 }
 
+/// The name to show for the bundle in `dir`: its manifest's, or the folder's when there is none.
+pub fn name_of(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("reflex.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Manifest>(&text).ok())
+        .map_or_else(
+            || {
+                dir.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            },
+            |m| m.display_name(),
+        )
+}
+
+/// The name to show for the installed model `run`, as the daemon reports it (its folder).
+pub fn name_of_run(run: &str) -> String {
+    name_of(&models_dir().join(run))
+}
+
 /// The installed bundle to use: `EDGEE_REFLEX_MODEL` if set, else the newest installed one
 /// this build can serve.
 pub fn default_bundle() -> Result<PathBuf> {
@@ -298,8 +336,14 @@ pub async fn start(
     let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
     let proxy =
         crate::local_proxy::LocalProxy::serve(used.session(Session::ready(remote)), gateway)?;
+    // `bundle` may live outside the models folder (`EDGEE_REFLEX_MODEL`).
+    let name = if status.run == daemon::run_of(&bundle) {
+        name_of(&bundle)
+    } else {
+        name_of_run(&status.run)
+    };
     let info = crate::local_proxy::ReflexInfo {
-        run: status.run.clone(),
+        name,
         device: Some(status.device.clone()),
         loading: !status.is_ready(),
         shared: joined.shared,
@@ -317,7 +361,7 @@ pub fn simulated(
 ) -> Result<crate::local_proxy::LocalProxy> {
     let session = used.session(Session::ready(reflex_proxy::session::Simulated));
     let info = crate::local_proxy::ReflexInfo {
-        run: "simulated".into(),
+        name: "simulated".into(),
         ..Default::default()
     };
     Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None))
@@ -609,7 +653,7 @@ impl Bundle {
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(Label {
-            run: self.manifest.run.clone(),
+            run: self.manifest.label_name(),
             answers,
             ms: (ms * 10.0).round() / 10.0,
             tokens,
@@ -753,6 +797,27 @@ mod tests {
                          "separator": "", "cut": "", "previous_chars": 1, "reply_chars": 1},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_model_goes_by_its_name_and_version_not_its_training_run() {
+        let mut m = manifest();
+        assert_eq!(
+            (m.display_name(), m.label_name()),
+            ("run-1".into(), "run-1".into())
+        );
+        m.name = Some("reflex-code".into());
+        m.version = Some("0.2.1".into());
+        assert_eq!(m.display_name(), "reflex-code 0.2.1");
+        assert_eq!(m.label_name(), "reflex-code-0.2.1");
+        // What a label's `run` may hold, here and at the API.
+        assert!(is_run_name(&m.label_name()));
+    }
+
+    #[test]
+    fn a_folder_without_a_manifest_goes_by_its_own_name() {
+        let models = tempfile::tempdir().unwrap();
+        assert_eq!(name_of(&models.path().join("run-1")), "run-1");
     }
 
     #[test]

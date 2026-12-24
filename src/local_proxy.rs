@@ -40,7 +40,8 @@ impl Use {
 /// Reflex as a session's proxy runs it.
 #[derive(Debug, Clone, Default)]
 pub struct ReflexInfo {
-    pub run: String,
+    /// The model, as shown to the developer (`reflex-code 0.2.1`).
+    pub name: String,
     /// Where the model runs (`GPU`, `CPU`), when the daemon said.
     pub device: Option<String>,
     /// The daemon's model was still loading when the session started.
