@@ -803,10 +803,7 @@ fn banner(tagline: &str) {
 
 /// `reflex-lite 0.2.1`, or the run's name for a bundle exported before names and versions.
 fn model_name(m: &reflex::Manifest) -> String {
-    match (&m.name, &m.version) {
-        (Some(name), Some(version)) => format!("{name} {version}"),
-        _ => m.run.clone(),
-    }
+    m.display_name()
 }
 
 /// Removes staging folders a pull left behind when it was stopped (Ctrl-C, a crash) more than
@@ -1029,7 +1026,7 @@ async fn daemon_line() -> String {
             format!(
                 "{} {} on the {} · {state} · {sessions} · pid {} · `edgee reflex stop` stops it",
                 style("Daemon ·").bold(),
-                s.run,
+                reflex::name_of_run(&s.run),
                 s.device,
                 s.pid
             )
