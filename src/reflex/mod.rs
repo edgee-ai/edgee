@@ -510,6 +510,11 @@ impl Bundle {
         })
     }
 
+    /// Count raw user input before expanding it into questions and attention masks.
+    pub(crate) fn input_tokens(&self, text: &str) -> Result<usize> {
+        Ok(self.token_ids(text)?.len())
+    }
+
     fn token_ids(&self, text: &str) -> Result<Vec<u32>> {
         Ok(self
             .tokenizer

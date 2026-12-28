@@ -13,6 +13,7 @@
 //! - `check` tests the installed model on this machine: the bundle's reference messages,
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
+//! - `playground` opens a local browser UI for the installed model.
 //! - `stop` stops Reflex's daemon.
 //!
 //! `edgee launch claude`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
@@ -33,6 +34,8 @@ use sha2::{Digest, Sha256};
 
 use crate::api::ApiClient;
 use crate::reflex::{self, Bundle};
+
+mod playground;
 
 #[derive(Debug, clap::Parser)]
 pub struct Options {
@@ -71,6 +74,8 @@ enum Action {
         #[arg(long)]
         model: Option<PathBuf>,
     },
+    /// Open the Reflex Code playground in your browser using the model on this machine
+    Playground(playground::Options),
     /// Stop Reflex's daemon, which serves the model to your Claude Code sessions (the next
     /// session starts it again)
     #[cfg(unix)]
@@ -102,6 +107,7 @@ pub async fn run(opts: Options) -> Result<()> {
             }
         }
         Action::Status => status().await,
+        Action::Playground(options) => playground::run(options).await,
         Action::Rm { model } => remove(&reflex::models_dir(), &model),
         Action::Check { details, model } => check(model, details),
         #[cfg(unix)]

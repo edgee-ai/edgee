@@ -32,7 +32,7 @@ interprets developer feedback. Reflex Code is in **research preview**.
 The **`edgee` CLI** launches the coding agents you already use and connects them to Reflex Code. Then, requests are sent to [Edgee Gateway](https://www.edgee.ai/gateway) so it can interpret Reflex instructions.
 
 Keep your tools and provider plans, apply your team’s routing rules, and see what each session costs.
-You can start using the CLI and Gateway today. Request access separately to try Reflex Code.
+You can start using the CLI and Gateway today. Request access separately for managed Reflex Code routing.
 
 [Install](#install) · [Quickstart](#quickstart) · [Supported agents](#supported-agents) · [Request Reflex Code access](https://www.edgee.ai/contact?topic=reflex)
 
@@ -51,6 +51,25 @@ those signals should trigger a switch to a stronger model for a difficult fix or
 less expensive one for a simple edit.
 
 [Explore the session](https://www.edgee.ai/reflex-code#session) · [Read the research](https://www.edgee.ai/research)
+
+### Try Reflex Code locally
+
+On macOS or Linux, install the [open-weight model](https://huggingface.co/edgee/reflex-code)
+once (about 1.21 GB), then open the playground.
+
+```sh
+edgee reflex pull hf://edgee/reflex-code
+edgee reflex playground
+```
+
+Compare two replies to the same attempted fix. Turn off **Escalate on corrections**
+to see how the route changes while the predictions stay fixed. Choose **Try your own**
+to classify a message with optional conversation context. The CLI runs inference on
+your machine. No account, Python installation or gateway is required.
+
+The playground listens on `127.0.0.1` on a free port and stops with Ctrl+C.
+Use `--no-open` to print the URL without opening a browser, `--port 7860` to choose
+a port or `--model /path/to/bundle` to override the installed model.
 
 ## Edgee Gateway
 
