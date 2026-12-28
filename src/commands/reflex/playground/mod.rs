@@ -1,5 +1,7 @@
-//! Browser-only playground. The embedded UI comes from the edgee/reflex-code Space
-//! (c5b9ee0), with local runtime information in place of its hosting instructions.
+//! Local browser playground. Only the UI is fetched from the Space.
+//! The installed model supplies all predictions, including the two examples.
+
+mod ui;
 
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
@@ -97,13 +99,14 @@ struct Playground {
     authority: String,
     hardware: &'static str,
     model: Bundle,
+    ui: ui::Ui,
     page: Bytes,
     presets: [Value; 2],
     inference: Arc<Semaphore>,
 }
 
 impl Playground {
-    fn load(dir: PathBuf, authority: String) -> Result<Self> {
+    async fn load(dir: PathBuf, authority: String) -> Result<Self> {
         let (device, dtype) = SessionDevice::from_env()?.resolve()?.context(
             "Reflex is disabled. Unset EDGEE_REFLEX_DEVICE or set it to cpu to run the playground.",
         )?;
@@ -132,20 +135,25 @@ impl Playground {
             "  Loading {} on {hardware} and classifying the examples…",
             manifest.display_name()
         );
-        let model = Bundle::load(&dir, &device, dtype)
-            .context("Could not load Reflex. Run `edgee reflex check` to diagnose the model.")?;
-        let classify = |text| {
-            model
-                .label(&Ask {
-                    text,
-                    previous: Some(PREVIOUS),
-                    reply: Some(REPLY),
-                    questions: None,
-                })
-                .map(|label| prediction(label, hardware, true))
-        };
-        let [a, b] = MESSAGES.map(classify);
-        let presets = [a?, b?];
+        let warmup = tokio::task::spawn_blocking(move || {
+            let model = Bundle::load(&dir, &device, dtype).context(
+                "Could not load Reflex. Run `edgee reflex check` to diagnose the model.",
+            )?;
+            let classify = |text| {
+                model
+                    .label(&Ask {
+                        text,
+                        previous: Some(PREVIOUS),
+                        reply: Some(REPLY),
+                        questions: None,
+                    })
+                    .map(|label| prediction(label, hardware, true))
+            };
+            let [a, b] = MESSAGES.map(classify);
+            let presets = [a?, b?];
+            Ok::<_, anyhow::Error>((model, presets))
+        });
+        let (ui, (model, presets)) = tokio::try_join!(ui::load(), async { warmup.await? })?;
         let examples = json!({
             "model": manifest.display_name(),
             "version": manifest.version,
@@ -157,14 +165,21 @@ impl Playground {
             ],
         });
         // A custom bundle's metadata is untrusted, even inside a JSON script element.
-        let page = include_str!("index.html").replace(
-            "{{examples}}",
-            &examples.to_string().replace('<', r"\u003c"),
-        );
+        let page = ui
+            .template
+            .replace(
+                "</body>",
+                r#"<script type="module" src="/local.js"></script></body>"#,
+            )
+            .replace(
+                "{{examples}}",
+                &examples.to_string().replace('<', r"\u003c"),
+            );
         Ok(Self {
             authority,
             hardware,
             model,
+            ui,
             page: page.into(),
             presets,
             inference: Arc::new(Semaphore::new(1)),
@@ -184,7 +199,15 @@ impl Playground {
                 "text/html; charset=utf-8",
                 self.page.clone(),
             ),
-            (&Method::GET, path) => asset(path),
+            (&Method::GET, "/local.js") => response(
+                StatusCode::OK,
+                "text/javascript",
+                Bytes::from_static(include_bytes!("local.js")),
+            ),
+            (&Method::GET, path) => match self.ui.asset(path) {
+                Some((mime, bytes)) => response(StatusCode::OK, mime, bytes),
+                None => error(StatusCode::NOT_FOUND, "Not found."),
+            },
             (&Method::POST, "/classify") => self.classify(request).await,
             _ => error(StatusCode::NOT_FOUND, "Not found."),
         }
@@ -275,7 +298,7 @@ fn response(status: StatusCode, mime: &str, body: Bytes) -> Reply {
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
         )
         .header(header::REFERRER_POLICY, "no-referrer")
         .body(Full::new(body))
@@ -288,29 +311,6 @@ fn json_response(status: StatusCode, value: &Value) -> Reply {
 
 fn error(status: StatusCode, message: &str) -> Reply {
     json_response(status, &json!({"error":message}))
-}
-
-fn asset(path: &str) -> Reply {
-    macro_rules! assets {
-        ($($name:literal => $mime:literal),+ $(,)?) => {
-            match path {
-                $(concat!("/static/", $name) => response(StatusCode::OK, $mime,
-                    Bytes::from_static(include_bytes!(concat!("static/", $name)))),)+
-                _ => error(StatusCode::NOT_FOUND, "Not found."),
-            }
-        };
-    }
-    assets! {
-        "playground.css" => "text/css",
-        "playground.js" => "text/javascript",
-        "edgee.svg" => "image/svg+xml",
-        "reflex-italic-light.svg" => "image/svg+xml",
-        "icon-reflex-italic-light.svg" => "image/svg+xml",
-        "murmuration.jpg" => "image/jpeg",
-        "Supreme-Variable.woff2" => "font/woff2",
-        "Sentient-Variable.woff2" => "font/woff2",
-        "Sentient-VariableItalic.woff2" => "font/woff2",
-    }
 }
 
 pub(super) async fn run(options: Options) -> Result<()> {
@@ -328,8 +328,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
         })?;
     let authority = listener.local_addr()?.to_string();
     let url = format!("http://{authority}/");
-    let app =
-        Arc::new(tokio::task::spawn_blocking(move || Playground::load(dir, authority)).await??);
+    let app = Arc::new(Playground::load(dir, authority).await?);
     println!(
         "  Reflex Code playground  {}",
         style(&url).cyan().underlined()
@@ -445,10 +444,5 @@ mod tests {
         assert!(!allowed(address, "http://127.0.0.1:8124"));
         assert!(!allowed(address, "https://example.com"));
         assert!(!allowed("example.com", "http://example.com"));
-        assert_eq!(
-            asset("/static/../Cargo.toml").status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(asset("/static/playground.js").status(), StatusCode::OK);
     }
 }

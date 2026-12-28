@@ -67,6 +67,12 @@ to see how the route changes while the predictions stay fixed. Choose **Try your
 to classify a message with optional conversation context. The CLI runs inference on
 your machine. No account, Python installation or gateway is required.
 
+At startup, the CLI checks the [Space repository](https://huggingface.co/spaces/edgee/reflex-code/tree/main)
+for the latest interface on `main`. It downloads only changed assets and verifies them
+before switching versions. The first launch needs internet access. If the Space is
+unreachable later, the CLI uses the last complete cached interface. Your browser
+loads the UI from the CLI and sends messages to the local classifier.
+
 The playground listens on `127.0.0.1` on a free port and stops with Ctrl+C.
 Use `--no-open` to print the URL without opening a browser, `--port 7860` to choose
 a port or `--model /path/to/bundle` to override the installed model.
