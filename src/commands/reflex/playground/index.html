@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Reflex Code Playground · Edgee</title>
+  <link rel="icon" href="/static/icon-reflex-italic-light.svg">
+  <link rel="stylesheet" href="/static/playground.css">
+  <script id="examples" type="application/json">{{examples}}</script>
+  <script type="module" src="/static/playground.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="icons" aria-hidden="true">
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h8"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="pen" viewBox="0 0 24 24"><path d="m4 16 13-13 4 4L8 20l-5 1zM14 6l4 4"/></symbol>
+    <symbol id="person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a6 5 0 0 1 6-5h4a6 5 0 0 1 6 5v2"/></symbol>
+    <symbol id="agent" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="4"/><path d="M12 7V3H9m-1 9v3m8-3v3"/></symbol>
+    <symbol id="branch" viewBox="0 0 24 24"><path d="M4 18h3c6 0 5-12 11-12h3m-4-4 4 4-4 4M10 17c3 0 4 1 7 1h4m-4-4 4 4-4 4"/></symbol>
+    <symbol id="copy-icon" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></symbol>
+    <symbol id="bars" viewBox="0 0 24 24"><path d="M4 6h12M4 12h16M4 18h7"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14m0-14L5 19"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+  </svg>
+  <header>
+    <nav class="wrap" aria-label="Resources">
+      <a href="https://www.edgee.ai/" target="_blank" rel="noopener"><img class="edgee" src="/static/edgee.svg" alt="Edgee"></a>
+      <span class="slash">/</span>
+      <a class="brand" href="https://www.edgee.ai/reflex-code" target="_blank" rel="noopener">
+        <img src="/static/reflex-italic-light.svg" alt="Reflex"> Code
+      </a>
+      <span class="version"></span>
+      <a class="card-link" href="https://huggingface.co/edgee/reflex-code" target="_blank" rel="noopener">Model card <svg><use href="#external"/></svg></a>
+      <button class="outline" id="local"><svg><use href="#terminal"/></svg>Local mode</button>
+    </nav>
+  </header>
+  <main class="wrap">
+    <div class="intro">
+      <h1 id="headline"><span>Reflex Code</span> <em>Playground</em></h1>
+      <p id="subtitle">Reflex Code checks task complexity and developer feedback. Switch replies to see when your agent would change models.</p>
+    </div>
+
+    <div class="workspace">
+      <section aria-labelledby="session-title" class="session">
+        <div class="toolbar">
+          <h2 id="session-title"><svg><use href="#terminal"/></svg>Agent session</h2>
+          <div class="picker">
+            <select id="scenario" aria-label="Choose a scenario">
+              <option value="compare">Double charge</option>
+              <option value="docs">README typo</option>
+              <option value="database">Database migration</option>
+              <option value="switch">Change of plan</option>
+              <option value="custom">Custom session</option>
+            </select>
+            <svg><use href="#down"/></svg>
+          </div>
+          <button id="own"><svg><use href="#plus"/></svg><span>Try your own</span></button>
+        </div>
+
+        <div id="session">
+          <button type="button" class="link" id="context" aria-expanded="false" aria-controls="history" hidden>+ Add previous exchange</button>
+          <div id="history">
+            <div class="turn">
+              <span class="avatar"><svg><use href="#person"/></svg></span>
+              <label for="previous">Developer <span class="optional" hidden>Optional</span></label>
+              <textarea autocomplete="off" rows="1" id="previous" aria-describedby="privacy" maxlength="600" placeholder="What did the developer ask for?" spellcheck="false"></textarea>
+            </div>
+            <div class="turn">
+              <span class="avatar"><svg><use href="#agent"/></svg></span>
+              <label for="reply">Coding agent <span class="optional" hidden>Optional</span></label>
+              <textarea autocomplete="off" rows="1" id="reply" aria-describedby="privacy" maxlength="800" placeholder="What did the agent say?" spellcheck="false"></textarea>
+            </div>
+          </div>
+          <div class="turn latest">
+            <span class="avatar"><svg><use href="#person"/></svg></span>
+            <div class="line">
+              <label id="reply-title" for="text">Developer reply</label>
+              <button type="button" id="edit"><svg><use href="#pen"/></svg>Edit session</button>
+            </div>
+            <div id="choices" role="group" aria-labelledby="reply-title">
+              <button type="button" class="choice" data-turn="0"><b>A</b><span></span><small></small></button>
+              <button type="button" class="choice" data-turn="1"><b>B</b><span></span><small></small></button>
+            </div>
+            <div id="composer" hidden>
+              <textarea autocomplete="off" id="text" rows="3" aria-labelledby="reply-title" required aria-describedby="privacy count" maxlength="1200" placeholder="Describe a coding task or respond to the agent…" spellcheck="false"></textarea>
+              <div class="line"><small id="count"></small><button type="button" id="run" aria-keyshortcuts="Meta+Enter Control+Enter">Classify <kbd>⌘ ↵</kbd></button></div>
+            </div>
+          </div>
+          <p id="error" role="alert"></p>
+          <p id="privacy" hidden>Processed on this machine. The playground does not store your messages or send them to a gateway.</p>
+        </div>
+      </section>
+
+      <section class="results" aria-labelledby="signals-title">
+        <div class="toolbar">
+          <h2 id="signals-title"><img src="/static/icon-reflex-italic-light.svg" alt="">Model signals</h2>
+          <small id="timing"></small>
+        </div>
+        <div class="summary">
+          <table aria-label="Predictions for the developer message">
+            <thead id="columns">
+              <tr><td></td>
+                <th scope="col"><button data-turn="0"><b>A</b> Fix worked</button></th>
+                <th scope="col"><button data-turn="1"><b>B</b> Still failing</button></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Task type</th><td></td><td></td></tr>
+              <tr><th scope="row">Complexity</th><td></td><td></td></tr>
+              <tr><th scope="row">Feedback</th><td></td><td></td></tr>
+            </tbody>
+          </table>
+          <div class="inspect">
+            <button id="probabilities"><svg><use href="#bars"/></svg>Probabilities</button>
+            <button id="json"><span aria-hidden="true">{ }</span> Inspect JSON</button>
+          </div>
+          <div class="policy">
+            <div class="line">
+              <h3><svg><use href="#branch"/></svg>Your policy</h3>
+              <label class="switch">Escalate on corrections<input id="toggle" type="checkbox" role="switch" checked></label>
+            </div>
+            <div role="status" aria-atomic="true">
+              <h4 id="route"></h4>
+              <p id="reason"></p>
+            </div>
+          </div>
+          <p class="note">High and max complexity always escalate. No coding model is called.</p>
+        </div>
+      </section>
+    </div>
+
+    <footer>
+      <span>Reflex Code <span aria-hidden="true">·</span> Local classifier</span>
+      <button id="integrate">Integrate with your gateway <svg><use href="#external"/></svg></button>
+      <a class="mobile-card" href="https://huggingface.co/edgee/reflex-code" target="_blank" rel="noopener">Model card <svg><use href="#external"/></svg></a>
+      <a href="https://huggingface.co/edgee/reflex-code/discussions" target="_blank" rel="noopener">Feedback <svg><use href="#external"/></svg></a>
+    </footer>
+  </main>
+
+  <dialog aria-labelledby="dialog-title">
+    <div class="line"><h2 id="dialog-title"></h2><button id="dismiss" aria-label="Close"><svg><use href="#close"/></svg></button></div>
+    <p id="description"></p>
+    <div id="distribution"></div>
+    <pre tabindex="0"><code></code></pre>
+    <div class="line actions">
+      <button class="outline" id="copy"><svg><use href="#copy-icon"/></svg><span>Copy</span></button>
+      <a id="docs" target="_blank" rel="noopener"></a>
+    </div>
+    <small role="status" id="copied"></small>
+  </dialog>
+</body>
+</html>

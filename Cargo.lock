@@ -988,6 +988,8 @@ dependencies = [
  "http",
  "http-body-util",
  "hudsucker",
+ "hyper",
+ "hyper-util",
  "indicatif",
  "open",
  "rand 0.10.3",
