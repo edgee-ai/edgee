@@ -1,11 +1,11 @@
 {
-  "revision": "dd7a28ba2c5933305ddce8dc06b0d9fc67340ac2",
+  "revision": "54ba543d19da4dab2cd54c2e816929598e4bd565",
   "files": [
     {
       "name": "index.html",
-      "blob": "a1d1b67fd667bf41ba41686b09b07682162cf1e4",
-      "size": 19982,
-      "sha256": "0df72fb8642900162ca47aa77d27f54c452f1bf194da6e07176e9b3e63fe9430"
+      "blob": "c1e0f065e2bfbc4b6be77f31c99d623beee16eff",
+      "size": 20143,
+      "sha256": "569562cd6306e36345283647730ecd8b1e203fe8b29cb7b6a6394f69f801b5fb"
     },
     {
       "name": "static/Sentient-Variable.woff2",
@@ -51,15 +51,15 @@
     },
     {
       "name": "static/playground.css",
-      "blob": "3b59f5ae91b46f70ba4f5b68c57ffb55291aa061",
-      "size": 34006,
-      "sha256": "0579b1a912a9050062e03f3d6fa3868bfcb792c6f9d1cadf5b4d82dd26897e5d"
+      "blob": "5a2da4821f7bf45e0701d41dd8577ede4f7c1b71",
+      "size": 34189,
+      "sha256": "fca8679716404c1c68a6c4b895e5b70fd05afa73c9ccbaa6e8a7933548233005"
     },
     {
       "name": "static/playground.js",
-      "blob": "2542a0dd4f969b8b402d11c0136c0bcff8f4a364",
-      "size": 34166,
-      "sha256": "f323b146bb71ce61fd6670e8129a7e08456b39963459ee3883fc92f63018e792"
+      "blob": "97ab6a30b89a6da516104288dda843fbf4df1856",
+      "size": 35316,
+      "sha256": "a10abbefc146aa56a1901b63fd6a543e54ca09fe355f3b1f68aca855d65e995a"
     },
     {
       "name": "static/policy-editor.js",
