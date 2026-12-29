@@ -695,22 +695,51 @@ fn installed_copy(files: &std::collections::BTreeMap<String, FileEntry>, models:
         .find(|dir| installed_files(dir).as_ref() == Some(files))
 }
 
+fn listed_files(dir: &Path) -> Option<std::collections::BTreeMap<String, FileEntry>> {
+    serde_json::from_slice(&std::fs::read(dir.join("files.json")).ok()?).ok()
+}
+
 /// Check the install locally without rehashing the weights on every launch.
 fn installed_files(dir: &Path) -> Option<std::collections::BTreeMap<String, FileEntry>> {
-    let listed: std::collections::BTreeMap<String, FileEntry> =
-        serde_json::from_slice(&std::fs::read(dir.join("files.json")).ok()?).ok()?;
+    let listed = listed_files(dir)?;
     listed.iter().all(|(name, entry)| {
         std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == entry.size)
     }).then_some(listed)
 }
 
-/// Fetches every file in `files` from `source` into a hidden staging folder, checks its size
-/// and SHA-256, checks the manifest, then renames the folder into place under its run name.
+/// Explicit pulls and launch updates may replace a bundle with the same run name.
 async fn install(
     source: &Source,
     files: &std::collections::BTreeMap<String, FileEntry>,
     models: &Path,
 ) -> Result<PathBuf> {
+    let (staging, manifest) = stage(source, files, models).await?;
+    let dest = models.join(&manifest.run);
+    if dest.exists() {
+        if !dest.join("reflex.json").is_file() {
+            bail!(
+                "{} exists and is not a Reflex bundle: not replaced. Move it away and pull again.",
+                dest.display()
+            );
+        }
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::rename(staging.path(), &dest)?;
+    println!(
+        "  {} {} installed in {}",
+        style("✓").green(),
+        model_name(&manifest),
+        style(dest.display()).dim()
+    );
+    Ok(dest)
+}
+
+/// Verify the entire bundle in a hidden folder before touching any existing installation.
+async fn stage(
+    source: &Source,
+    files: &std::collections::BTreeMap<String, FileEntry>,
+    models: &Path,
+) -> Result<(tempfile::TempDir, reflex::Manifest)> {
     let listing = serde_json::to_vec_pretty(files)?;
     std::fs::create_dir_all(models)?;
     remove_stale_staging(models);
@@ -747,25 +776,9 @@ async fn install(
     if dest.parent() != Some(models) {
         bail!("The bundle's run name {:?} is not a folder name: not installed", manifest.run);
     }
-    if dest.exists() {
-        if !dest.join("reflex.json").is_file() {
-            bail!(
-                "{} exists and is not a Reflex bundle: not replaced. Move it away and pull again.",
-                dest.display()
-            );
-        }
-        std::fs::remove_dir_all(&dest)?;
-    }
     // Written last: a folder with files.json is a complete bundle.
     std::fs::write(staging.path().join("files.json"), &listing)?;
-    std::fs::rename(staging.keep(), &dest)?;
-    println!(
-        "  {} {} installed in {}",
-        style("✓").green(),
-        model_name(&manifest),
-        style(dest.display()).dim()
-    );
-    Ok(dest)
+    Ok((staging, manifest))
 }
 
 /// One line for the whole bundle, redrawn in place on a terminal (at most 20 times a second)
