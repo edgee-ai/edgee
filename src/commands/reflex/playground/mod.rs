@@ -5,7 +5,7 @@ mod ui;
 
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,11 +23,12 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use crate::reflex::{self, Answer, Ask, Bundle, Label, Reads, SessionDevice};
+use super::{installed_files, pull, Pulled, DEFAULT_SOURCE};
+use crate::reflex::{self, Answer, Ask, Bundle, Label, Manifest, Reads, SessionDevice};
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Options {
-    /// Use a specific Reflex Code bundle folder instead of the installed default
+    /// Use this bundle folder instead of selecting or downloading a model
     #[arg(long)]
     model: Option<PathBuf>,
     /// Listen on this local port (default: choose a free port)
@@ -105,30 +106,68 @@ struct Playground {
     inference: Arc<Semaphore>,
 }
 
+fn compatible(manifest: &Manifest) -> bool {
+    let has = |name: &str, reads| {
+        manifest
+            .questions
+            .iter()
+            .any(|q| q.name == name && q.reads == reads)
+    };
+    manifest.capability.question == "capability"
+        && manifest.capability.tiers == ["low", "medium", "high", "max"]
+        && has("capability", Reads::Message)
+        && has("task_type", Reads::Message)
+        && has("reaction_context", Reads::Exchange)
+}
+
+async fn model_dir(explicit: Option<PathBuf>, models: &Path, source: &str) -> Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    let installed = reflex::installed_in(models)?
+        .into_iter()
+        .filter(|(dir, _)| {
+            Manifest::read(dir).is_ok_and(|m| compatible(&m))
+                && installed_files(dir).is_some_and(|files| {
+                    [
+                        "model.safetensors",
+                        "head.safetensors",
+                        "tokenizer.json",
+                        "config.json",
+                    ]
+                    .iter()
+                    .all(|name| files.contains_key(*name))
+                })
+        })
+        .max_by_key(|(_, modified)| *modified);
+    if let Some((dir, _)) = installed {
+        return Ok(dir);
+    }
+
+    eprintln!("  No compatible model found. Downloading Reflex Code from Hugging Face (~1.21 GB)…");
+    match pull(source, models, false).await.context(
+        "Could not install Reflex Code. Check your connection and free disk space, then retry `edgee reflex playground`.",
+    )? {
+        Pulled::Installed(dir) | Pulled::AlreadyThere(dir) => Ok(dir),
+    }
+}
+
 impl Playground {
-    async fn load(dir: PathBuf, authority: String) -> Result<Self> {
+    async fn load(model: Option<PathBuf>, authority: String) -> Result<Self> {
         let (device, dtype) = SessionDevice::from_env()?.resolve()?.context(
             "Reflex is disabled. Unset EDGEE_REFLEX_DEVICE or set it to cpu to run the playground.",
         )?;
         let hardware = if device.is_cpu() { "CPU" } else { "GPU" };
-        let manifest = reflex::Manifest::read(&dir).with_context(|| {
+        let explicit = model.or_else(|| std::env::var_os("EDGEE_REFLEX_MODEL").map(PathBuf::from));
+        let dir = model_dir(explicit, &reflex::models_dir(), DEFAULT_SOURCE).await?;
+        let manifest = Manifest::read(&dir).with_context(|| {
             format!(
                 "Cannot open the model in {}. Use --model with a Reflex bundle folder or run `edgee reflex pull`.",
                 dir.display()
             )
         })?;
-        let has = |name: &str, reads| {
-            manifest
-                .questions
-                .iter()
-                .any(|q| q.name == name && q.reads == reads)
-        };
         ensure!(
-            manifest.capability.question == "capability"
-                && manifest.capability.tiers == ["low", "medium", "high", "max"]
-                && has("capability", Reads::Message)
-                && has("task_type", Reads::Message)
-                && has("reaction_context", Reads::Exchange),
+            compatible(&manifest),
             "This bundle lacks the signals the playground needs. Install Reflex Code with `edgee reflex pull hf://edgee/reflex-code`."
         );
         eprintln!(
@@ -314,10 +353,6 @@ fn error(status: StatusCode, message: &str) -> Reply {
 }
 
 pub(super) async fn run(options: Options) -> Result<()> {
-    let dir = match options.model {
-        Some(dir) => dir,
-        None => reflex::default_bundle()?,
-    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))
         .await
         .with_context(|| {
@@ -328,7 +363,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
         })?;
     let authority = listener.local_addr()?.to_string();
     let url = format!("http://{authority}/");
-    let app = Arc::new(Playground::load(dir, authority).await?);
+    let app = Arc::new(Playground::load(options.model, authority).await?);
     println!(
         "  Reflex Code playground  {}",
         style(&url).cyan().underlined()
@@ -366,6 +401,78 @@ mod tests {
 
     use super::*;
     use crate::commands::reflex::{Action, Options as ReflexOptions};
+
+    fn test_bundle(dir: &Path, run: &str, task: &str) {
+        let manifest = json!({
+            "format": reflex::FORMAT, "run": run, "base_model": "b", "readout_token": "<e>",
+            "prefix": "", "question_template": "", "answer_template": "", "max_state_chars": 10,
+            "head": {"hidden": 1, "width": 1, "layers": 1, "heads": 1, "feedforward": 1},
+            "questions": [
+                {"name":"capability","instructions":"","values":["0","1"],"candidates":["a","b"]},
+                {"name":task,"instructions":"","values":["x","y"],"candidates":["a","b"]},
+                {"name":"reaction_context","reads":"exchange","instructions":"","values":["x","y"],"candidates":["a","b"]}
+            ],
+            "exchange": {"previous_label": "", "reply_label": "", "new_label": "", "none": "",
+                         "separator": "", "cut": "", "previous_chars": 1, "reply_chars": 1},
+            "capability": {"question":"capability","tiers":["low","medium","high","max"],"thresholds":[0.2,0.5,0.8]}
+        });
+        crate::commands::reflex::tests::bundle(
+            dir,
+            &[
+                ("reflex.json", &manifest.to_string()),
+                ("config.json", "{}"),
+                ("tokenizer.json", "{}"),
+                ("model.safetensors", "weights"),
+                ("head.safetensors", "head"),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn first_launch_installs_once_and_reuses_the_model_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let models = root.path().join("models");
+        let source = tempfile::tempdir().unwrap();
+        test_bundle(source.path(), "code", "task_type");
+        let dir = model_dir(None, &models, source.path().to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dir, models.join("code"));
+        source.close().unwrap();
+        let other = models.join("other");
+        std::fs::create_dir(&other).unwrap();
+        test_bundle(&other, "other", "unrelated");
+        assert_eq!(model_dir(None, &models, "missing").await.unwrap(), dir);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_install_is_repaired_before_loading() {
+        let models = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        test_bundle(source.path(), "code", "task_type");
+        let path = source.path().to_str().unwrap();
+        let dir = model_dir(None, models.path(), path).await.unwrap();
+        std::fs::write(dir.join("model.safetensors"), "w").unwrap();
+        let repaired = model_dir(None, models.path(), path).await.unwrap();
+        assert_eq!(
+            std::fs::read(repaired.join("model.safetensors")).unwrap(),
+            b"weights"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_model_never_triggers_an_install() {
+        let root = tempfile::tempdir().unwrap();
+        let explicit = root.path().join("missing");
+        let models = root.path().join("models");
+        assert_eq!(
+            model_dir(Some(explicit.clone()), &models, "missing")
+                .await
+                .unwrap(),
+            explicit
+        );
+        assert!(!models.exists());
+    }
 
     #[test]
     fn playground_defaults_to_a_free_port_and_accepts_explicit_options() {
