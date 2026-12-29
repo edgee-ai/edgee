@@ -1,0 +1,7 @@
+{
+  "name": "reflex",
+  "version": "0.1.0",
+  "description": "Reflex Code picks the Claude model and effort for each turn, on this machine: /reflex.",
+  "author": { "name": "Edgee" },
+  "types": "./types/index.d.ts"
+}
