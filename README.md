@@ -66,16 +66,18 @@ it downloads [Reflex Code](https://huggingface.co/edgee/reflex-code) from Huggin
 reuse the local weights. To choose a specific bundle, use `--model /path/to/bundle`
 or set `EDGEE_REFLEX_MODEL`. An explicit path skips automatic installation.
 
-Compare two replies to the same attempted fix. Turn off **Escalate on corrections**
-to see how the route changes while the predictions stay fixed. Choose **Try your own**
-to classify a message with optional conversation context. The CLI runs inference on
-your machine. No account, Python installation or gateway is required.
+On the welcome screen, choose **Detect when an agent fails to fix a bug**.
+Under **Policy**, turn off **Escalate on corrections** and apply the policy to
+compare model recommendations while the predictions stay fixed. Reflex Code
+classifies messages on your machine. The playground simulates routing and agent
+replies. It sends no requests to model providers. Choose **New** to try your own
+messages. No account, Python installation or gateway is required.
 
-At startup, the CLI checks the [Space repository](https://huggingface.co/spaces/edgee/reflex-code/tree/main)
-for the latest interface on `main`. It downloads only changed assets and verifies them
-before switching versions. The first launch needs internet access. If the Space is
-unreachable later, the CLI uses the last complete cached interface. Your browser
-loads the UI from the CLI and sends messages to the local classifier.
+The CLI pins a specific revision of the [Space interface](https://huggingface.co/spaces/edgee/reflex-code)
+and verifies each file against SHA-256 hashes included in the CLI. The first launch
+requires internet access. Later launches work offline with a complete verified cache.
+The CLI downloads only missing or damaged files. Your browser loads the interface
+from the CLI and sends messages to the local classifier.
 
 The playground listens on `127.0.0.1` on a free port and stops with Ctrl+C.
 Use `--no-open` to print the URL without opening a browser or `--port 7860` to choose a port.

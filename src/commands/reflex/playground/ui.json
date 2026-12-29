@@ -1,0 +1,95 @@
+{
+  "revision": "885cd5c4b2b5e4e10a14f77894f2245415c7d788",
+  "files": [
+    {
+      "name": "index.html",
+      "blob": "a1d1b67fd667bf41ba41686b09b07682162cf1e4",
+      "size": 19982,
+      "sha256": "0df72fb8642900162ca47aa77d27f54c452f1bf194da6e07176e9b3e63fe9430"
+    },
+    {
+      "name": "static/Sentient-Variable.woff2",
+      "blob": "30c4a187d1112c1e45dcfcf90201e766f1f41830",
+      "size": 50628,
+      "sha256": "e0c1b99d18c29a3e3b68fbfdbea85419ae1788cd0f5f6aca3398d1a70de968d9"
+    },
+    {
+      "name": "static/Sentient-VariableItalic.woff2",
+      "blob": "abb3eda28113b2ec15a11c9fddd33cb9f8015265",
+      "size": 52092,
+      "sha256": "7749f91f1d9047747d1957283cb847c3d5ee442a8a05ca2ae77e331ab735dda5"
+    },
+    {
+      "name": "static/Supreme-Variable.woff2",
+      "blob": "fcfc3729febd4dcf61b6f2e0deb9003acec592d3",
+      "size": 30712,
+      "sha256": "cc6fdb521873b0349da24fb8e00fdf3d15701c3c953b5f862643fe2fa1c498bb"
+    },
+    {
+      "name": "static/edgee.svg",
+      "blob": "0351ffd10f26c3758123f7d4b9ddc0e3a3f700a5",
+      "size": 4351,
+      "sha256": "c95d5ceb96006c0731ce2b07786cee7aafe0188eb17415cc03cb4fcf4ad832be"
+    },
+    {
+      "name": "static/examples.json",
+      "blob": "7520a35a2ae0bf2a953d15898316452687b39fcf",
+      "size": 846,
+      "sha256": "ea350a17f36ded383297340ce2fa0deb40b674eca296b0292a8e51c80db9b36d"
+    },
+    {
+      "name": "static/icon-reflex-italic-light.svg",
+      "blob": "47b237cdf63f4f274a7501e6ccdfe7969463670c",
+      "size": 448,
+      "sha256": "d136d12f3571c0380794b3a415c3f59ddde860cd4ddc55cab1b6d5c020abf4cb"
+    },
+    {
+      "name": "static/murmuration.jpg",
+      "blob": "44e89f9fb4b0aac79a34a01887f2aafd5560f993",
+      "size": 233950,
+      "sha256": "5fe65147ed14701820c6d41b47d20eff37beaf563750deaa5a2ff5b99fa41398"
+    },
+    {
+      "name": "static/playground.css",
+      "blob": "3b59f5ae91b46f70ba4f5b68c57ffb55291aa061",
+      "size": 34006,
+      "sha256": "0579b1a912a9050062e03f3d6fa3868bfcb792c6f9d1cadf5b4d82dd26897e5d"
+    },
+    {
+      "name": "static/playground.js",
+      "blob": "2542a0dd4f969b8b402d11c0136c0bcff8f4a364",
+      "size": 34166,
+      "sha256": "f323b146bb71ce61fd6670e8129a7e08456b39963459ee3883fc92f63018e792"
+    },
+    {
+      "name": "static/policy-editor.js",
+      "blob": "afb1cfbf6be5673a5399e3105dc954a652d5f5d0",
+      "size": 10421,
+      "sha256": "05291ec95d588811fbd3edc1cc4043454aac3337244eb84a1959c405a5a49e3a"
+    },
+    {
+      "name": "static/policy.js",
+      "blob": "34f0b9c6e3762fb8c72324b9019f59b439aa6095",
+      "size": 12693,
+      "sha256": "d66c509b9c796e9d61c1008f68395bdf61d6ae8a6bea6f7710a3c1dfda0539d3"
+    },
+    {
+      "name": "static/reflex-code.svg",
+      "blob": "ce9bd49888a8234ac0db91c0d3e2a444724ab790",
+      "size": 8845,
+      "sha256": "75c8bebef0ce153b393553cc2efe8084ce75cfbdaaacb3d7e814e3fe992321e2"
+    },
+    {
+      "name": "static/reflex-italic-light.svg",
+      "blob": "b9162882273d5a977795e7a64fbe15764a6c18e7",
+      "size": 1825,
+      "sha256": "111171ac224d9323d86829dfe2a855573ee687dfd35b8edc4fcdf5e953ab633b"
+    },
+    {
+      "name": "static/simulation.js",
+      "blob": "0be8d1ef55391ca161582384111250c5faf3fad8",
+      "size": 1312,
+      "sha256": "ad9c8384c36765f4cb3e63ce8973054155cfa77d215a46f27388a082f9982a22"
+    }
+  ]
+}

@@ -4,6 +4,7 @@
 mod ui;
 
 use std::convert::Infallible;
+use std::fs;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,10 +21,11 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use super::{installed_files, pull, Pulled, DEFAULT_SOURCE};
+use super::{installed_files, listed_files, look, stage, Remote, DEFAULT_SOURCE};
 use crate::reflex::{self, Answer, Ask, Bundle, Label, Manifest, Reads, SessionDevice};
 
 #[derive(Debug, clap::Args)]
@@ -107,17 +109,37 @@ struct Playground {
 }
 
 fn compatible(manifest: &Manifest) -> bool {
-    let has = |name: &str, reads| {
+    let question = |name: &str, reads| {
         manifest
             .questions
             .iter()
-            .any(|q| q.name == name && q.reads == reads)
+            .find(|q| q.name == name && q.reads == reads)
     };
     manifest.capability.question == "capability"
         && manifest.capability.tiers == ["low", "medium", "high", "max"]
-        && has("capability", Reads::Message)
-        && has("task_type", Reads::Message)
-        && has("reaction_context", Reads::Exchange)
+        && question("capability", Reads::Message).is_some()
+        && question("task_type", Reads::Message).is_some()
+        && question("reaction_context", Reads::Exchange)
+            .is_some_and(|q| q.values.iter().any(|value| value == "correction"))
+}
+
+// A run name alone doesn't identify the default model. A custom manifest may
+// even have been edited in place without updating files.json.
+fn check_destination(dir: &Path, remote: &Remote) -> Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let manifest = dir.join("reflex.json");
+    ensure!(
+        !dir.is_symlink()
+            && listed_files(dir).as_ref() == Some(&remote.files)
+            && (!manifest.try_exists()? || remote.files.get("reflex.json").is_some_and(|entry| {
+                fs::read(&manifest).is_ok_and(|bytes| format!("{:x}", Sha256::digest(bytes)) == entry.sha256)
+            })),
+        "Move {} aside or use --model with a compatible bundle. The playground cannot safely replace this folder.",
+        dir.display()
+    );
+    Ok(())
 }
 
 async fn model_dir(explicit: Option<PathBuf>, models: &Path, source: &str) -> Result<PathBuf> {
@@ -144,12 +166,33 @@ async fn model_dir(explicit: Option<PathBuf>, models: &Path, source: &str) -> Re
         return Ok(dir);
     }
 
+    let remote = look(source).await.context(
+        "Could not check the default model. Connect to Hugging Face or use --model with a local bundle.",
+    )?;
+    let dir = models.join(&remote.manifest.run);
+    check_destination(&dir, &remote)?;
     eprintln!("  No compatible model found. Downloading Reflex Code from Hugging Face (~1.21 GB)…");
-    match pull(source, models, false).await.context(
+    let (staging, manifest) = stage(&remote.source, &remote.files, models).await.context(
         "Could not install Reflex Code. Check your connection and free disk space, then retry `edgee reflex playground`.",
-    )? {
-        Pulled::Installed(dir) | Pulled::AlreadyThere(dir) => Ok(dir),
+    )?;
+    ensure!(
+        manifest.run == remote.manifest.run && compatible(&manifest),
+        "The downloaded model is incompatible. Use --model with a compatible Reflex Code bundle."
+    );
+    if dir.try_exists()? {
+        // Check again after the download. Repair only missing or truncated files,
+        // leaving unrelated files and the existing directory intact.
+        check_destination(&dir, &remote)?;
+        for (name, entry) in &remote.files {
+            let target = dir.join(name);
+            if !target.try_exists()? || target.metadata()?.len() != entry.size {
+                fs::rename(staging.path().join(name), target)?;
+            }
+        }
+    } else {
+        fs::rename(staging.path(), &dir)?;
     }
+    Ok(dir)
 }
 
 impl Playground {
@@ -319,12 +362,19 @@ impl Playground {
 
 fn same_origin<B>(request: &Request<B>, authority: &str) -> bool {
     let headers = request.headers();
+    let matches =
+        |value: &str| value == authority || (authority == "127.0.0.1:80" && value == "127.0.0.1");
     headers
         .get(header::HOST)
-        .is_some_and(|host| host == authority)
-        && headers
-            .get(header::ORIGIN)
-            .is_none_or(|origin| origin == format!("http://{authority}").as_str())
+        .and_then(|host| host.to_str().ok())
+        .is_some_and(matches)
+        && headers.get(header::ORIGIN).is_none_or(|origin| {
+            origin
+                .to_str()
+                .ok()
+                .and_then(|s| s.strip_prefix("http://"))
+                .is_some_and(matches)
+        })
 }
 
 type Reply = Response<Full<Bytes>>;
@@ -402,7 +452,7 @@ mod tests {
     use super::*;
     use crate::commands::reflex::{Action, Options as ReflexOptions};
 
-    fn test_bundle(dir: &Path, run: &str, task: &str) {
+    fn test_bundle(dir: &Path, run: &str, task: &str, reaction: &str) {
         let manifest = json!({
             "format": reflex::FORMAT, "run": run, "base_model": "b", "readout_token": "<e>",
             "prefix": "", "question_template": "", "answer_template": "", "max_state_chars": 10,
@@ -410,7 +460,7 @@ mod tests {
             "questions": [
                 {"name":"capability","instructions":"","values":["0","1"],"candidates":["a","b"]},
                 {"name":task,"instructions":"","values":["x","y"],"candidates":["a","b"]},
-                {"name":"reaction_context","reads":"exchange","instructions":"","values":["x","y"],"candidates":["a","b"]}
+                {"name":"reaction_context","reads":"exchange","instructions":"","values":["x",reaction],"candidates":["a","b"]}
             ],
             "exchange": {"previous_label": "", "reply_label": "", "new_label": "", "none": "",
                          "separator": "", "cut": "", "previous_chars": 1, "reply_chars": 1},
@@ -433,7 +483,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let models = root.path().join("models");
         let source = tempfile::tempdir().unwrap();
-        test_bundle(source.path(), "code", "task_type");
+        test_bundle(source.path(), "code", "task_type", "correction");
         let dir = model_dir(None, &models, source.path().to_str().unwrap())
             .await
             .unwrap();
@@ -441,19 +491,60 @@ mod tests {
         source.close().unwrap();
         let other = models.join("other");
         std::fs::create_dir(&other).unwrap();
-        test_bundle(&other, "other", "unrelated");
+        test_bundle(&other, "other", "unrelated", "correction");
         assert_eq!(model_dir(None, &models, "missing").await.unwrap(), dir);
+    }
+
+    #[tokio::test]
+    async fn skips_models_without_a_correction_label() {
+        let models = tempfile::tempdir().unwrap();
+        let other = models.path().join("other");
+        fs::create_dir(&other).unwrap();
+        test_bundle(&other, "other", "task_type", "y");
+        let source = tempfile::tempdir().unwrap();
+        test_bundle(source.path(), "code", "task_type", "correction");
+        let selected = model_dir(None, models.path(), source.path().to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(selected, models.path().join("code"));
+    }
+
+    #[tokio::test]
+    async fn automatic_install_preserves_a_custom_bundle_with_the_same_run_name() {
+        let models = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        test_bundle(source.path(), "code", "task_type", "correction");
+        let dir = models.path().join("code");
+        fs::create_dir(&dir).unwrap();
+        test_bundle(&dir, "code", "unrelated", "correction");
+        fs::write(dir.join("notes"), "keep").unwrap();
+        let manifest = fs::read(dir.join("reflex.json")).unwrap();
+        let path = source.path().to_str().unwrap();
+        for stale_listing in [false, true] {
+            if stale_listing {
+                fs::copy(source.path().join("files.json"), dir.join("files.json")).unwrap();
+            }
+            let err = model_dir(None, models.path(), path).await.unwrap_err();
+            assert!(err.to_string().contains("--model"));
+            assert_eq!(fs::read(dir.join("reflex.json")).unwrap(), manifest);
+            assert_eq!(fs::read(dir.join("notes")).unwrap(), b"keep");
+        }
     }
 
     #[tokio::test]
     async fn a_truncated_install_is_repaired_before_loading() {
         let models = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
-        test_bundle(source.path(), "code", "task_type");
+        test_bundle(source.path(), "code", "task_type", "correction");
         let path = source.path().to_str().unwrap();
         let dir = model_dir(None, models.path(), path).await.unwrap();
-        std::fs::write(dir.join("model.safetensors"), "w").unwrap();
+        fs::write(dir.join("model.safetensors"), "w").unwrap();
+        fs::write(dir.join("notes"), "keep").unwrap();
+        fs::remove_file(dir.join("tokenizer.json")).unwrap();
         let repaired = model_dir(None, models.path(), path).await.unwrap();
+        assert_eq!(repaired, dir);
+        assert_eq!(fs::read(dir.join("notes")).unwrap(), b"keep");
+        assert_eq!(fs::read(dir.join("tokenizer.json")).unwrap(), b"{}");
         assert_eq!(
             std::fs::read(repaired.join("model.safetensors")).unwrap(),
             b"weights"
@@ -538,8 +629,7 @@ mod tests {
 
     #[test]
     fn only_the_local_browser_origin_can_drive_the_playground() {
-        let address = "127.0.0.1:8123";
-        let allowed = |host: &str, origin: &str| {
+        let allowed = |address: &str, host: &str, origin: &str| {
             let req = Request::post("/classify")
                 .header("Host", host)
                 .header("Origin", origin)
@@ -547,9 +637,19 @@ mod tests {
                 .unwrap();
             same_origin(&req, address)
         };
-        assert!(allowed(address, "http://127.0.0.1:8123"));
-        assert!(!allowed(address, "http://127.0.0.1:8124"));
-        assert!(!allowed(address, "https://example.com"));
-        assert!(!allowed("example.com", "http://example.com"));
+        let address = "127.0.0.1:8123";
+        assert!(allowed(address, address, "http://127.0.0.1:8123"));
+        assert!(!allowed(address, address, "http://127.0.0.1:8124"));
+        assert!(!allowed(address, address, "https://example.com"));
+        assert!(!allowed(address, "example.com", "http://example.com"));
+        assert!(!allowed(address, "127.0.0.1", "http://127.0.0.1"));
+
+        let default = "127.0.0.1:80";
+        assert!(allowed(default, "127.0.0.1", "http://127.0.0.1"));
+        assert!(allowed(default, default, "http://127.0.0.1"));
+        assert!(allowed(default, default, "http://127.0.0.1:80"));
+        assert!(!allowed(default, "127.0.0.1", "https://127.0.0.1"));
+        assert!(!allowed(default, "127.0.0.1:8123", "http://127.0.0.1"));
+        assert!(!allowed(default, "127.0.0.1", "http://127.0.0.1:8123"));
     }
 }
