@@ -6,8 +6,8 @@
 //! model-specific comes from the bundle. One forward pass answers every question about a
 //! message: its difficulty (capability tier) and its kind of work.
 //!
-//! Bundles live under `<data dir>/models/reflex/<run>/` and are never downloaded unless asked:
-//! `edgee reflex pull` installs the release Edgee publishes for this machine.
+//! Bundles live under `<data dir>/models/reflex/<run>/`. Install one with `edgee reflex pull`
+//! or let `edgee reflex playground` install Reflex Code when no compatible bundle is available.
 
 #[cfg(unix)]
 pub mod daemon;

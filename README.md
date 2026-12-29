@@ -54,13 +54,17 @@ less expensive one for a simple edit.
 
 ### Try Reflex Code locally
 
-On macOS or Linux, install the [open-weight model](https://huggingface.co/edgee/reflex-code)
-once (about 1.21 GB), then open the playground.
+On macOS or Linux, run one command to open the playground in your browser.
 
 ```sh
-edgee reflex pull hf://edgee/reflex-code
 edgee reflex playground
 ```
+
+The CLI reuses the most recently installed compatible model. If none is available,
+it downloads [Reflex Code](https://huggingface.co/edgee/reflex-code) from Hugging Face
+(about 1.21 GB), verifies the files and starts the playground. Subsequent launches
+reuse the local weights. To choose a specific bundle, use `--model /path/to/bundle`
+or set `EDGEE_REFLEX_MODEL`. An explicit path skips automatic installation.
 
 Compare two replies to the same attempted fix. Turn off **Escalate on corrections**
 to see how the route changes while the predictions stay fixed. Choose **Try your own**
@@ -74,8 +78,7 @@ unreachable later, the CLI uses the last complete cached interface. Your browser
 loads the UI from the CLI and sends messages to the local classifier.
 
 The playground listens on `127.0.0.1` on a free port and stops with Ctrl+C.
-Use `--no-open` to print the URL without opening a browser, `--port 7860` to choose
-a port or `--model /path/to/bundle` to override the installed model.
+Use `--no-open` to print the URL without opening a browser or `--port 7860` to choose a port.
 
 ## Edgee Gateway
 

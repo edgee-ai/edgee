@@ -6,14 +6,13 @@
 //!   logged out or on an older API). `pull <bundle>` installs a bundle from a folder, an http(s)
 //!   URL or a Hugging Face repo (`hf://owner/repo[@revision]`). Either way, the bundle's
 //!   `reflex.json` is read first, so one this edgee cannot read is refused before its download,
-//!   and every file is checked against the bundle's `files.json`. Nothing is ever downloaded
-//!   unless asked.
+//!   and every file is checked against the bundle's `files.json`.
 //! - `status` lists the installed models, which one sessions use, where it runs, and whether
 //!   Edgee names another. `rm <run>` removes one.
 //! - `check` tests the installed model on this machine: the bundle's reference messages,
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
-//! - `playground` opens a local browser UI for the installed model.
+//! - `playground` installs Reflex Code if needed and opens a local browser UI.
 //! - `stop` stops Reflex's daemon.
 //!
 //! `edgee launch claude`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
@@ -74,7 +73,7 @@ enum Action {
         #[arg(long)]
         model: Option<PathBuf>,
     },
-    /// Open the Reflex Code playground in your browser using the model on this machine
+    /// Open the local Reflex Code playground, downloading the model if needed (~1.21 GB)
     Playground(playground::Options),
     /// Stop Reflex's daemon, which serves the model to your Claude Code sessions (the next
     /// session starts it again)
@@ -692,14 +691,17 @@ pub async fn install_for_launch(sources: Option<&crate::api::ReflexSources>) -> 
 /// The installed bundle with exactly these files (the same names, sizes and SHA-256 in its
 /// files.json) and each of them there at its size: a pull of it would download it for nothing.
 fn installed_copy(files: &std::collections::BTreeMap<String, FileEntry>, models: &Path) -> Option<PathBuf> {
-    reflex::installed_in(models).ok()?.into_iter().map(|(dir, _)| dir).find(|dir| {
-        let listed: Option<std::collections::BTreeMap<String, FileEntry>> =
-            std::fs::read_to_string(dir.join("files.json")).ok().and_then(|text| serde_json::from_str(&text).ok());
-        listed.as_ref() == Some(files)
-            && files
-                .iter()
-                .all(|(name, entry)| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() == entry.size))
-    })
+    reflex::installed_in(models).ok()?.into_iter().map(|(dir, _)| dir)
+        .find(|dir| installed_files(dir).as_ref() == Some(files))
+}
+
+/// Check the install locally without rehashing the weights on every launch.
+fn installed_files(dir: &Path) -> Option<std::collections::BTreeMap<String, FileEntry>> {
+    let listed: std::collections::BTreeMap<String, FileEntry> =
+        serde_json::from_slice(&std::fs::read(dir.join("files.json")).ok()?).ok()?;
+    listed.iter().all(|(name, entry)| {
+        std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == entry.size)
+    }).then_some(listed)
 }
 
 /// Fetches every file in `files` from `source` into a hidden staging folder, checks its size
@@ -1123,7 +1125,7 @@ mod tests {
     use super::*;
 
     /// A tiny fake bundle: files.json lists every file with its size and SHA-256.
-    fn bundle(dir: &Path, files: &[(&str, &str)]) {
+    pub(super) fn bundle(dir: &Path, files: &[(&str, &str)]) {
         let mut listing = serde_json::Map::new();
         for (name, content) in files {
             std::fs::write(dir.join(name), content).unwrap();
