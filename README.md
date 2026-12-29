@@ -32,7 +32,8 @@ interprets developer feedback. Reflex Code is in **research preview**.
 The **`edgee` CLI** launches the coding agents you already use and connects them to Reflex Code. Then, requests are sent to [Edgee Gateway](https://www.edgee.ai/gateway) so it can interpret Reflex instructions.
 
 Keep your tools and provider plans, apply your team’s routing rules, and see what each session costs.
-You can start using the CLI and Gateway today. Request access separately to try Reflex Code.
+You can start using the CLI and Gateway today. To try Reflex Code on its own, with no account and no Gateway,
+run [`edgee reflex claude`](#reflex-code-with-claude-code-on-your-machine).
 
 [Install](#install) · [Quickstart](#quickstart) · [Supported agents](#supported-agents) · [Request Reflex Code access](https://www.edgee.ai/contact?topic=reflex)
 
@@ -404,6 +405,46 @@ successfully set for that conversation.
 
 ---
 
+## Reflex Code with Claude Code, on your machine
+
+```bash
+edgee reflex claude
+```
+
+Reflex Code reads each message you send and picks the Claude model and effort for that turn. You need
+Claude Code 2.1.287 or newer on macOS or Linux, signed in as usual. You don't need an Edgee account.
+
+- **Local.** Reflex Code runs on your machine. Claude Code sends its requests straight to Anthropic, on
+  your own plan or key. This command makes no call to Edgee.
+- **First run.** It asks before downloading the model from Hugging Face (1.2 GB).
+
+| Complexity | Model | Effort |
+| --- | --- | --- |
+| low | Sonnet | low |
+| medium | Sonnet | high |
+| high | Opus | high |
+| max | Opus | max |
+
+Moving up to Opus is immediate. Moving down to Sonnet waits when the conversation is long: each model has its own
+prompt cache, so Sonnet would have to read everything again. Meanwhile Opus answers at the lower effort.
+When Reflex Code isn't sure, your model stays. Subagents keep theirs.
+
+A line above the prompt shows each decision. In the session:
+
+| Command | What it does |
+| --- | --- |
+| `/reflex` | Turns per model and model switches |
+| `/reflex why` | Explains the last decision |
+| `/reflex savings` | Estimates what the picks saved or cost, and shows which model answered each turn |
+| `/reflex suggest` | Shows the pick, changes nothing |
+| `/reflex off`, `/reflex on` | Stops or resumes. Picking a model with `/model` also pauses it |
+
+Arguments go to Claude Code: `edgee reflex claude --resume`. The rules are in
+[`mods/reflex`](mods/reflex/README.md). For team rules, other providers and usage reporting, use
+[Edgee Gateway](#edgee-gateway).
+
+---
+
 ## Claude Code mod
 
 `edgee launch claude` loads Edgee's bundled mod on Claude Code 2.1.287 or newer
@@ -529,12 +570,14 @@ This repo is a single Rust binary crate (`edgee-cli`, binary name `edgee`).
 | `src/commands/auth/` | `login`, `status`, `list`, `switch` |
 | `src/commands/settings/` | Per-key agent settings |
 | `mods/edgee/` | Claude Code model selector and request pane |
+| `mods/reflex/` | Claude Code mod behind `edgee reflex claude`: picks each turn's model and effort locally |
 | `src/commands/alias/` | Shell aliases, PATH shims, desktop app wrappers |
 | `src/commands/relay/` | Local MITM relay powering the app launch targets |
 
 The Apache 2.0 license covers the CLI in this repository. Edgee Gateway is a separate proprietary
 service available in Edgee’s cloud or as a licensed [on-premise deployment](https://www.edgee.ai/on-premise).
-Access to the Reflex Code research preview requires a [separate request](https://www.edgee.ai/contact?topic=reflex).
+Reflex Code is a research preview. Its weights are published on
+[Hugging Face](https://huggingface.co/edgee/reflex-code), and this license does not cover them.
 
 ---
 

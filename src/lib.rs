@@ -56,9 +56,19 @@ pub async fn run() -> Result<()> {
 
     // Nudge about newer releases, except when the user is already updating.
     #[cfg(feature = "self-update")]
-    if !matches!(opts.command, commands::Command::Update(_)) {
+    if !matches!(opts.command, commands::Command::Update(_)) && !stays_local(&opts.command) {
         version_check::maybe_notify().await;
     }
 
     commands::run(opts.command).await
+}
+
+/// Whether `command` promises to call nothing of Edgee's (`edgee reflex claude`).
+#[cfg(feature = "self-update")]
+fn stays_local(command: &commands::Command) -> bool {
+    match command {
+        #[cfg(all(feature = "reflex", unix))]
+        commands::Command::Reflex(opts) => opts.stays_local(),
+        _ => false,
+    }
 }

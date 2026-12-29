@@ -31,15 +31,15 @@ while it works and help decide when to intervene.
 
 - **Research preview.** Reflex Code runs locally, classifies a developer’s request by task type
   and complexity, and interprets feedback in context. It can pass labels and a confidence score
-  to a decision system such as Edgee Gateway. Local classification does not determine where
-  the coding agent sends its model requests.
+  to a decision system such as Edgee Gateway. With `edgee launch`, local classification does not
+  determine where the coding agent sends its model requests. With `edgee reflex claude`, the
+  bundled mod uses it to pick the Claude model and effort of each turn, without the Gateway.
 - **Research goals.** We’re evaluating when to recommend a model switch or a change of plan.
   The Learning Center is in development for teams that want to fine-tune Reflex Code with
   feedback from their own workflows. Label examples of these capabilities as simulations.
-- **Access.** The CLI and Gateway work independently of the preview. Installing the CLI,
-  launching an agent or enabling a routing strategy does not grant access to Reflex Code.
-  Link to the [preview](https://www.edgee.ai/reflex-code) or the
-  [access request](https://www.edgee.ai/contact?topic=reflex) when relevant.
+- **Access.** The weights are public on [Hugging Face](https://huggingface.co/edgee/reflex-code):
+  `edgee reflex claude` runs them with no account. The CLI and Gateway work independently of the
+  preview. Link to the [preview](https://www.edgee.ai/reflex-code) when relevant.
 
 ### Edgee Gateway
 
@@ -108,6 +108,11 @@ Entry point: `src/main.rs`. Subcommands declared in `src/commands/mod.rs`:
 - `edgee alias` — installs CLI PATH shims/shell aliases and desktop app wrappers (`cursor`,
   `copilot-vscode`, `intellij`, `phpstorm`, `android-studio`, `copilot-desktop`, `copilot-xcode`, `claude-desktop`, `codex-desktop`)
   when the host app is installed.
+- `edgee reflex {claude|pull|status|check|rm|stop}`: Reflex Code on this machine. `claude` starts
+  Claude Code with `mods/reflex`, which picks each turn's model and effort. It must never call Edgee
+  (no login, key, gateway or update check) and is not an `edgee launch` target. Its policy
+  (`mods/reflex/hooks/policy.ts`) is public and deliberately simple: do not port the Gateway's
+  routing algorithm or its tuning into it.
 - `edgee relay` — hidden (`hide = true`). Local MITM proxy powering the app launch targets;
   transport is an implementation detail, not public UX.
 - `edgee reset` — clears credentials.

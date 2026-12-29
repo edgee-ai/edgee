@@ -58,6 +58,39 @@ const EDGEE_MOD: Mod = Mod {
     ],
 };
 
+/// `/reflex`: Reflex picks the Claude model and effort of each turn, on this machine. Loaded by
+/// `edgee reflex claude` only: it needs Reflex's daemon (`EDGEE_REFLEX_DAEMON`), not the gateway.
+#[cfg(all(feature = "reflex", unix))]
+const REFLEX_MOD: Mod = Mod {
+    name: "reflex",
+    files: &[
+        (
+            ".claude-plugin/plugin.json",
+            include_str!("../../../mods/reflex/.claude-plugin/plugin.json"),
+        ),
+        (
+            "hooks/hooks.json",
+            include_str!("../../../mods/reflex/hooks/hooks.json"),
+        ),
+        (
+            "hooks/reflex.ts",
+            include_str!("../../../mods/reflex/hooks/reflex.ts"),
+        ),
+        (
+            "hooks/policy.ts",
+            include_str!("../../../mods/reflex/hooks/policy.ts"),
+        ),
+        (
+            "hooks/savings.ts",
+            include_str!("../../../mods/reflex/hooks/savings.ts"),
+        ),
+        (
+            "types/index.d.ts",
+            include_str!("../../../mods/reflex/types/index.d.ts"),
+        ),
+    ],
+};
+
 /// The tools `edgee` calls on the Edgee MCP server, pre-allowed so the
 /// pane's first pick, or an annotation answer, does not stop on a permission prompt.
 pub(super) const EDGEE_MOD_TOOLS: &str =
@@ -102,6 +135,26 @@ pub(super) fn prepare(claude: &OsStr) -> Vec<PathBuf> {
             Vec::new()
         }
     }
+}
+
+/// Writes the Reflex mod and returns its directory. Unlike [`prepare`], what stops it is an
+/// error: `edgee reflex claude` is nothing without its mod.
+#[cfg(all(feature = "reflex", unix))]
+pub(crate) fn prepare_reflex(claude: &OsStr) -> Result<PathBuf> {
+    let version = claude_version(claude).context(
+        "Claude Code is not installed, or `claude --version` failed. Install it from https://code.claude.com/docs/en/quickstart",
+    )?;
+    if version < MIN_CLAUDE_VERSION {
+        let (major, minor, patch) = MIN_CLAUDE_VERSION;
+        let (found_major, found_minor, found_patch) = version;
+        anyhow::bail!(
+            "Reflex needs Claude Code {major}.{minor}.{patch}+ (found {found_major}.{found_minor}.{found_patch}). Run `claude update`."
+        );
+    }
+    let root = crate::config::edgee_home()
+        .context("No home directory: set HOME")?
+        .join("mods");
+    write_mod(&root, &REFLEX_MOD)
 }
 
 fn claude_version(claude: &OsStr) -> Option<(u64, u64, u64)> {
@@ -187,21 +240,28 @@ mod tests {
             .any(|e| e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
     }
 
-    #[test]
-    fn the_bundle_lists_the_module_hooks_json_names() {
-        let hooks = EDGEE_MOD
-            .files
-            .iter()
-            .find(|(path, _)| *path == "hooks/hooks.json")
-            .unwrap()
-            .1;
-        let json: serde_json::Value = serde_json::from_str(hooks).unwrap();
-        for module in json["modules"].as_array().unwrap() {
-            let path = format!("hooks/{}", module.as_str().unwrap().trim_start_matches("./"));
-            assert!(
-                EDGEE_MOD.files.iter().any(|(p, _)| *p == path),
-                "{path} is not bundled"
+    /// Every module `hooks.json` names, and every file those import, is bundled.
+    fn assert_bundles_its_modules(m: &Mod) {
+        let file = |path: &str| m.files.iter().find(|(p, _)| *p == path).map(|(_, c)| *c);
+        let hooks: serde_json::Value =
+            serde_json::from_str(file("hooks/hooks.json").unwrap()).unwrap();
+        for module in hooks["modules"].as_array().unwrap() {
+            let path = format!(
+                "hooks/{}",
+                module.as_str().unwrap().trim_start_matches("./")
             );
+            let source = file(&path).unwrap_or_else(|| panic!("{path} is not bundled"));
+            for import in source.split("from \"./").skip(1) {
+                let path = format!("hooks/{}.ts", import.split('"').next().unwrap());
+                assert!(file(&path).is_some(), "{path} is not bundled");
+            }
         }
+    }
+
+    #[test]
+    fn the_bundles_list_the_modules_hooks_json_names() {
+        assert_bundles_its_modules(&EDGEE_MOD);
+        #[cfg(all(feature = "reflex", unix))]
+        assert_bundles_its_modules(&REFLEX_MOD);
     }
 }
