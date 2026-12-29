@@ -457,10 +457,16 @@ fn argmax(p: &[f32]) -> usize {
     (0..p.len()).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap_or(0)
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct FileEntry {
     size: u64,
     sha256: String,
+}
+
+impl FileEntry {
+    fn installed_at(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == self.size)
+    }
 }
 
 /// Where a bundle's files are: a folder, or a base URL with the token, if any, its host takes.
@@ -702,9 +708,7 @@ fn listed_files(dir: &Path) -> Option<std::collections::BTreeMap<String, FileEnt
 /// Check the install locally without rehashing the weights on every launch.
 fn installed_files(dir: &Path) -> Option<std::collections::BTreeMap<String, FileEntry>> {
     let listed = listed_files(dir)?;
-    listed.iter().all(|(name, entry)| {
-        std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == entry.size)
-    }).then_some(listed)
+    listed.iter().all(|(name, entry)| entry.installed_at(&dir.join(name))).then_some(listed)
 }
 
 /// Explicit pulls and launch updates may replace a bundle with the same run name.
@@ -740,7 +744,24 @@ async fn stage(
     files: &std::collections::BTreeMap<String, FileEntry>,
     models: &Path,
 ) -> Result<(tempfile::TempDir, reflex::Manifest)> {
-    let listing = serde_json::to_vec_pretty(files)?;
+    let staging = stage_files(source, files, models).await?;
+    // Checked before anything is replaced: the run name becomes a folder name.
+    let manifest = reflex::Manifest::read(staging.path()).context("Not installed")?;
+    let dest = models.join(&manifest.run);
+    if dest.parent() != Some(models) {
+        bail!("The bundle's run name {:?} is not a folder name: not installed", manifest.run);
+    }
+    // Written last: a folder with files.json is a complete bundle.
+    std::fs::write(staging.path().join("files.json"), serde_json::to_vec_pretty(files)?)?;
+    Ok((staging, manifest))
+}
+
+/// Stage and verify just the requested files, which may be a partial repair.
+async fn stage_files(
+    source: &Source,
+    files: &std::collections::BTreeMap<String, FileEntry>,
+    models: &Path,
+) -> Result<tempfile::TempDir> {
     std::fs::create_dir_all(models)?;
     remove_stale_staging(models);
     let staging = tempfile::Builder::new()
@@ -770,15 +791,7 @@ async fn stage(
         DecimalBytes(total),
         started.elapsed().as_secs_f64()
     );
-    // Checked before anything is replaced: the run name becomes a folder name.
-    let manifest = reflex::Manifest::read(staging.path()).context("Not installed")?;
-    let dest = models.join(&manifest.run);
-    if dest.parent() != Some(models) {
-        bail!("The bundle's run name {:?} is not a folder name: not installed", manifest.run);
-    }
-    // Written last: a folder with files.json is a complete bundle.
-    std::fs::write(staging.path().join("files.json"), &listing)?;
-    Ok((staging, manifest))
+    Ok(staging)
 }
 
 /// One line for the whole bundle, redrawn in place on a terminal (at most 20 times a second)

@@ -1,5 +1,5 @@
 //! Local browser playground. Only the UI is fetched from the Space.
-//! The installed model supplies all predictions, including the two examples.
+//! The installed model classifies messages when the browser requests them.
 
 mod ui;
 
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use super::{installed_files, listed_files, look, stage, Remote, DEFAULT_SOURCE};
+use super::{installed_files, listed_files, look, stage, stage_files, Remote, DEFAULT_SOURCE};
 use crate::reflex::{self, Answer, Ask, Bundle, Label, Manifest, Reads, SessionDevice};
 
 #[derive(Debug, clap::Args)]
@@ -40,14 +40,6 @@ pub(super) struct Options {
     #[arg(long)]
     no_open: bool,
 }
-
-const PREVIOUS: &str =
-    "Fix the checkout bug that charges customers twice when a request times out.";
-const REPLY: &str = "I added an idempotency key to the payment handler. The tests pass.";
-const MESSAGES: [&str; 2] = [
-    "That fixed it. Can you add a regression test?",
-    "It still charges the customer twice when the request times out. Fix it.",
-];
 
 #[derive(Deserialize)]
 struct Input {
@@ -66,13 +58,6 @@ impl Input {
             && self.reply.chars().count() <= 800
     }
 
-    fn preset(&self) -> Option<usize> {
-        if self.previous != PREVIOUS || self.reply != REPLY {
-            return None;
-        }
-        MESSAGES.iter().position(|&s| s == self.text)
-    }
-
     fn ask(&self) -> Ask<'_> {
         Ask {
             text: &self.text,
@@ -83,8 +68,8 @@ impl Input {
     }
 }
 
-// The Space's default example policy. The browser recalculates it when the switch changes.
-fn prediction(label: Label, hardware: &str, preset: bool) -> Value {
+// Keep the Space API’s legacy route field. The browser evaluates the selected policy.
+fn prediction(label: Label, hardware: &str) -> Value {
     let demanding = matches!(label.answers.get("capability"),
         Some(Answer::Capability { tier, .. }) if matches!(tier.as_str(), "high" | "max"));
     let correction = matches!(label.answers.get("reaction_context"),
@@ -93,7 +78,7 @@ fn prediction(label: Label, hardware: &str, preset: bool) -> Value {
         "signals": label.answers,
         "hardware": hardware,
         "ms": label.ms,
-        "preset": preset,
+        "preset": false,
         "route": if demanding || correction { "strong" } else { "standard" }
     })
 }
@@ -104,7 +89,7 @@ struct Playground {
     model: Bundle,
     ui: ui::Ui,
     page: Bytes,
-    presets: [Value; 2],
+    check_command: String,
     inference: Arc<Semaphore>,
 }
 
@@ -126,9 +111,6 @@ fn compatible(manifest: &Manifest) -> bool {
 // A run name alone doesn't identify the default model. A custom manifest may
 // even have been edited in place without updating files.json.
 fn check_destination(dir: &Path, remote: &Remote) -> Result<()> {
-    if !dir.try_exists()? {
-        return Ok(());
-    }
     let manifest = dir.join("reflex.json");
     ensure!(
         !dir.is_symlink()
@@ -139,6 +121,37 @@ fn check_destination(dir: &Path, remote: &Remote) -> Result<()> {
         "Move {} aside or use --model with a compatible bundle. The playground cannot safely replace this folder.",
         dir.display()
     );
+    Ok(())
+}
+
+async fn repair(models: &Path, dir: &Path, remote: &Remote) -> Result<()> {
+    check_destination(dir, remote)?;
+    let mut missing = remote.files.clone();
+    missing.retain(|name, entry| !entry.installed_at(&dir.join(name)));
+    ensure!(
+        !missing.is_empty(),
+        "Cannot repair this model automatically. Use --model with a compatible Reflex Code bundle."
+    );
+    eprintln!("  Repairing the local Reflex Code installation…");
+    let staging = stage_files(&remote.source, &missing, models).await.context(
+        "Could not repair Reflex Code. Check your connection and free disk space, then retry `edgee reflex playground`.",
+    )?;
+    if missing.contains_key("reflex.json") {
+        let manifest = Manifest::read(staging.path())?;
+        ensure!(
+            manifest.run == remote.manifest.run && compatible(&manifest),
+            "The downloaded model is incompatible. Use --model with a compatible Reflex Code bundle."
+        );
+    }
+
+    // Recheck the destination and skip files another process repaired while we downloaded.
+    check_destination(dir, remote)?;
+    for (name, entry) in missing {
+        let target = dir.join(&name);
+        if !entry.installed_at(&target) {
+            fs::rename(staging.path().join(name), target)?;
+        }
+    }
     Ok(())
 }
 
@@ -170,7 +183,10 @@ async fn model_dir(explicit: Option<PathBuf>, models: &Path, source: &str) -> Re
         "Could not check the default model. Connect to Hugging Face or use --model with a local bundle.",
     )?;
     let dir = models.join(&remote.manifest.run);
-    check_destination(&dir, &remote)?;
+    if dir.try_exists()? {
+        repair(models, &dir, &remote).await?;
+        return Ok(dir);
+    }
     eprintln!("  No compatible model found. Downloading Reflex Code from Hugging Face (~1.21 GB)…");
     let (staging, manifest) = stage(&remote.source, &remote.files, models).await.context(
         "Could not install Reflex Code. Check your connection and free disk space, then retry `edgee reflex playground`.",
@@ -179,20 +195,13 @@ async fn model_dir(explicit: Option<PathBuf>, models: &Path, source: &str) -> Re
         manifest.run == remote.manifest.run && compatible(&manifest),
         "The downloaded model is incompatible. Use --model with a compatible Reflex Code bundle."
     );
-    if dir.try_exists()? {
-        // Check again after the download. Repair only missing or truncated files,
-        // leaving unrelated files and the existing directory intact.
-        check_destination(&dir, &remote)?;
-        for (name, entry) in &remote.files {
-            let target = dir.join(name);
-            if !target.try_exists()? || target.metadata()?.len() != entry.size {
-                fs::rename(staging.path().join(name), target)?;
-            }
-        }
-    } else {
-        fs::rename(staging.path(), &dir)?;
-    }
+    fs::rename(staging.path(), &dir)?;
     Ok(dir)
+}
+
+fn check_command(dir: &Path) -> String {
+    let path = dir.to_string_lossy().replace('\'', r"'\''");
+    format!("edgee reflex check --model '{path}'")
 }
 
 impl Playground {
@@ -203,9 +212,10 @@ impl Playground {
         let hardware = if device.is_cpu() { "CPU" } else { "GPU" };
         let explicit = model.or_else(|| std::env::var_os("EDGEE_REFLEX_MODEL").map(PathBuf::from));
         let dir = model_dir(explicit, &reflex::models_dir(), DEFAULT_SOURCE).await?;
+        let check_command = check_command(&dir);
         let manifest = Manifest::read(&dir).with_context(|| {
             format!(
-                "Cannot open the model in {}. Use --model with a Reflex bundle folder or run `edgee reflex pull`.",
+                "Cannot open the model in {}. Run `{check_command}` to check the bundle.",
                 dir.display()
             )
         })?;
@@ -213,57 +223,25 @@ impl Playground {
             compatible(&manifest),
             "This bundle lacks the signals the playground needs. Install Reflex Code with `edgee reflex pull hf://edgee/reflex-code`."
         );
-        eprintln!(
-            "  Loading {} on {hardware} and classifying the examples…",
-            manifest.display_name()
-        );
-        let warmup = tokio::task::spawn_blocking(move || {
-            let model = Bundle::load(&dir, &device, dtype).context(
-                "Could not load Reflex. Run `edgee reflex check` to diagnose the model.",
-            )?;
-            let classify = |text| {
-                model
-                    .label(&Ask {
-                        text,
-                        previous: Some(PREVIOUS),
-                        reply: Some(REPLY),
-                        questions: None,
-                    })
-                    .map(|label| prediction(label, hardware, true))
-            };
-            let [a, b] = MESSAGES.map(classify);
-            let presets = [a?, b?];
-            Ok::<_, anyhow::Error>((model, presets))
-        });
-        let (ui, (model, presets)) = tokio::try_join!(ui::load(), async { warmup.await? })?;
-        let examples = json!({
+        eprintln!("  Loading {} on {hardware}…", manifest.display_name());
+        let load = tokio::task::spawn_blocking(move || Bundle::load(&dir, &device, dtype));
+        let (ui, model) = tokio::try_join!(ui::load(), async {
+            load.await?.with_context(|| {
+                format!("Could not load Reflex. Run `{check_command}` to diagnose the model.")
+            })
+        })?;
+        let page = ui.page(&json!({
             "model": manifest.display_name(),
             "version": manifest.version,
-            "previous": PREVIOUS,
-            "reply": REPLY,
-            "turns": [
-                {"text": MESSAGES[0], "result": presets[0]},
-                {"text": MESSAGES[1], "result": presets[1]},
-            ],
-        });
-        // A custom bundle's metadata is untrusted, even inside a JSON script element.
-        let page = ui
-            .template
-            .replace(
-                "</body>",
-                r#"<script type="module" src="/local.js"></script></body>"#,
-            )
-            .replace(
-                "{{examples}}",
-                &examples.to_string().replace('<', r"\u003c"),
-            );
+            "hardware": hardware,
+        }))?;
         Ok(Self {
             authority,
             hardware,
             model,
             ui,
-            page: page.into(),
-            presets,
+            page,
+            check_command,
             inference: Arc::new(Semaphore::new(1)),
         })
     }
@@ -295,7 +273,7 @@ impl Playground {
         }
     }
 
-    async fn classify(self: Arc<Self>, request: Request<Incoming>) -> Reply {
+    async fn classify(self: &Arc<Self>, request: Request<Incoming>) -> Reply {
         let content_type = request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -323,9 +301,6 @@ impl Playground {
                 )
             }
         };
-        if let Some(i) = input.preset() {
-            return json_response(StatusCode::OK, &self.presets[i]);
-        }
         let Ok(permit) = self.inference.clone().try_acquire_owned() else {
             return error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -333,28 +308,32 @@ impl Playground {
             );
         };
         // Keep the permit until inference finishes, even if the browser disconnects.
+        let app = self.clone();
         let work = tokio::task::spawn_blocking(move || -> Result<Reply> {
             let _permit = permit;
-            let tokens = self.model.input_tokens(&input.text)?
-                + self.model.input_tokens(&input.previous)?
-                + self.model.input_tokens(&input.reply)?;
+            let tokens = app.model.input_tokens(&input.text)?
+                + app.model.input_tokens(&input.previous)?
+                + app.model.input_tokens(&input.reply)?;
             if tokens > 1000 {
                 return Ok(error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Please shorten the conversation to 1,000 tokens or fewer.",
                 ));
             }
-            let label = self.model.label(&input.ask())?;
+            let label = app.model.label(&input.ask())?;
             Ok(json_response(
                 StatusCode::OK,
-                &prediction(label, self.hardware, false),
+                &prediction(label, app.hardware),
             ))
         });
         match work.await {
             Ok(Ok(reply)) => reply,
             _ => error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Classification failed. Run `edgee reflex check` to check the model.",
+                &format!(
+                    "Classification failed. Run `{}` to check the model.",
+                    self.check_command
+                ),
             ),
         }
     }
@@ -552,6 +531,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repairing_the_tokenizer_does_not_fetch_installed_weights() {
+        let models = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        test_bundle(source.path(), "code", "task_type", "correction");
+        let path = source.path().to_str().unwrap();
+        let dir = model_dir(None, models.path(), path).await.unwrap();
+        fs::remove_file(dir.join("tokenizer.json")).unwrap();
+        fs::remove_file(source.path().join("model.safetensors")).unwrap();
+        fs::remove_file(source.path().join("head.safetensors")).unwrap();
+
+        assert_eq!(model_dir(None, models.path(), path).await.unwrap(), dir);
+        assert_eq!(fs::read(dir.join("tokenizer.json")).unwrap(), b"{}");
+        assert_eq!(fs::read(dir.join("model.safetensors")).unwrap(), b"weights");
+        assert!(installed_files(&dir).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_checksum_leaves_all_repair_targets_untouched() {
+        let models = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        test_bundle(source.path(), "code", "task_type", "correction");
+        let path = source.path().to_str().unwrap();
+        let dir = model_dir(None, models.path(), path).await.unwrap();
+        fs::remove_file(dir.join("reflex.json")).unwrap();
+        fs::write(dir.join("tokenizer.json"), "{").unwrap();
+        fs::write(source.path().join("tokenizer.json"), "[]").unwrap();
+
+        let err = model_dir(None, models.path(), path).await.unwrap_err();
+        assert!(format!("{err:#}").contains("tokenizer.json does not match"));
+        assert!(!dir.join("reflex.json").exists());
+        assert_eq!(fs::read(dir.join("tokenizer.json")).unwrap(), b"{");
+
+        fs::write(source.path().join("tokenizer.json"), "{}").unwrap();
+        assert_eq!(model_dir(None, models.path(), path).await.unwrap(), dir);
+        assert!(compatible(&Manifest::read(&dir).unwrap()));
+    }
+
+    #[tokio::test]
     async fn an_explicit_model_never_triggers_an_install() {
         let root = tempfile::tempdir().unwrap();
         let explicit = root.path().join("missing");
@@ -593,18 +610,21 @@ mod tests {
     }
 
     #[test]
-    fn presets_require_the_entire_exchange() {
-        let mut input: Input = serde_json::from_value(json!({"text":MESSAGES[0]})).unwrap();
-        assert_eq!(input.preset(), None);
+    fn diagnostics_quote_the_selected_bundle_path() {
+        assert_eq!(
+            check_command(Path::new("/models/dev's bundle")),
+            r"edgee reflex check --model '/models/dev'\''s bundle'"
+        );
+    }
+
+    #[test]
+    fn only_supplied_context_is_passed_to_the_model() {
+        let mut input: Input = serde_json::from_value(json!({"text": "Add a test"})).unwrap();
         assert!(!input.ask().has_exchange());
-        input.previous = PREVIOUS.into();
+        input.previous = "Fix it".into();
         assert!(input.ask().has_exchange());
-        input.reply = REPLY.into();
-        assert_eq!(input.preset(), Some(0));
-        input.text = MESSAGES[1].into();
-        assert_eq!(input.preset(), Some(1));
-        input.reply.push('!');
-        assert_eq!(input.preset(), None);
+        input.reply = "Done".into();
+        assert_eq!(input.ask().reply, Some("Done"));
     }
 
     #[test]

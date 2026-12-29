@@ -11,6 +11,7 @@ use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use reqwest::Client;
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tokio::task::JoinSet;
@@ -55,11 +56,34 @@ fn mime(path: &str) -> Option<&'static str> {
 }
 
 pub(super) struct Ui {
-    pub(super) template: String,
+    template: String,
     assets: HashMap<String, Bytes>,
 }
 
 impl Ui {
+    pub(super) fn page(&self, metadata: &Value) -> Result<Bytes> {
+        let examples = self
+            .assets
+            .get("static/examples.json")
+            .context("Missing Space examples")?;
+        let prompts: Value = serde_json::from_slice(examples)?;
+        // Even JSON script elements can be closed by a custom model's name.
+        let script_json = |value: &Value| value.to_string().replace('<', r"\u003c");
+        let page = self
+            .template
+            .replace("{{sensitivity}}", "0")
+            .replace("v{{model_version}}", "")
+            .replace("{{examples}}", &script_json(&prompts))
+            .replace(
+                "</body>",
+                &format!(
+                    r#"<script id="edgee-local-metadata" type="application/json">{}</script><script type="module" src="/local.js"></script></body>"#,
+                    script_json(metadata)
+                ),
+            );
+        Ok(page.into())
+    }
+
     pub(super) fn asset(&self, path: &str) -> Option<(&'static str, Bytes)> {
         Some((
             mime(path)?,
@@ -162,6 +186,24 @@ mod tests {
     use super::*;
 
     const HTML: &str = "<body>{{examples}}</body>";
+
+    #[test]
+    fn page_embeds_space_prompts_separately_from_local_model_metadata() {
+        let prompts = r#"{"checkout":[{"text":"Fix it"}],"context":[]}"#;
+        let ui = Ui {
+            template: r#"<body>{{examples}}<div id="local-model" hidden>Local server</div></body>"#
+                .into(),
+            assets: HashMap::from([("static/examples.json".into(), Bytes::from(prompts))]),
+        };
+        let metadata = serde_json::json!({"model":"</script><script>","hardware":"CPU"});
+        let page = ui.page(&metadata).unwrap();
+        let html = std::str::from_utf8(&page).unwrap();
+        assert!(html.starts_with(&format!("<body>{prompts}")));
+        assert!(html.contains(r#"<script id="edgee-local-metadata" type="application/json">"#));
+        assert!(html.contains(r#""hardware":"CPU""#));
+        assert!(!html.contains("</script><script>"));
+        assert!(!html.contains("turns"));
+    }
 
     fn snapshot() -> Snapshot {
         let files = [
