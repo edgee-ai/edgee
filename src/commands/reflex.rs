@@ -14,6 +14,8 @@
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
 //! - `stop` stops Reflex's daemon.
+//! - `claude` starts Claude Code with Reflex picking each turn's model and effort on this
+//!   machine, without an Edgee account or the gateway ([`claude`]).
 //!
 //! `edgee launch claude`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
 //! profile), labels its Claude Code session's turns with Reflex's daemon, which loads the
@@ -31,6 +33,9 @@ use indicatif::{DecimalBytes, ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
+mod claude;
+
 use crate::api::ApiClient;
 use crate::reflex::{self, Bundle};
 
@@ -42,6 +47,15 @@ pub struct Options {
 
 #[derive(Debug, clap::Subcommand)]
 enum Action {
+    /// Start Claude Code with Reflex picking the model and effort of each turn, on this machine:
+    /// no Edgee account, requests go straight to Anthropic
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Claude {
+        /// Extra args passed through to the claude CLI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Install the Reflex model Edgee names, or a bundle from a folder, an http(s) URL or a
     /// Hugging Face repo
     Pull {
@@ -81,8 +95,20 @@ enum Action {
     Daemon,
 }
 
+impl Options {
+    /// Whether this command promises not to call Edgee: no update check either.
+    pub fn stays_local(&self) -> bool {
+        #[cfg(unix)]
+        return matches!(self.action, Action::Claude { .. });
+        #[cfg(not(unix))]
+        false
+    }
+}
+
 pub async fn run(opts: Options) -> Result<()> {
     match opts.action {
+        #[cfg(unix)]
+        Action::Claude { args } => claude::run(args).await,
         Action::Pull { source, force } => {
             let pulled = match source {
                 Some(source) => pull(&source, &reflex::models_dir(), force).await?,
@@ -605,6 +631,14 @@ enum Pulled {
 /// Reflex Code when Edgee names no source (logged out, or an older API): a fixed revision, since
 /// `files.json` comes from the same repo as the files and so cannot catch a substituted one.
 const DEFAULT_SOURCE: &str = "hf://edgee/reflex-code@4ec2c299ce62909de3180d160c06183d50336bab";
+
+/// Installs [`DEFAULT_SOURCE`], asking Edgee nothing.
+#[cfg(unix)]
+async fn install_default() -> Result<PathBuf> {
+    match pull(DEFAULT_SOURCE, &reflex::models_dir(), false).await? {
+        Pulled::Installed(dir) | Pulled::AlreadyThere(dir) => Ok(dir),
+    }
+}
 
 /// How long a launch waits to learn whether its model is current before it runs the installed one.
 const LAUNCH_LOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);

@@ -9,7 +9,7 @@ pub mod agy_desktop;
 pub mod claude;
 pub mod claude_desktop;
 pub(crate) mod claude_plan;
-mod claude_mods;
+pub(crate) mod claude_mods;
 pub mod codebuddy;
 mod mcp;
 pub mod codex;
