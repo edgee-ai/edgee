@@ -118,9 +118,7 @@ fn annotate_turns(env: Option<bool>, profile: Option<bool>) -> bool {
     env.or(profile).unwrap_or(false)
 }
 
-/// Puts `agent`'s turns on Reflex's annotation page and says where: false without one. The
-/// agent soon draws over the terminal, so at a terminal the first turn also opens the page in
-/// the browser.
+/// Registers `agent`'s turns on Reflex's annotation page and prints its address.
 #[cfg(unix)]
 fn open_page(
     proxy: &crate::local_proxy::LocalProxy,
@@ -129,21 +127,10 @@ fn open_page(
     session_id: &str,
 ) -> bool {
     let token = creds.user_token.as_deref().unwrap_or("");
-    let at_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
-    let on_first_turn = move |url: String| {
-        if at_terminal {
-            let _ = open::that_detached(url);
-        }
-    };
-    let page = proxy.open_page(super::mcp::page_api(token, session_id), |page| {
-        page.without_mod(agent, on_first_turn)
-    });
-    match page {
+    let api = super::mcp::page_api(token, session_id);
+    match proxy.open_page(api, |page| page.without_mod(agent)) {
         Ok(Some(url)) => {
             eprintln!("  {} {url}", console::style("Annotate in your browser:").dim());
-            if at_terminal {
-                eprintln!("  {}", console::style("It opens with your first message.").dim());
-            }
             true
         }
         Ok(None) if proxy.reflex.is_none() => {

@@ -25,9 +25,13 @@ page in the browser, on `127.0.0.1`, for every annotated session on the machine.
 turns and asks how hard each was, its kind of work and the reaction to the turn before. Each
 session's proxy keeps its own turns and saves the answers given to them; the page reads them on the
 proxy's private socket. Its address stays the same from one launch to the next. Claude Code's mod
-tells the page its turns, and without Reflex Code its band still asks. For the other agents the page
-lists the turns the proxy sees start, the agent's reply appears once the next message is sent, and
-the page opens with the first message. Without Reflex Code they are not annotated.
+tells the page its turns, and without Reflex Code its band still asks. For other agents, the page
+lists turns as the proxy sees them start and shows each reply once the next message is sent.
+Without Reflex Code those agents are not annotated.
+
+Launching an agent prints the annotation URL when available but does not open a browser.
+Run `edgee annotate` in another terminal to open the shared page.
+
 Requests that Codex, OpenCode or Claude mark as a subagent's are left out; other agents do not mark
 theirs, so a subagent's first message can appear as a turn. Only labels are saved, never text.
 

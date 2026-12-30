@@ -82,14 +82,16 @@ a model, start the daemon or create a session proxy or socket.
 
 ### In your browser
 
-An annotated launch prints the address of a page that asks the same questions, and
-`/edgee annotate` gives it again. The page lists the session's last 50 turns with each message,
+With Reflex Code running, use `edgee annotate` in another terminal to open the shared
+annotation page in your browser. Inside Claude Code, `/edgee annotate` shows the URL.
+The page lists each session's last 50 turns with each message,
 the agent's reply and Reflex's suggestions. Digits answer, ↑↓ change turn. Answers go both ways:
 one given on the page moves the band on, and one given in the terminal shows on the page. While the
-page is in view, the band stays quiet.
+page has focus, the band stays quiet.
 
-The session's local proxy serves the page on 127.0.0.1, under an address with a token of its own, and
-it ends with the session. Messages and replies come from the proxy's memory. The page saves
+The Reflex daemon serves the page on 127.0.0.1. Other processes on the same machine
+can read it. Each session's messages and replies come from its local proxy's memory
+and leave the page when the session ends. The page saves
 answers through `annotateTurn`, as the mod does: labels only. It loads its fonts from
 `www.edgee.ai`. It is not available on Windows.
 

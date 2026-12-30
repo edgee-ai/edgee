@@ -139,23 +139,13 @@ struct Turn {
     unheard: BTreeSet<String>,
 }
 
-/// What an agent without a mod needs of the page.
-struct Unmodded {
-    /// How many turns were given an id.
-    begun: AtomicUsize,
-    /// Told the page's address when the first turn starts.
-    on_first_turn: Mutex<Option<OnFirstTurn>>,
-}
-
-type OnFirstTurn = Box<dyn FnOnce(String) + Send>;
-
 pub struct Page {
     /// The page's address, the daemon's.
     url: String,
     /// The agent's name, as the page writes it.
     agent: String,
-    /// None when Claude Code's mod tells the turns.
-    unmodded: Option<Unmodded>,
+    /// Generates turn IDs when no mod supplies them.
+    turn_counter: Option<AtomicUsize>,
     api: Api,
     client: reqwest::Client,
     turns: Mutex<Vec<Turn>>,
@@ -168,7 +158,7 @@ impl Page {
         Ok(Self {
             url,
             agent: "Claude Code".to_string(),
-            unmodded: None,
+            turn_counter: None,
             api,
             client: reqwest::Client::builder().timeout(SAVE_TIMEOUT).build()?,
             turns: Mutex::default(),
@@ -177,29 +167,17 @@ impl Page {
     }
 
     /// The same page for `agent`, which has no mod: it lists the turns the proxy sees start.
-    /// `on_first_turn` hears its address when the first one does.
-    pub fn without_mod(
-        self,
-        agent: &str,
-        on_first_turn: impl FnOnce(String) + Send + 'static,
-    ) -> Self {
+    pub fn without_mod(self, agent: &str) -> Self {
         Self {
             agent: agent.to_string(),
-            unmodded: Some(Unmodded {
-                begun: AtomicUsize::new(0),
-                on_first_turn: Mutex::new(Some(Box::new(on_first_turn))),
-            }),
+            turn_counter: Some(AtomicUsize::new(0)),
             ..self
         }
     }
 
     /// The id of a turn about to start; None when the mod gives them.
     pub(crate) fn next_turn(&self) -> Option<String> {
-        let begun = self
-            .unmodded
-            .as_ref()?
-            .begun
-            .fetch_add(1, Ordering::Relaxed);
+        let begun = self.turn_counter.as_ref()?.fetch_add(1, Ordering::Relaxed);
         Some(format!("turn-{begun}"))
     }
 
@@ -241,14 +219,6 @@ impl Page {
         });
         let extra = turns.len().saturating_sub(KEPT);
         turns.drain(..extra);
-        drop(turns);
-        let first = self
-            .unmodded
-            .as_ref()
-            .and_then(|u| u.on_first_turn.lock().unwrap().take());
-        if let Some(first) = first {
-            first(self.url());
-        }
     }
 
     pub fn url(&self) -> String {
@@ -731,7 +701,7 @@ mod tests {
             };
             let page = Page::new(url.clone(), api).unwrap();
             session.open_page(if agent == "Codex" {
-                page.without_mod(agent, |_| {})
+                page.without_mod(agent)
             } else {
                 page
             });
@@ -850,11 +820,9 @@ mod tests {
             headers: HashMap::new(),
             session_id: "sess-1".into(),
         };
-        let opened = Arc::new(Mutex::new(Vec::new()));
-        let kept = opened.clone();
         let page = Page::new(board(&session).await, api)
             .unwrap()
-            .without_mod("Codex", move |url| kept.lock().unwrap().push(url));
+            .without_mod("Codex");
         let url = session.open_page(page);
         tokio::spawn(Proxy::new(&gateway, session).unwrap().serve(listener));
         let send = |input: Value, subagent: bool| {
@@ -870,7 +838,6 @@ mod tests {
             |role: &str, text: &str| json!({"type": "message", "role": role, "content": text});
 
         assert_eq!(state(&url).await["agent"], "Codex");
-        assert!(opened.lock().unwrap().is_empty());
         let first = json!([said("user", "fix the login bug")]);
         send(first.clone(), false).await;
         send(first, false).await; // sent again: the same turn
@@ -884,10 +851,6 @@ mod tests {
             false,
         )
         .await;
-        assert_eq!(
-            opened.lock().unwrap().as_slice(),
-            std::slice::from_ref(&url)
-        );
 
         let shown = state(&url).await;
         let turns = shown["turns"].as_array().unwrap();

@@ -11,6 +11,9 @@ setup_commands! {
     Auth(auth),
     /// Launch an AI tool routed through Edgee
     Launch(launch),
+    [cfg(all(feature = "reflex", unix))]
+    /// Open the shared annotation page in your browser
+    Annotate(annotate),
     /// Print what Edgee injects into a harness, without launching it
     PrintConfig(print_config),
     /// Show and install the plugins your organization has assigned to you
