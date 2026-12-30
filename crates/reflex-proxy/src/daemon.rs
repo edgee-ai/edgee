@@ -6,7 +6,7 @@
 //! the daemon. It answers on a Unix socket in a folder only this user can open, over HTTP/1:
 //!
 //! - `GET /v1/status`: [`Status`], what it serves and whether it is ready.
-//! - `GET /v1/page`: the private link for `edgee annotate`, or null without a page.
+//! - `GET /v1/page`: a new one-time link for `edgee reflex annotate`, or null without a page.
 //! - `POST /v1/label` with `{"text", "previous", "reply", "questions"}`: the [`Label`], or 503
 //!   with `{"detail"}` while the model loads or when it failed.
 //! - `POST /v1/sessions` with `{"id", "page"}`: a session's lease, taken or renewed; answers
@@ -141,8 +141,9 @@ struct Daemon {
     /// Each session's lease.
     leases: Arc<Mutex<HashMap<String, Held>>>,
     stop: Arc<Notify>,
-    /// Private browser link. Never log it or include it in `Status`.
-    page: Option<Arc<str>>,
+    /// The annotation page, which hands out the browser's one-time links. Never log one or
+    /// include it in `Status`.
+    board: Option<Board>,
 }
 
 /// A session's lease: when it lapses, and the socket its annotated turns are read on.
@@ -176,10 +177,10 @@ pub async fn serve(
         last_seen: Arc::new(Mutex::new(Instant::now())),
         leases: Arc::new(Mutex::new(HashMap::new())),
         stop: Arc::new(Notify::new()),
-        page: None,
+        board: None,
     };
     let board = board.map(|(board, listener)| {
-        daemon.page = Some(board.url().into());
+        daemon.board = Some(board.clone());
         let leases = daemon.clone();
         tokio::spawn(board.serve(listener, move || leases.pages()))
     });
@@ -253,7 +254,9 @@ impl Daemon {
         let route = (request.method().clone(), request.uri().path().to_string());
         let (status, body) = match (&route.0, route.1.as_str()) {
             (&Method::GET, "/v1/status") => (StatusCode::OK, json!(self.status())),
-            (&Method::GET, "/v1/page") => (StatusCode::OK, json!(self.page.as_deref())),
+            (&Method::GET, "/v1/page") => {
+                (StatusCode::OK, json!(self.board.as_ref().map(Board::link)))
+            }
             (&Method::POST, "/v1/label") => {
                 match Limited::new(request.into_body(), MAX_BODY).collect().await {
                     Ok(body) => match serde_json::from_slice::<AskBody>(&body.to_bytes()) {
@@ -318,7 +321,7 @@ impl Daemon {
             state: state.to_string(),
             error,
             questions: self.model.questions().unwrap_or_default(),
-            annotation_page: self.page.is_some(),
+            annotation_page: self.board.is_some(),
         }
     }
 
@@ -414,7 +417,8 @@ async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
     Ok(response.json().await?)
 }
 
-/// Fetch the browser link over the user's private socket, never over loopback HTTP.
+/// A one-time browser link to the annotation page, over the user's private socket, never over
+/// loopback HTTP.
 pub async fn page_url(socket: &Path) -> Result<Option<String>> {
     let response = client(socket, STATUS_TIMEOUT)?
         .get("http://reflex/v1/page")
@@ -627,12 +631,28 @@ mod tests {
         let served = tokio::spawn(serve(model, about(), listener, LEASE, Some((board, page))));
         assert!(status(&socket).await.unwrap().annotation_page);
         let link = page_url(&socket).await.unwrap().unwrap();
-        let (url, token) = link.split_once("/#").unwrap();
+        let (url, code) = link.split_once("/#").unwrap();
         assert_eq!(url, origin);
+        let redeem = || {
+            reqwest::Client::new()
+                .post(format!("{url}/token"))
+                .header("origin", url)
+                .json(&json!({"code": code}))
+                .send()
+        };
+        // The link's code is no credential: it is spent once for the token.
+        let spent = redeem().await.unwrap();
+        assert_eq!(spent.status(), 200);
+        let token = spent.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(token, code);
+        assert_eq!(redeem().await.unwrap().status(), 401, "once only");
         let read = || {
             reqwest::Client::new()
                 .get(format!("{url}/state"))
-                .bearer_auth(token)
+                .bearer_auth(&token)
                 .send()
         };
         // Session a has a page, its turn on it; b does not.

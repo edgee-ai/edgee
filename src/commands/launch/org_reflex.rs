@@ -237,7 +237,7 @@ async fn start_reflex(
     }
     if proxy.annotating() {
         eprintln!(
-            "  {} edgee annotate",
+            "  {} edgee reflex annotate",
             console::style("Annotate in your browser:").dim()
         );
     }

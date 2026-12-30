@@ -8,13 +8,15 @@
 //! on the page is `<lease>:<turn id>`. A daemon that restarts loses nothing: the sessions
 //! register again with their next lease.
 //!
-//! The browser gets a per-daemon bearer token from `edgee annotate` in the URL fragment.
+//! `edgee reflex annotate` opens the page with a one-time code in the URL fragment, which the
+//! page spends on `POST /token` for the per-daemon bearer token. The code is fit for a browser
+//! launcher's arguments, which other users can see: spent within seconds, and it expires.
 //! Static assets are public; every read or write of session data requires the token.
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -40,27 +42,64 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; i
     connect-src 'self'; font-src https://www.edgee.ai; base-uri 'none'; form-action 'none'; \
     frame-ancestors 'none'";
 
+/// How long a link's code can be spent: time for a browser to start.
+const CODE_LIFETIME: Duration = Duration::from_secs(120);
+
+/// The most codes not yet spent: a new one replaces the oldest.
+const MAX_CODES: usize = 8;
+
 /// A session on the page: its lease on the daemon, and its socket.
 pub type Registered = (String, PathBuf);
 
-pub struct Board {
+/// The page's state; clones share it, so the daemon can hand out links while it serves.
+#[derive(Clone)]
+pub struct Board(Arc<Inner>);
+
+struct Inner {
     /// The daemon's address for the browser, `http://127.0.0.1:<port>`.
     origin: String,
     token: String,
+    /// Links' codes not yet spent, and when each was issued.
+    codes: Mutex<Vec<(String, Instant)>>,
 }
 
 impl Board {
     /// The page at `origin`.
     pub fn new(origin: &str) -> Self {
-        Self {
+        Self(Arc::new(Inner {
             origin: origin.trim_end_matches('/').to_string(),
             token: uuid::Uuid::new_v4().simple().to_string(),
-        }
+            codes: Mutex::default(),
+        }))
     }
 
-    /// Only hand this link to the CLI over the private daemon socket.
+    /// A link to the page with a new one-time code. Only hand it to the CLI over the private
+    /// daemon socket.
+    pub(crate) fn link(&self) -> String {
+        let code = uuid::Uuid::new_v4().simple().to_string();
+        let mut codes = self.0.codes.lock().unwrap();
+        codes.retain(|(_, issued)| issued.elapsed() < CODE_LIFETIME);
+        if codes.len() == MAX_CODES {
+            codes.remove(0);
+        }
+        codes.push((code.clone(), Instant::now()));
+        format!("{}/#{code}", self.0.origin)
+    }
+
+    /// Spends `code`: whether it was a live one.
+    fn redeem(&self, code: &str) -> bool {
+        let mut codes = self.0.codes.lock().unwrap();
+        codes.retain(|(_, issued)| issued.elapsed() < CODE_LIFETIME);
+        let found = codes
+            .iter()
+            .position(|(live, _)| bool::from(live.as_bytes().ct_eq(code.as_bytes())));
+        found.map(|at| codes.swap_remove(at)).is_some()
+    }
+
+    /// The page's address with the bearer token, as tests read and answer with it.
+    #[cfg(test)]
     pub(crate) fn url(&self) -> String {
-        format!("{}/#{}", self.origin, self.token)
+        format!("{}/#{}", self.0.origin, self.0.token)
     }
 
     /// Serves the page on `listener`, for the sessions `registered` names when asked.
@@ -68,7 +107,7 @@ impl Board {
     where
         F: Fn() -> Vec<Registered> + Send + Sync + 'static,
     {
-        let board = Arc::new(self);
+        let board = self;
         let registered = Arc::new(registered);
         loop {
             let stream = crate::accepted(|| listener.accept()).await;
@@ -93,21 +132,25 @@ impl Board {
     ) -> Response<Full<Bytes>> {
         let (parts, body) = request.into_parts();
         let given = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
-        let host = self.origin.trim_start_matches("http://");
-        if given(header::HOST) != Some(host) {
+        let origin = self.0.origin.as_str();
+        if given(header::HOST) != Some(origin.trim_start_matches("http://")) {
             return not_found();
         }
         if matches!(parts.uri.path(), "/state" | "/answer") {
             let token = given(header::AUTHORIZATION)
                 .and_then(|value| value.strip_prefix("Bearer "))
                 .unwrap_or_default();
-            if !bool::from(self.token.as_bytes().ct_eq(token.as_bytes())) {
+            if !bool::from(self.0.token.as_bytes().ct_eq(token.as_bytes())) {
                 return refuse(
                     StatusCode::UNAUTHORIZED,
-                    "Run `edgee annotate` to open the page",
+                    "Run `edgee reflex annotate` to open the page",
                 );
             }
         }
+        // A form on another site can post here, but not as JSON, and it says its origin.
+        let from_page = given(header::CONTENT_TYPE)
+            .is_some_and(|t| t.starts_with("application/json"))
+            && given(header::ORIGIN).is_none_or(|o| o == origin);
         match (&parts.method, parts.uri.path()) {
             (&Method::GET, "/") => asset(
                 "text/html; charset=utf-8",
@@ -130,17 +173,24 @@ impl Board {
                 asset("image/svg+xml", include_bytes!("../assets/reflex-icon.svg"))
             }
             (&Method::GET, "/state") => reply(StatusCode::OK, merged(registered()).await),
-            (&Method::POST, "/answer") => {
-                // A form on another site can post here, but not as JSON, and it says its origin.
-                let json =
-                    given(header::CONTENT_TYPE).is_some_and(|t| t.starts_with("application/json"));
-                if !json || given(header::ORIGIN).is_some_and(|o| o != self.origin) {
-                    return not_found();
-                }
+            (&Method::POST, "/answer" | "/token") if !from_page => not_found(),
+            (&Method::POST, path @ ("/answer" | "/token")) => {
                 let Ok(body) = Limited::new(body, MAX_BODY).collect().await else {
                     return refuse(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
                 };
-                answer(registered(), &body.to_bytes()).await
+                let body = body.to_bytes();
+                if path == "/answer" {
+                    return answer(registered(), &body).await;
+                }
+                let code = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+                if self.redeem(code["code"].as_str().unwrap_or_default()) {
+                    reply(StatusCode::OK, json!({"token": self.0.token}))
+                } else {
+                    refuse(
+                        StatusCode::UNAUTHORIZED,
+                        "This link was used or expired. Run `edgee reflex annotate` again",
+                    )
+                }
             }
             _ => not_found(),
         }

@@ -194,7 +194,11 @@ impl Session {
         let prompt = Arc::new(Prompt::from_api(api, body, conversation)?);
         let begun = self.turns.begin(prompt.clone(), subagent);
         if let Some(sender) = begun.sender {
-            if let Some(page) = self.page.as_ref().filter(|_| !subagent) {
+            if let Some(page) = self
+                .page
+                .as_ref()
+                .filter(|_| !subagent && prompt.by_developer)
+            {
                 page.started(prompt.clone(), begun.label.clone(), begun.request.clone());
             }
             let model = self.model.clone();

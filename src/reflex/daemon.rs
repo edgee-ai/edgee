@@ -128,7 +128,6 @@ pub async fn run() -> Result<()> {
     let board = board().await;
     daemon::serve(model, about, listener, IDLE, board).await;
     let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(dir.join("annotate.html"));
     eprintln!("Reflex daemon: stopped");
     drop(lock);
     // A label still running on a blocking thread would keep the runtime from shutting down.
@@ -304,6 +303,9 @@ pub async fn keep_alive(bundle: PathBuf, lease: String, page: Option<PathBuf>) {
             return;
         };
         match daemon::renew(&socket, &lease, page).await {
+            // A model that failed to load fails again: replacing its daemon on every heartbeat
+            // would only lose the annotation page's browser token. The next launch retries it.
+            Ok(status) if status.is_failed() => {}
             Ok(status) => {
                 if decide(&status, &run, setting, 1) == Decision::Replace {
                     let _ = ensure(&bundle, &lease, 1, page).await;

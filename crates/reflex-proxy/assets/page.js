@@ -1,13 +1,14 @@
 "use strict";
 
-// Keep the credential in this tab across reloads, not in copied URLs or HTTP paths.
-let token = location.hash.slice(1);
-if (token) history.replaceState(null, "", "/");
+// The link carries a one-time code, spent here for the credential. That stays in this tab
+// across reloads, never in copied URLs, history or HTTP paths.
+const code = location.hash.slice(1);
+if (code) history.replaceState(null, "", "/");
+let token = null;
 try {
-  if (token) sessionStorage.setItem("reflex", token);
-  else token = sessionStorage.getItem("reflex");
+  token = sessionStorage.getItem("reflex");
 } catch {
-  // Storage disabled: the link still works until the page is reloaded.
+  // Storage disabled: the credential lasts until the page is reloaded.
 }
 
 const POLL_MS = 1500;
@@ -174,7 +175,8 @@ function draw() {
   if (!state) return;
   if (following || !current()) selected = state.turns.at(-1)?.id ?? null;
   const turn = current();
-  if (turn && (!active || !asked(turn).some((q) => q.field === active))) {
+  // Another turn on screen: the keys answer its first open question, not the last one's field.
+  if (turn && (!active || $("turn").dataset.turn !== selected || !asked(turn).some((q) => q.field === active))) {
     active = (unanswered(turn) ?? asked(turn)[0]).field;
   }
   // The keyboard and the reader's place survive a redraw.
@@ -250,6 +252,7 @@ async function save(id, field, value) {
     }
   }
   saving.delete(key);
+  saves += 1;
   if (failure) {
     failed.set(key, failure);
     if (current()?.id === id) active = field;
@@ -259,20 +262,23 @@ async function save(id, field, value) {
   else draw();
 }
 
+// Counts finished saves: a read sent before one may hold the state from before it.
+let saves = 0;
 let timer;
 async function poll() {
   clearTimeout(timer);
   if (!token) {
     $("status").dataset.is = "ended";
-    $("status").textContent = "Run `edgee annotate` in a terminal to open this page.";
+    $("status").textContent = "Run `edgee reflex annotate` in a terminal to open this page.";
     return;
   }
+  const sent = saves;
   try {
     const response = await request("/state");
     if (!response.ok) throw new Error(String(response.status));
     const next = await response.json();
-    // An answer on its way is newer than what was just read.
-    if (saving.size === 0) take(next);
+    // An answer on its way, or saved since this read was sent, is newer than what it says.
+    if (saving.size === 0 && saves === sent) take(next);
   } catch {
     if (connected) {
       connected = false;
@@ -307,4 +313,18 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-poll();
+// Spends the link's code for this daemon's credential. A spent or expired code leaves the one
+// this tab had, if any.
+async function redeem() {
+  const response = await fetch("/token", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code }),
+    redirect: "error",
+  });
+  if (!response.ok) return;
+  token = (await response.json()).token;
+  try { sessionStorage.setItem("reflex", token); } catch {}
+}
+
+(code ? redeem().catch(() => {}) : Promise.resolve()).then(poll);

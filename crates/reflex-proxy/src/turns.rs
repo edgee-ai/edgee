@@ -70,6 +70,9 @@ pub struct Prompt {
     /// The same fingerprint just before the previous developer message.
     previous_history: Option<u64>,
     pub text: String,
+    /// Whether the developer wrote it, not the agent on their side (a skill's body, a side
+    /// call): only the developer's go on the annotation page and count as `previous`.
+    pub by_developer: bool,
     /// The developer's message before this one.
     pub previous: Option<String>,
     /// The agent's last reply before this message.
@@ -92,6 +95,9 @@ enum Role {
 struct Message {
     role: Role,
     texts: Vec<String>,
+    /// It also hands tools' results back: its text is what the agent added mid-turn (Claude
+    /// Code's skill bodies), not the developer's.
+    with_results: bool,
 }
 
 impl Message {
@@ -100,11 +106,35 @@ impl Message {
         if role == Role::User {
             texts.retain(|t| !ADDED.iter().any(|added| t.starts_with(added)));
         }
-        Self { role, texts }
+        Self {
+            role,
+            texts,
+            with_results: false,
+        }
+    }
+
+    /// A Messages API user message, from its `content`.
+    fn user(content: &Value) -> Self {
+        Self {
+            with_results: content
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result")),
+            ..Self::new(Role::User, texts(content))
+        }
     }
 
     fn is_typed(&self) -> bool {
         self.role == Role::User && !self.texts.is_empty()
+    }
+
+    fn by_developer(&self) -> bool {
+        // Claude Code's quota probe is the whole text.
+        self.is_typed()
+            && !self.with_results
+            && self.texts[0] != "quota"
+            && !AGENT_TEXT
+                .iter()
+                .any(|agent| self.texts[0].starts_with(agent))
     }
 }
 
@@ -118,6 +148,31 @@ const ADDED: [&str; 7] = [
     "# AGENTS.md instructions",
     "<turn_aborted>",
     "<INSTRUCTIONS>",
+];
+
+/// How the messages agents write on the developer's side start, as the gateway tells them
+/// (`routing/labels/author.rs`, `routing/dynamic_routing/request.rs`): skills' bodies, work
+/// handed to another context, side calls and housekeeping. Labelled as turns, but not the
+/// developer's to annotate.
+const AGENT_TEXT: [&str; 18] = [
+    "Base directory for this skill",
+    "Complete assignment thoroughly",
+    "You are performing a CONTEXT CHECKPOINT",
+    "Another language model started to solve",
+    "Describe your most recent action",
+    "[SUGGESTION MODE",
+    "The user stepped away",
+    "<recap>",
+    "Generate a session title",
+    "Please write a brief title",
+    "<session>",
+    "<transcript>",
+    "The following is the Codex agent history",
+    "The coordinator sent a message",
+    "Another Claude session sent a message",
+    "[Your previous response had no visible output",
+    "[MESSAGE FROM NON-USER SOURCE",
+    "Read-only investigation of",
 ];
 
 impl Prompt {
@@ -181,7 +236,7 @@ impl Prompt {
         let mut previous_history = None;
         let mut reply = None;
         for message in before {
-            if message.is_typed() {
+            if message.by_developer() {
                 previous = Some(message);
                 previous_history = Some(history.finish());
                 reply = None;
@@ -197,6 +252,7 @@ impl Prompt {
             history: history.finish(),
             previous_history,
             text: last.texts.join("\n"),
+            by_developer: last.by_developer(),
             previous: previous.map(|m| m.texts.join("\n")),
             reply: reply.map(|m| m.texts.join("\n")),
         })
@@ -258,7 +314,7 @@ fn chat_messages(body: &Value) -> Option<Vec<Message>> {
             .as_array()?
             .iter()
             .filter_map(|m| match m["role"].as_str()? {
-                "user" => Some(Message::new(Role::User, texts(&m["content"]))),
+                "user" => Some(Message::user(&m["content"])),
                 "assistant" => Some(Message::new(Role::Assistant, texts(&m["content"]))),
                 "tool" | "function" => Some(Message::new(Role::User, Vec::new())),
                 _ => None,
@@ -441,6 +497,40 @@ mod tests {
         json!({"model": "m", "tools": [{"name": "Bash"}], "messages": messages})
             .to_string()
             .into_bytes()
+    }
+
+    #[test]
+    fn text_the_agent_adds_mid_turn_is_labelled_but_not_the_developers() {
+        let skill = json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "Launching skill: release"},
+            {"type": "text", "text": "Base directory for this skill: /x\n\nSteps"}
+        ]});
+        let asked = json!({"role": "user", "content": "release the crate"});
+        let call = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]});
+        let mid_turn = Prompt::from_request(&request(json!([asked, call, skill]))).unwrap();
+        assert!(!mid_turn.by_developer);
+        assert_eq!(mid_turn.previous.as_deref(), Some("release the crate"));
+
+        let done = json!({"role": "assistant", "content": "Released 1.2."});
+        let next = Prompt::from_request(&request(json!([
+            asked,
+            call,
+            skill,
+            done,
+            {"role": "user", "content": "thanks"}
+        ])))
+        .unwrap();
+        assert!(next.by_developer);
+        // The reply belongs to the developer's turn, which the next one follows.
+        let first = Prompt::from_request(&request(json!([asked]))).unwrap();
+        assert!(next.follows(&first));
+        assert_eq!(next.reply.as_deref(), Some("Released 1.2."));
+
+        let side_call = Prompt::from_request(&request(json!([
+            {"role": "user", "content": "[SUGGESTION MODE: suggest the next prompt]"}
+        ])))
+        .unwrap();
+        assert!(!side_call.by_developer);
     }
 
     #[test]

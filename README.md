@@ -124,10 +124,10 @@ When you finish, run `edgee stats` to check usage. For Codex, Cursor, Copilot, a
 see [Supported agents](#supported-agents).
 
 With Reflex Code installed on macOS or Linux, start an annotated session with
-`EDGEE_ANNOTATE=1 edgee launch claude`. In another terminal, run `edgee annotate`
+`EDGEE_ANNOTATE=1 edgee launch claude`. In another terminal, run `edgee reflex annotate`
 to open the shared page for all annotated sessions in your default browser.
 Annotation is browser-only and does not require the Claude Code mod or MCP injection.
-The page requires a private token. Run `edgee annotate` again after Reflex restarts.
+The page requires a private token. Run `edgee reflex annotate` again after Reflex restarts.
 
 ---
 

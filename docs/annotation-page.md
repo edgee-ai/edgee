@@ -22,7 +22,7 @@ flowchart LR
     gateway["Edgee gateway"]
     api["Edgee API"]
     browser["Browser tab"]
-    cli["edgee annotate"]
+    cli["edgee reflex annotate"]
 
     agent -- "model requests" --> proxy
     proxy -- "x-edgee-reflex, x-edgee-annotate: 1" --> gateway
@@ -31,8 +31,8 @@ flowchart LR
     proxy -- "POST /v1/label" --> dsock
     launch -- "POST /v1/sessions {id, page}<br/>every 60 s" --> dsock
     cli -- "GET /v1/page" --> dsock
-    cli -- "annotate.html redirect" --> browser
-    browser -- "GET /state, POST /answer<br/>Bearer token" --> board
+    cli -- "one-time link" --> browser
+    browser -- "POST /token {code}<br/>GET /state, POST /answer<br/>Bearer token" --> board
     board -- "GET /v1/page/state<br/>POST /v1/page/answer" --> sock
     sock --- page
     page -- "POST …/turn-annotations<br/>user token" --> api
@@ -113,6 +113,10 @@ A request starts a turn when it offers tools and its last message is text the de
 (agent-injected reminders and environment blocks removed), not a tool result
 ([`turns.rs`](../crates/reflex-proxy/src/turns.rs) `Prompt::from_api`).
 
+- **The developer's or the agent's.** Text the agent writes on the developer's side is labelled
+  but never put on the page or taken as the previous message: text sent with tool results
+  (Claude Code's skill bodies), and messages that open like the gateway's agent turns
+  (`AGENT_TEXT`: skills, handoffs, side calls, housekeeping).
 - **Retry or new turn.** `Prompt` carries a hash of the conversation before the message, seeded
   with the agent's conversation id and the body's `conversation` and `previous_response_id`
   (Responses API server-side history). An identical `Prompt` among the last 16 is a resend: it
@@ -138,15 +142,17 @@ A request starts a turn when it offers tools and its last message is text the de
   (DNS rebinding).
 - Each daemon start creates a new random token. `/state` and `/answer` require
   `Authorization: Bearer <token>`, compared in constant time. Static assets need no token.
-- `POST /answer` also requires a JSON content type and, when the browser sends `Origin`, the
-  board's own origin. Bodies are capped at 16 KiB. Every response is `no-store`, `nosniff`,
-  `no-referrer`, with a CSP that only allows the page's own assets and Edgee's font.
-- The link reaches the CLI only over the daemon's Unix socket (`GET /v1/page`), in a `0700`
-  folder. It is never in `Status` or lease responses. `edgee annotate` writes it to
-  `annotate.html` in that folder, replacing the file atomically, and opens the file, so the token
-  never appears in process arguments. The daemon removes the file when it stops.
-- The tab moves the token from the URL fragment to `sessionStorage` and clears the address bar.
-  A `401` clears it. Processes running as the same user can still obtain the token.
+- `POST /answer` and `POST /token` also require a JSON content type and, when the browser sends
+  `Origin`, the board's own origin. Bodies are capped at 16 KiB. Every response is `no-store`,
+  `nosniff`, `no-referrer`, with a CSP that only allows the page's own assets and Edgee's font.
+- `edgee reflex annotate` asks the daemon for a link over its Unix socket (`GET /v1/page`), in a
+  `0700` folder; links are never in `Status` or lease responses. Each link carries a new
+  one-time code in its fragment, which the page spends on `POST /token` for the token: single
+  use, 2 minutes, at most 8 outstanding. The code may show in the browser launcher's arguments,
+  so any browser can open the link, including sandboxed ones that cannot read hidden folders;
+  the CLI prints it too.
+- The tab keeps the token in `sessionStorage` and clears the address bar. A `401` clears it.
+  Processes running as the same user can still obtain the token.
 - Session sockets live in their own `0700` folders. Only labels and turn metadata go to the API,
   never message text. Messages and replies stay in memory, at most 50 turns per session.
 
@@ -167,7 +173,10 @@ proxy cannot run.
 - A session that does not answer `/state` within 2 s is left out of that read. A save waits up to
   10 s for the gateway request id, then sends without it; the API call times out after 20 s and
   the board after 35 s. A failed save shows an error with a retry; nothing is marked saved.
-- The page queues a choice made while that answer is saving and sends it next (newest wins).
+- The page queues a choice made while that answer is saving and sends it next (newest wins),
+  and ignores a `/state` read sent before a save finished.
+- A daemon whose model failed to load is not replaced on the 60 s lease renewal, which would
+  give the page a new token every minute; the next launch retries it.
 
 ## Deploy order
 

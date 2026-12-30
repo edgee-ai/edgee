@@ -13,7 +13,8 @@
 //! - `check` tests the installed model on this machine: the bundle's reference messages,
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
-//! - `stop` stops Reflex's daemon.
+//! - `annotate` opens the annotation page of annotated sessions in the browser; `stop` stops
+//!   Reflex's daemon.
 //!
 //! `edgee launch <agent>`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
 //! profile) or the organization runs Reflex, labels the session's turns with Reflex's daemon,
@@ -71,6 +72,9 @@ enum Action {
         #[arg(long)]
         model: Option<PathBuf>,
     },
+    /// Open the annotation page of your annotated sessions in your browser
+    #[cfg(unix)]
+    Annotate,
     /// Stop Reflex's daemon, which serves the model to your sessions (the next
     /// session starts it again)
     #[cfg(unix)]
@@ -114,8 +118,29 @@ pub async fn run(opts: Options) -> Result<()> {
             Ok(())
         }
         #[cfg(unix)]
+        Action::Annotate => annotate().await,
+        #[cfg(unix)]
         Action::Daemon => reflex::daemon::run().await,
     }
+}
+
+/// Opens the annotation page with a one-time link from the daemon. The page spends its code
+/// within seconds, so the browser launcher's arguments, visible to other users, grant nothing
+/// lasting; the link is printed too, for a browser that cannot be opened from here.
+#[cfg(unix)]
+async fn annotate() -> Result<()> {
+    let socket = reflex::daemon::socket()?;
+    let link = reflex_proxy::daemon::page_url(&socket)
+        .await
+        .context("Cannot reach Reflex. Start an annotated session first, e.g. `EDGEE_ANNOTATE=1 edgee launch claude`")?
+        .context("This Reflex daemon serves no annotation page. Run `edgee reflex stop`, then relaunch your annotated agent")?;
+    if open::that(&link).is_ok() {
+        println!("  {} the annotation page", style("Opening").green());
+    } else {
+        println!("  {} no browser could be started from here", style("!").yellow());
+    }
+    println!("  {}", style(format!("One-time link, for 2 minutes: {link}")).dim());
+    Ok(())
 }
 
 #[derive(Deserialize)]
