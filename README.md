@@ -27,6 +27,19 @@ On Windows, [run the Python playground locally](https://huggingface.co/edgee/ref
 or use the [hosted playground](https://huggingface.co/spaces/edgee/reflex-code).
 Use synthetic data on Hugging Face because the Space receives your input.
 
+### Classify a message over HTTP
+
+Run `edgee reflex serve` to keep Reflex Code loaded locally. From another terminal, try a request.
+
+```sh
+curl -sS http://127.0.0.1:8080/classify \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Add a regression test for duplicate payments."}'
+```
+
+See the [HTTP API reference](docs/cli.md#serve-reflex-code-over-http) for context, signal selection
+and device options.
+
 ## How Reflex Code reads a session
 
 **Reflex predicts the signals. You control the policy.** Reflex never calls a coding model or generates a reply.

@@ -13,8 +13,9 @@
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
 //! - `playground` installs Reflex Code if needed and opens a local browser UI.
-//! - `annotate` opens the annotation page of annotated sessions in the browser; `stop` stops
-//!   Reflex's daemon.
+//! - `serve` keeps Reflex Code warm behind an HTTP classification API.
+//! - `annotate` opens the shared annotation page in the browser.
+//! - `stop` stops Reflex's daemon.
 //!
 //! `edgee launch <agent>`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
 //! profile) or the organization runs Reflex, labels the session's turns with Reflex's daemon,
@@ -35,7 +36,9 @@ use sha2::{Digest, Sha256};
 use crate::api::ApiClient;
 use crate::reflex::{self, Bundle};
 
+mod local_model;
 mod playground;
+mod serve;
 
 #[derive(Debug, clap::Parser)]
 pub struct Options {
@@ -76,6 +79,8 @@ enum Action {
     },
     /// Open the local Reflex Code playground, downloading the model if needed (~1.21 GB)
     Playground(playground::Options),
+    /// Serve the Reflex Code HTTP API, downloading the model if needed (~1.21 GB)
+    Serve(serve::Options),
     /// Open the annotation page of your annotated sessions in your browser
     #[cfg(unix)]
     Annotate,
@@ -111,6 +116,7 @@ pub async fn run(opts: Options) -> Result<()> {
         }
         Action::Status => status().await,
         Action::Playground(options) => playground::run(options).await,
+        Action::Serve(options) => serve::run(options).await,
         Action::Rm { model } => remove(&reflex::models_dir(), &model),
         Action::Check { details, model } => check(model, details),
         #[cfg(unix)]

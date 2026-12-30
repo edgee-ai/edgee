@@ -4,11 +4,12 @@
 
 ## Local Reflex Code
 
-Use the official macOS or Linux build to run Reflex Code. The playground can install
-the model for you. To manage it explicitly, use these commands.
+Use the official macOS or Linux build to run Reflex Code. Both the playground and the
+HTTP server can install the model for you.
 
 ```sh
 edgee reflex playground          # Open the local playground
+edgee reflex serve               # Start the HTTP classification API
 edgee reflex status              # List installed models
 edgee reflex check --details     # Compare predictions with the reference set
 edgee reflex pull hf://edgee/reflex-code  # Optional explicit install
@@ -29,6 +30,56 @@ from the CLI and sends messages to the local classifier.
 The playground listens on `127.0.0.1` on a free port and stops with Ctrl+C.
 Use `--no-open` to print the URL without opening a browser or `--port 7860` to choose a port.
 
+### Serve Reflex Code over HTTP
+
+Run `edgee reflex serve` and wait for the listening address. The server loads the newest
+installed Reflex Code bundle, downloading the default model if needed, and warms it up
+before accepting requests. It works offline with an installed model. Use `--model PATH`
+or `EDGEE_REFLEX_MODEL` to select a local bundle and skip downloads. Stop it with Ctrl+C.
+
+From another terminal, check readiness and classify a follow-up message.
+
+```sh
+curl -sS http://127.0.0.1:8080/health
+
+curl -sS http://127.0.0.1:8080/classify \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "text": "It still charges me twice.",
+    "previous": "Fix duplicate payments on retry.",
+    "reply": "I added an idempotency key."
+  }'
+```
+
+- `GET /health` returns the status, model, device and supported question names.
+- `POST /classify` requires nonempty `text`. Include `previous` (developer message) or
+  `reply` (agent response) to classify feedback. The response includes the model,
+  device, `signals` with confidence scores and probabilities, inference time in `ms`
+  and `tokens` processed across all passes, including the model's questions.
+- To reduce inference work, request only the signals you need. For example,
+  `{"text":"Fix a typo","questions":["capability"]}` asks only for the complexity tier.
+  Omit `questions` to get all available signals for the input.
+
+The API limits the JSON body to 64 KiB and `text` to the bundle’s character limit
+(4,000 for Reflex Code 0.2.1). Each inference pass can process up to 4,096 tokens,
+including the selected questions and candidate answers. The model trims history
+to the bundle’s limits and skips it for questions about the current message alone.
+The response’s `tokens` total can exceed 4,096 across multiple passes. On HTTP 413,
+shorten the input or request fewer questions.
+
+One request runs at a time and up to eight wait. Retry with backoff on HTTP 429.
+
+The default device setting is `auto`. Official Apple Silicon builds prefer Metal
+(float16) and fall back to CPU (float32) if GPU initialization fails. Other official
+builds with Reflex use CPU. Use `--device cpu` or `--device gpu` to require a specific
+device. The flag overrides `EDGEE_REFLEX_DEVICE`.
+
+The server binds to `127.0.0.1:8080` by default. Change the port with `--port`, or use
+`--port 0` for a free port. Use `--host` with a different IP address only on a trusted
+network. **The API has no authentication or TLS.** Anyone who can reach the server
+can run inference. Use a protected reverse proxy for remote access. The API rejects
+requests with an `Origin` header and does not forward prompts to a model provider.
+
 ### Data Sensitivity (Beta)
 
 If the bundle defines `data_sensitivity` with the two labels `standard` and `restricted`,
@@ -39,7 +90,7 @@ latest developer message and the previous exchange when available.
 When Reflex Code is active in `edgee launch`, the CLI can send `standard` or `restricted`
 to Edgee Gateway with the other turn labels. The signal can miss sensitive data and does
 not block requests or enforce a routing policy. Set `REFLEX_SENSITIVITY=0` before running
-`edgee launch` or `edgee reflex playground` to disable it. `edgee reflex check` always
+`edgee launch`, `edgee reflex serve` or `edgee reflex playground` to disable it. `edgee reflex check` always
 verifies the bundle’s original questions.
 
 ## Installation options

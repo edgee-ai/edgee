@@ -25,6 +25,7 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 
 pub use encode::Encoded;
+pub(crate) use encode::PassTooLong;
 use head::{Head, HeadConfig};
 use qwen3::{Backbone, Config};
 use reflex_proxy::session::Labeller;
@@ -292,7 +293,9 @@ pub struct Capability {
 pub struct Bundle {
     pub manifest: Manifest,
     tokenizer: Tokenizer,
-    readout_id: u32,
+    prefix: Vec<u32>,
+    branches: BTreeMap<String, encode::Question>,
+    max_pass_tokens: Option<usize>,
     backbone: Backbone,
     head: Head,
 }
@@ -526,6 +529,14 @@ impl Labeller for Bundle {
     }
 }
 
+fn token_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
+    Ok(tokenizer
+        .encode(text, false)
+        .map_err(|e| anyhow::anyhow!("Reflex: tokenizing: {e}"))?
+        .get_ids()
+        .to_vec())
+}
+
 impl Bundle {
     /// Load the bundle in `dir` on `device`, running the backbone in `dtype` (the head always
     /// runs in float32 on the CPU: it is tiny).
@@ -538,6 +549,31 @@ impl Bundle {
         let readout_id = tokenizer
             .token_to_id(&manifest.readout_token)
             .with_context(|| format!("Reflex: the tokenizer has no {}", manifest.readout_token))?;
+
+        // Only the input state changes between requests. The fallback sensitivity
+        // prompt has identical tokens whether it reads a message or an exchange.
+        let prefix = token_ids(&tokenizer, &manifest.prefix)?;
+        let extra = (manifest.sensitivity_source() == Some(SensitivitySource::Space))
+            .then(|| sensitivity_question(false));
+        let mut branches = BTreeMap::new();
+        for q in manifest.questions.iter().chain(extra.iter()) {
+            let prompt = manifest
+                .question_template
+                .replace("{instructions}", &q.instructions);
+            let mut asked = token_ids(&tokenizer, &prompt)?;
+            asked.push(readout_id);
+            let mut candidates = Vec::with_capacity(q.candidates.len());
+            for (i, candidate) in q.candidates.iter().enumerate() {
+                let text = manifest
+                    .answer_template
+                    .replace("{i}", &i.to_string())
+                    .replace("{text}", candidate);
+                let mut ids = token_ids(&tokenizer, &text)?;
+                ids.push(readout_id);
+                candidates.push(ids);
+            }
+            branches.insert(q.name.clone(), (asked, candidates));
+        }
 
         let config_path = dir.join("config.json");
         let config: Config = serde_json::from_str(
@@ -563,24 +599,22 @@ impl Bundle {
         Ok(Self {
             manifest,
             tokenizer,
-            readout_id,
+            prefix,
+            branches,
+            max_pass_tokens: None,
             backbone,
             head,
         })
     }
 
-    /// Count raw user input before expanding it into questions and attention masks.
-    pub(crate) fn input_tokens(&self, text: &str) -> Result<usize> {
-        Ok(self.token_ids(text)?.len())
+    pub(crate) fn with_max_pass_tokens(mut self, limit: usize) -> Self {
+        self.max_pass_tokens = Some(limit);
+        self
     }
 
-    fn token_ids(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| anyhow::anyhow!("Reflex: tokenizing: {e}"))?
-            .get_ids()
-            .to_vec())
+    /// Count raw user input before expanding it into questions and attention masks.
+    pub(crate) fn input_tokens(&self, text: &str) -> Result<usize> {
+        Ok(token_ids(&self.tokenizer, text)?.len())
     }
 
     /// The questions that read `reads`, in the manifest's order.
@@ -628,29 +662,17 @@ impl Bundle {
 
     /// `state` after the prefix, then each of `questions` with its candidates.
     fn encode_for(&self, state: &str, questions: &[&Question]) -> Result<Encoded> {
-        let m = &self.manifest;
-        let mut shared = self.token_ids(&m.prefix)?;
-        shared.extend(self.token_ids(state)?);
+        let mut shared = self.prefix.clone();
+        shared.extend(token_ids(&self.tokenizer, state)?);
         let mut asked_questions = Vec::with_capacity(questions.len());
         for q in questions {
-            let mut asked = self.token_ids(
-                &m.question_template
-                    .replace("{instructions}", &q.instructions),
-            )?;
-            asked.push(self.readout_id);
-            let mut branches = Vec::with_capacity(q.candidates.len());
-            for (i, candidate) in q.candidates.iter().enumerate() {
-                let text = m
-                    .answer_template
-                    .replace("{i}", &i.to_string())
-                    .replace("{text}", candidate);
-                let mut ids = self.token_ids(&text)?;
-                ids.push(self.readout_id);
-                branches.push(ids);
-            }
-            asked_questions.push((asked, branches));
+            let branch = self
+                .branches
+                .get(&q.name)
+                .context("Reflex: unknown question")?;
+            asked_questions.push(branch.clone());
         }
-        Ok(encode::tree(shared, asked_questions))
+        Ok(encode::tree(shared, asked_questions, self.max_pass_tokens)?)
     }
 
     /// Each question's answer probabilities for an encoded message, in the manifest's order.
