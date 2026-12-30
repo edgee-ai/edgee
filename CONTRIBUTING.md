@@ -5,17 +5,18 @@ The CLI is open source under the [Apache 2.0 license](LICENSE).
 
 ## Scope of this repository
 
-The CLI launches coding agents through Edgee Gateway. You can build and contribute to the CLI
-without access to the Reflex Code research preview.
+The CLI runs Reflex Code locally and launches coding agents through Edgee Gateway.
+You can build the CLI and try the playground without an Edgee account.
 
 - **CLI contributions** include new launch targets, authentication, profiles, settings, session
   stats, aliases, the Claude Code mod, the local relay, platform fixes and documentation.
-- **Edgee Gateway** applies routing, fallbacks and other policies. The CLI exposes controls
+- **Edgee Gateway** handles routing, fallbacks and tool-result trimming. The CLI exposes controls
   for these features. The underlying implementation lives in a separate proprietary service
   available in Edgee’s cloud or as a licensed [on-premise deployment](https://www.edgee.ai/on-premise).
-- **[Reflex Code](https://www.edgee.ai/reflex-code)** is Edgee’s first Reflex Model for coding agents.
-  It classifies tasks and interprets developer feedback locally. Model training and weights are
-  outside the scope of this repository.
+- **[Reflex Code](https://huggingface.co/edgee/reflex-code)** is Edgee’s first Reflex Model for coding agents.
+  The Rust classifier, model management commands and local playground belong here.
+  The weights and [hosted interface](https://huggingface.co/spaces/edgee/reflex-code/tree/main)
+  live on Hugging Face.
 
 See [AGENTS.md](AGENTS.md) for product context, the CLI surface, the repository map and conventions.
 
@@ -54,7 +55,8 @@ Or, to dogfood a local build without replacing an installed release, `make insta
 ## Run the CLI in development
 
 ```bash
-# Run directly with cargo (no install step required)
+# Run directly with Cargo (no install step required)
+cargo run -- reflex playground  # macOS and Linux
 cargo run -- launch claude
 cargo run -- stats
 ```
@@ -111,17 +113,18 @@ three separate concerns with rules. Read
 [`src/commands/launch/README.md`](src/commands/launch/README.md) before adding an agent — it has the
 naming convention, the current catalogue, a step-by-step checklist, and the anti-patterns to avoid.
 
-## Tool-result trimming strategies
-
-Tool-output trimmers live in the gateway repo under
-[`tool-result-trimming/`](https://github.com/edgee-ai/gateway/tree/develop/tool-result-trimming).
-See [`tool-result-trimming/README.md`](https://github.com/edgee-ai/gateway/blob/develop/tool-result-trimming/README.md)
-for how to add a new strategy.
-
 ## Repository layout
 
 See the [Repository layout](README.md#repository-layout) section in the README for the source tree
 and purpose table.
+
+## Dependency security
+
+[Dependabot](.github/dependabot.yml) is configured for security-only Cargo dependency
+PRs. Routine version bumps are disabled. Keep the dependency graph, Dependabot
+alerts, and security updates enabled in GitHub repository settings. The config
+must be merged into the default branch (`main`) to apply.
+See [GitHub's setup guide](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/configure-security-updates).
 
 ## License
 
