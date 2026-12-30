@@ -1,6 +1,5 @@
 "use strict";
 
-const BASE = document.currentScript.dataset.base;
 const POLL_MS = 1500;
 const QUESTIONS = [
   { field: "tier", ask: "Difficulty", values: ["low", "medium", "high", "max"] },
@@ -52,7 +51,7 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
-const reflexIcon = (alt = "") => el("img", { src: `${BASE}/reflex-icon.svg`, alt });
+const reflexIcon = (alt = "") => el("img", { src: "/reflex-icon.svg", alt });
 
 function select(id) {
   selected = id;
@@ -203,7 +202,7 @@ async function save(id, field, value) {
   if (turn?.id === id) active = unanswered(turn)?.field ?? field;
   draw();
   try {
-    const response = await fetch(`${BASE}/answer`, {
+    const response = await fetch("/answer", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ turnId: id, field, value }),
@@ -227,7 +226,7 @@ async function poll() {
   try {
     // In view only while the developer looks at it: a window left open elsewhere is not.
     const inView = !document.hidden && document.hasFocus();
-    const response = await fetch(`${BASE}/state?visible=${inView ? 1 : 0}`);
+    const response = await fetch(`/state?visible=${inView ? 1 : 0}`);
     if (!response.ok) throw new Error(String(response.status));
     const next = await response.json();
     // An answer on its way is newer than what was just read.

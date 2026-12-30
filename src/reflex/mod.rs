@@ -282,40 +282,41 @@ pub fn installed_in(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>>
     Ok(found)
 }
 
-/// Reflex for one Claude Code session (`edgee launch claude`): its local proxy
-/// ([`crate::local_proxy`]) labelling each turn with Reflex's daemon serving `bundle`, started
-/// if needed and shared by every session ([`daemon`]); a turn that starts before the model is
-/// ready gets no label.
+/// Start the session proxy and renew its daemon lease until the agent exits.
 #[cfg(unix)]
 pub async fn start(
     bundle: PathBuf,
     gateway: &str,
     used: crate::local_proxy::Use,
+    page: Option<crate::local_proxy::PageConfig<'_>>,
 ) -> Result<crate::local_proxy::LocalProxy> {
     let lease = uuid::Uuid::new_v4().to_string();
     let joined = daemon::ensure(&bundle, &lease, 0, None).await?;
     let status = joined.status;
     let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
-    let proxy =
-        crate::local_proxy::LocalProxy::serve(used.session(Session::ready(remote)), gateway)?;
+    let loading = !status.is_ready();
+    let mut session = used.session(Session::ready(remote));
+    let mut page_url = None;
+    if let (Some(config), Some(url)) = (page, status.page) {
+        match reflex_proxy::page::Page::new(url, config.api, config.agent_without_mod) {
+            Ok(page) => {
+                page_url = Some(page.url());
+                session = session.with_page(page);
+            }
+            Err(e) => eprintln!("  Annotation page not started: {e:#}"),
+        }
+    }
+    let proxy = crate::local_proxy::LocalProxy::serve(session, gateway)?;
+    let socket = page_url.as_ref().map(|_| proxy.socket.clone());
     let info = crate::local_proxy::ReflexInfo {
-        run: status.run.clone(),
-        device: Some(status.device.clone()),
-        loading: !status.is_ready(),
+        loading,
+        run: status.run,
+        device: Some(status.device),
+        page_url,
         shared: joined.shared,
     };
-    let socket = std::sync::Arc::new(std::sync::OnceLock::new());
-    let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease.clone(), socket.clone()));
-    // A daemon from before the page has none: the session goes without.
-    let page = status.page.clone().map(|url| crate::local_proxy::PageHost {
-        url,
-        register: Box::new(move |page: PathBuf| {
-            if socket.set(page.clone()).is_ok() {
-                tokio::spawn(async move { daemon::register(&lease, &page).await });
-            }
-        }),
-    });
-    Ok(proxy.with_reflex(info, Some(keep_alive), page))
+    let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease, socket));
+    Ok(proxy.with_reflex(info, Some(keep_alive)))
 }
 
 /// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session
@@ -330,7 +331,7 @@ pub fn simulated(
         run: "simulated".into(),
         ..Default::default()
     };
-    Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None, None))
+    Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None))
 }
 
 /// The Mac's GPU, when this build can use one (the `reflex-metal` feature).

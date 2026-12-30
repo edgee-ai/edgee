@@ -247,7 +247,13 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             annotating,
             org_reflex,
         };
-        super::org_reflex::start_local_proxy(&gateway_url, used, reflex_sources.as_ref()).await
+        // The mod can enable annotation later, even when it starts switched off.
+        let page = use_mcp.then(|| crate::local_proxy::PageConfig {
+            api: super::mcp::page_api(token, &session_id),
+            agent_without_mod: None,
+        });
+        super::org_reflex::start_local_proxy(&gateway_url, used, reflex_sources.as_ref(), page)
+            .await
     } else {
         None
     };
@@ -259,22 +265,6 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     if let Some(proxy) = &local_proxy {
         cmd.env("EDGEE_REFLEX_SOCKET", &proxy.socket)
             .env("ANTHROPIC_BASE_URL", &proxy.base_url);
-        // The mod tells the page which turns there are: no mod, nothing to show. It can switch
-        // annotation on later, so the page is there even when the session starts without.
-        // Without Reflex there is no page: the band asks alone.
-        if use_mcp {
-            let page = proxy.open_page(super::mcp::page_api(token, &session_id), |page| page);
-            match page {
-                Ok(Some(url)) if annotating => {
-                    eprintln!("  {} {url}", console::style("Annotate in your browser:").dim());
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!(
-                    "  {} {e:#}",
-                    console::style("Annotation page not started:").yellow()
-                ),
-            }
-        }
     }
     if direct {
         cmd.env_remove("EDGEE_REFLEX_SOCKET");

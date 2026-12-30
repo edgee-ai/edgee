@@ -235,13 +235,11 @@ impl Daemon {
     fn pages(&self) -> Vec<Registered> {
         let now = Instant::now();
         let leases = self.leases.lock().unwrap();
-        let mut pages: Vec<Registered> = leases
+        leases
             .iter()
             .filter(|(_, held)| held.until > now)
             .filter_map(|(id, held)| Some((id.clone(), held.page.clone()?)))
-            .collect();
-        pages.sort();
-        pages
+            .collect()
     }
 
     /// Renews lease `id`; `page`, when given, is where its annotated turns are read from then on.
@@ -621,13 +619,13 @@ mod tests {
             Some(url.as_str())
         );
         // Session a has a page, its turn on it; b does not.
-        let session = crate::session::Session::ready(Simulated);
         let api = crate::page::Api {
             url: "http://127.0.0.1:1".into(),
             headers: HashMap::new(),
             session_id: "sess-a".into(),
         };
-        session.open_page(crate::page::Page::new(url.clone(), api).unwrap());
+        let page = crate::page::Page::new(url.clone(), api, None).unwrap();
+        let session = crate::session::Session::ready(Simulated).with_page(page);
         let turn = json!({"turns": [{"turnId": "t1", "startedAt": "2026-01-01T00:00:00.000Z"}]});
         session.sync_page(serde_json::from_value(turn).unwrap());
         let mine = dir.path().join("session.sock");

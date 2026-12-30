@@ -71,7 +71,7 @@ impl Board {
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |r| {
                     let (board, registered) = (board.clone(), registered.clone());
-                    async move { Ok::<_, Infallible>(board.handle(r, registered()).await) }
+                    async move { Ok::<_, Infallible>(board.handle(r, &*registered).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
@@ -80,11 +80,11 @@ impl Board {
         }
     }
 
-    /// Answers a browser's `request`, for the `sessions` registered.
+    /// Only data requests need a snapshot of the daemon's registered sessions.
     async fn handle(
         &self,
         request: Request<Incoming>,
-        sessions: Vec<Registered>,
+        registered: &impl Fn() -> Vec<Registered>,
     ) -> Response<Full<Bytes>> {
         let (parts, body) = request.into_parts();
         let given = |name| parts.headers.get(name).and_then(|v| v.to_str().ok());
@@ -92,15 +92,11 @@ impl Board {
         if given(header::HOST) != Some(host) {
             return not_found();
         }
-        let route = match parts.uri.path() {
-            "/" => "",
-            path => path,
-        };
-        match (&parts.method, route) {
-            (&Method::GET, "") => {
-                let html = include_str!("../assets/page.html").replace("{{base}}", "");
-                respond(StatusCode::OK, "text/html; charset=utf-8", html.into())
-            }
+        match (&parts.method, parts.uri.path()) {
+            (&Method::GET, "/") => asset(
+                "text/html; charset=utf-8",
+                include_bytes!("../assets/page.html"),
+            ),
             (&Method::GET, "/page.css") => asset("text/css", include_bytes!("../assets/page.css")),
             (&Method::GET, "/page.js") => {
                 asset("text/javascript", include_bytes!("../assets/page.js"))
@@ -123,7 +119,7 @@ impl Board {
                     Some("visible=0") => Some(false),
                     _ => None,
                 };
-                reply(StatusCode::OK, merged(&sessions, visible).await)
+                reply(StatusCode::OK, merged(registered(), visible).await)
             }
             (&Method::POST, "/answer") => {
                 // A form on another site can post here, but not as JSON, and it says its origin.
@@ -135,7 +131,7 @@ impl Board {
                 let Ok(body) = Limited::new(body, MAX_BODY).collect().await else {
                     return refuse(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
                 };
-                answer(&sessions, &body.to_bytes()).await
+                answer(registered(), &body.to_bytes()).await
             }
             _ => not_found(),
         }
@@ -143,14 +139,14 @@ impl Board {
 }
 
 /// Hands an answer to the session whose turn it is; every session's turns after it.
-async fn answer(sessions: &[Registered], body: &[u8]) -> Response<Full<Bytes>> {
+async fn answer(sessions: Vec<Registered>, body: &[u8]) -> Response<Full<Bytes>> {
     let Ok(mut given) = serde_json::from_slice::<Value>(body) else {
         return refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Expected a turn, a field and a value",
         );
     };
-    let id = given["turnId"].as_str().unwrap_or_default().to_string();
+    let id = given["turnId"].as_str().unwrap_or_default();
     let Some((lease, turn_id)) = id.split_once(':') else {
         return refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -176,14 +172,14 @@ async fn answer(sessions: &[Registered], body: &[u8]) -> Response<Full<Bytes>> {
 
 /// Every session's turns, oldest first, as the page draws them; tells each whether the page is
 /// `visible`, when it says.
-async fn merged(sessions: &[Registered], visible: Option<bool>) -> Value {
+async fn merged(sessions: Vec<Registered>, visible: Option<bool>) -> Value {
     let path = match visible {
         Some(true) => "http://reflex/v1/page/state?visible=1",
         Some(false) => "http://reflex/v1/page/state?visible=0",
         None => "http://reflex/v1/page/state",
     };
     let mut asked = tokio::task::JoinSet::new();
-    for (lease, socket) in sessions.iter().cloned() {
+    for (lease, socket) in sessions {
         asked.spawn(async move {
             let said = ask(&socket, STATE_TIMEOUT, |client| client.get(path)).await;
             (lease, said)
@@ -200,12 +196,15 @@ async fn merged(sessions: &[Registered], visible: Option<bool>) -> Value {
     // No session yet: nothing is off, there is just nothing to label.
     let mut annotating = views.is_empty();
     let mut turns = Vec::new();
-    for (lease, view) in views {
+    for (lease, mut view) in views {
         let agent = view["agent"].as_str().unwrap_or("your agent").to_string();
         annotating |= view["annotating"] == true;
-        for mut turn in view["turns"].as_array().cloned().unwrap_or_default() {
+        let Value::Array(session_turns) = view["turns"].take() else {
+            continue;
+        };
+        for mut turn in session_turns {
             let id = turn["id"].as_str().unwrap_or_default();
-            turn["id"] = json!(format!("{lease}:{id}"));
+            turn["id"] = Value::String(format!("{lease}:{id}"));
             turn["agent"] = json!(agent);
             turns.push(turn);
         }
@@ -217,12 +216,14 @@ async fn merged(sessions: &[Registered], visible: Option<bool>) -> Value {
         let at = turn["startedAt"].as_str().unwrap_or_default();
         OffsetDateTime::parse(at, &Rfc3339).ok()
     };
-    turns.sort_by_key(started);
+    turns.sort_by_cached_key(started);
     let agent = match agents.as_slice() {
-        [one] => one.clone(),
-        _ => "your agent".to_string(),
+        [one] => one.as_str(),
+        _ => "your agent",
     };
-    json!({"agent": agent, "agents": agents, "annotating": annotating, "turns": turns})
+    let mut state = json!({"agent": agent, "agents": agents, "annotating": annotating});
+    state["turns"] = Value::Array(turns);
+    state
 }
 
 /// Asks the session on `socket`: its answer's status and body.

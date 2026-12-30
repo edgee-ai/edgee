@@ -13,8 +13,8 @@
 //! [`CLAIM_GRACE`] before the mod asked, or else the next one to start. Two turns with the same
 //! message ("continue") are then two turns, each with its own label and request id, whichever of
 //! the mod and the request comes first. Other agents have no mod: their turns are labelled, and
-//! the annotation page claims them as they start, when there is one ([`Turns::begin_as`]). Texts stay in this process's memory, for the session's recent turns, and
-//! are never logged.
+//! the annotation page claims them as they start when annotation is enabled.
+//! Recent turns stay in memory and are never logged.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -352,19 +352,19 @@ pub struct Begun {
     pub request: RequestId,
 }
 
-/// What is known by now of a claimed turn.
-pub struct Snapshot {
-    pub prompt: Prompt,
+/// Share the prompt with the labeller and page instead of copying it on every poll.
+pub(crate) struct Snapshot {
+    pub prompt: Arc<Prompt>,
     /// None until Reflex has answered.
     pub label: Option<Labelled>,
     pub request_id: Option<String>,
 }
 
 struct Entry {
-    prompt: Prompt,
+    prompt: Arc<Prompt>,
     label: Pending,
     begun: Instant,
-    /// The mod's id for the turn, once it claimed it.
+    /// Assigned by the mod or by the proxy for agents without one.
     claimed: Option<String>,
     request: RequestId,
 }
@@ -381,11 +381,11 @@ impl Turns {
     /// where its request id goes. A turn already recorded (Claude Code sent the request again)
     /// has no sender.
     pub fn begin(&self, prompt: Prompt) -> Begun {
-        self.begin_as(prompt, None)
+        self.begin_as(Arc::new(prompt), None)
     }
 
     /// [`Turns::begin`], a new turn being claimed as `turn_id` from the start.
-    pub fn begin_as(&self, prompt: Prompt, turn_id: Option<String>) -> Begun {
+    pub(crate) fn begin_as(&self, prompt: Arc<Prompt>, turn_id: Option<String>) -> Begun {
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries
             .iter()
@@ -469,7 +469,7 @@ impl Turns {
     }
 
     /// The turn claimed as `turn_id`, as it stands.
-    pub fn claimed(&self, turn_id: &str) -> Option<Snapshot> {
+    pub(crate) fn claimed(&self, turn_id: &str) -> Option<Snapshot> {
         let entries = self.entries.lock().unwrap();
         let entry = entries
             .iter()

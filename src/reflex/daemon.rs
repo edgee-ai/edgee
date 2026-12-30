@@ -19,7 +19,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -290,20 +289,20 @@ async fn replace(socket: &Path) {
     }
 }
 
-/// Holds the session's lease while it runs: renews it every [`daemon::HEARTBEAT`]; starts a
-/// new daemon when none answers (it crashed, or was stopped); and switches a daemon set up
-/// otherwise than this launch wants once this session is the last one holding it. Once the
-/// session has an annotation page, each renewal names its socket, `page`: a new daemon puts its
-/// turns back on the page at the first.
-pub async fn keep_alive(bundle: PathBuf, lease: String, page: Arc<OnceLock<PathBuf>>) {
+/// Register the session's page socket immediately and on each renewal, including after a
+/// daemon restart. A session without a page already took its lease in `ensure`.
+pub async fn keep_alive(bundle: PathBuf, lease: String, page: Option<PathBuf>) {
     let Ok(socket) = socket() else { return };
     let run = run_of(&bundle);
+    let page = page.as_deref();
+    if page.is_some() {
+        let _ = daemon::renew(&socket, &lease, page).await;
+    }
     loop {
         tokio::time::sleep(daemon::HEARTBEAT).await;
         let Ok(setting) = SessionDevice::from_env().map(SessionDevice::name) else {
             return;
         };
-        let page = page.get().map(PathBuf::as_path);
         match daemon::renew(&socket, &lease, page).await {
             Ok(status) => {
                 if decide(&status, &run, setting, 1) == Decision::Replace {
@@ -314,14 +313,6 @@ pub async fn keep_alive(bundle: PathBuf, lease: String, page: Arc<OnceLock<PathB
                 let _ = ensure(&bundle, &lease, 0, page).await;
             }
         }
-    }
-}
-
-/// Puts session `lease`'s turns on the annotation page now, read on its socket, `page`, rather
-/// than at its next renewal.
-pub async fn register(lease: &str, page: &Path) {
-    if let Ok(socket) = socket() {
-        let _ = daemon::renew(&socket, lease, Some(page)).await;
     }
 }
 

@@ -96,7 +96,7 @@ export function register(on: On) {
     await restoreView($);
     // A resumed session keeps the annotation it had: launch's new proxy hears it.
     void tellProxy($, (await annotationState($)).on).catch(() => {});
-    // And its page is this launch's, at another address.
+    // A resumed session must rediscover the daemon's page through its new proxy.
     if ((await annotationState($)).page) await updateAnnotation($, (a) => ({ ...a, page: undefined }));
     return result;
   });
@@ -1074,9 +1074,8 @@ async function currentSurvey($: $): Promise<{ survey: EdgeeSurvey; turn: EdgeeAn
   return null;
 }
 
-// The annotation page, which Reflex's daemon serves to the browser for every session, reading each from its
-// launch.s proxy: the mod tells the proxy the turns and the answers given here (and the reply to a turn that just ended, which stays on this machine), and hears the answers
-// given there, already saved, and whether the page is in view.
+// Exchange turn state with this launch's proxy. Replies stay local. Browser answers
+// have already been saved, so apply them without sending them to Edgee again.
 async function syncPage($: $, reply?: { turnId: string; text: string }): Promise<void> {
   const socketPath = await $.env.get("EDGEE_REFLEX_SOCKET");
   if (!socketPath) return;

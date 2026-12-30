@@ -9,9 +9,8 @@
 //! and whether the page is in view, in which case the band stays quiet. A turn's message and
 //! Reflex's label come from [`Turns`].
 //!
-//! Agents other than Claude Code have no mod ([`Page::without_mod`]): the page lists the turns
-//! the proxy sees start ([`Page::started`]), under the time it saw them. The reply to a turn is
-//! known once the next message carries it.
+//! For agents without a mod, the proxy reports new turns ([`Page::started`]). The next
+//! request carries the previous reply in its conversation history.
 //!
 //! An answer given here is saved like the mod's, through the Edgee API's `annotateTurn` and
 //! with a mod under the turn start it saw, so both write the same row. Only labels are sent.
@@ -153,26 +152,17 @@ pub struct Page {
 }
 
 impl Page {
-    /// The session's part of the page at `url`, saving its answers to `api`.
-    pub fn new(url: String, api: Api) -> Result<Self> {
+    /// Claude Code's mod supplies turn IDs. For other agents the proxy generates them.
+    pub fn new(url: String, api: Api, agent_without_mod: Option<&str>) -> Result<Self> {
         Ok(Self {
             url,
-            agent: "Claude Code".to_string(),
-            turn_counter: None,
+            agent: agent_without_mod.unwrap_or("Claude Code").to_owned(),
+            turn_counter: agent_without_mod.map(|_| AtomicUsize::new(0)),
             api,
             client: reqwest::Client::builder().timeout(SAVE_TIMEOUT).build()?,
             turns: Mutex::default(),
             in_view: Mutex::default(),
         })
-    }
-
-    /// The same page for `agent`, which has no mod: it lists the turns the proxy sees start.
-    pub fn without_mod(self, agent: &str) -> Self {
-        Self {
-            agent: agent.to_string(),
-            turn_counter: Some(AtomicUsize::new(0)),
-            ..self
-        }
     }
 
     /// The id of a turn about to start; None when the mod gives them.
@@ -270,7 +260,7 @@ impl Page {
             .lock()
             .unwrap()
             .is_some_and(|at| at.elapsed() < IN_VIEW);
-        json!({"url": self.url(), "inView": in_view, "answers": answers})
+        json!({"url": self.url, "inView": in_view, "answers": answers})
     }
 
     /// The session's turns as the page draws them. `visible` is whether the page is in view,
@@ -281,31 +271,6 @@ impl Page {
             Some(false) => *self.in_view.lock().unwrap() = None,
             None => {}
         }
-        self.state(observed, annotating)
-    }
-
-    /// Takes the answer given on the page, `body`: the session's turns after it, or why it was
-    /// not saved.
-    pub(crate) async fn give(
-        &self,
-        body: &[u8],
-        observed: &Turns,
-        annotating: bool,
-    ) -> (StatusCode, Value) {
-        let Ok(given) = serde_json::from_slice::<Given>(body) else {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"detail": "Expected a turn, a field and a value"}),
-            );
-        };
-        match self.answer(given, observed).await {
-            Ok(()) => (StatusCode::OK, self.state(observed, annotating)),
-            Err(e) => (StatusCode::BAD_GATEWAY, json!({"detail": format!("{e:#}")})),
-        }
-    }
-
-    /// The session's turns as the page draws them.
-    fn state(&self, observed: &Turns, annotating: bool) -> Value {
         let turns = self.turns.lock().unwrap();
         let turns: Vec<Value> = turns
             .iter()
@@ -333,7 +298,23 @@ impl Page {
                 })
             })
             .collect();
-        json!({"agent": self.agent, "annotating": annotating, "turns": turns})
+        let mut state = json!({"agent": self.agent, "annotating": annotating});
+        state["turns"] = Value::Array(turns);
+        state
+    }
+
+    /// The board refreshes all sessions after a save, so only acknowledge the write here.
+    pub(crate) async fn give(&self, body: &[u8], observed: &Turns) -> (StatusCode, Value) {
+        let Ok(given) = serde_json::from_slice::<Given>(body) else {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"detail": "Expected a turn, a field and a value"}),
+            );
+        };
+        match self.answer(given, observed).await {
+            Ok(()) => (StatusCode::OK, json!({})),
+            Err(e) => (StatusCode::BAD_GATEWAY, json!({"detail": format!("{e:#}")})),
+        }
     }
 
     /// Saves an answer, then keeps it for the page and the mod.
@@ -495,7 +476,7 @@ fn cut(text: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::sync::Arc;
 
@@ -544,19 +525,24 @@ mod tests {
         (address, kept)
     }
 
-    /// Serves `session`'s socket, and the annotation page in front of it, the session as `s1`:
-    /// the page's address.
-    async fn board(session: &Session) -> String {
-        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-        let socket = dir.path().join("reflex.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        tokio::spawn(session.clone().serve_unix(listener));
+    /// Serve one session under lease `s1`, keeping its private directory until shutdown.
+    async fn board(api: Api, agent_without_mod: Option<&str>) -> (Session, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let board = Board::new(&origin);
-        let url = board.url();
-        tokio::spawn(board.serve(listener, move || vec![("s1".to_string(), socket.clone())]));
-        url
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let board = Board::new(&url);
+        let page = Page::new(url.clone(), api, agent_without_mod).unwrap();
+        let session = Session::ready(Simulated).with_page(page);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reflex.sock");
+        let unix = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(session.clone().serve_unix(unix));
+        tokio::spawn(async move {
+            let _dir = dir;
+            board
+                .serve(listener, move || vec![("s1".to_string(), socket.clone())])
+                .await;
+        });
+        (session, url)
     }
 
     fn sync(session: &Session, body: Value) -> Value {
@@ -572,7 +558,6 @@ mod tests {
     async fn session(api_answer: Value) -> (Session, String, Seen, Seen) {
         let (gateway, forwarded) = server(json!({})).await;
         let (api, saved) = server(api_answer).await;
-        let session = Session::ready(Simulated);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let api = Api {
@@ -580,8 +565,7 @@ mod tests {
             headers: HashMap::from([("Authorization".to_string(), "Bearer me".to_string())]),
             session_id: "sess-1".into(),
         };
-        let page = Page::new(board(&session).await, api).unwrap();
-        let url = session.open_page(page);
+        let (session, url) = board(api, None).await;
         tokio::spawn(
             Proxy::new(&gateway, session.clone())
                 .unwrap()
@@ -690,21 +674,16 @@ mod tests {
         let url = board.url();
         let mut registered = Vec::new();
         for (lease, agent, started_at) in [
-            ("a", "Claude Code", "2026-01-01T00:00:02.000Z"),
-            ("b", "Codex", "2026-01-01T00:00:01.5Z"),
+            ("a", None, "2026-01-01T00:00:02.000Z"),
+            ("b", Some("Codex"), "2026-01-01T00:00:01.5Z"),
         ] {
-            let session = Session::ready(Simulated);
             let api = Api {
                 url: api.clone(),
                 headers: HashMap::new(),
                 session_id: format!("sess-{lease}"),
             };
-            let page = Page::new(url.clone(), api).unwrap();
-            session.open_page(if agent == "Codex" {
-                page.without_mod(agent)
-            } else {
-                page
-            });
+            let page = Page::new(url.clone(), api, agent).unwrap();
+            let session = Session::ready(Simulated).with_page(page);
             sync(
                 &session,
                 json!({"turns": [{"turnId": "t1", "startedAt": started_at, "ended": true}]}),
@@ -812,7 +791,6 @@ mod tests {
     async fn without_a_mod_lists_the_turns_the_proxy_sees() {
         let (gateway, _) = server(json!({})).await;
         let (api, saved) = server(confirmed()).await;
-        let session = Session::ready(Simulated);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let api = Api {
@@ -820,10 +798,7 @@ mod tests {
             headers: HashMap::new(),
             session_id: "sess-1".into(),
         };
-        let page = Page::new(board(&session).await, api)
-            .unwrap()
-            .without_mod("Codex");
-        let url = session.open_page(page);
+        let (session, url) = board(api, Some("Codex")).await;
         tokio::spawn(Proxy::new(&gateway, session).unwrap().serve(listener));
         let send = |input: Value, subagent: bool| {
             let mut request = reqwest::Client::new()

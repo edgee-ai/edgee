@@ -14,11 +14,8 @@
 //! no model can be installed, or the proxy cannot start, the agent talks to the gateway
 //! directly, as it would without Reflex.
 
-/// Where an agent without the Claude Code mod sends its model requests: the local proxy when
-/// the organization runs Reflex for this launch or the developer annotates, else the gateway
-/// itself. Keep it until the
-/// agent exits, and drop it before `std::process::exit` (which runs no destructor) so the
-/// proxy's private folder is removed.
+/// Keeps the proxy alive until the agent exits. Drop before `std::process::exit`
+/// so the proxy's private socket directory is removed.
 pub(crate) struct OrgProxy {
     gateway: String,
     #[cfg(unix)]
@@ -68,16 +65,11 @@ impl OrgProxy {
                 annotating,
                 org_reflex,
             };
-            let mut proxy = start_local_proxy(&gateway, used, sources.as_ref()).await;
-            // Without a mod the page is the only place to annotate: no page, no annotation,
-            // and the proxy is there only when the organization runs Reflex.
-            let paged = proxy
-                .as_ref()
-                .filter(|_| annotating)
-                .map(|proxy| open_page(proxy, creds, agent, session_id));
-            if paged == Some(false) && !org_reflex {
-                proxy = None;
-            }
+            let page = annotating.then(|| crate::local_proxy::PageConfig {
+                api: super::mcp::page_api(creds.user_token.as_deref().unwrap_or(""), session_id),
+                agent_without_mod: Some(agent),
+            });
+            let proxy = start_local_proxy(&gateway, used, sources.as_ref(), page).await;
             Self { gateway, proxy }
         }
         #[cfg(not(unix))]
@@ -118,45 +110,6 @@ fn annotate_turns(env: Option<bool>, profile: Option<bool>) -> bool {
     env.or(profile).unwrap_or(false)
 }
 
-/// Registers `agent`'s turns on Reflex's annotation page and prints its address.
-#[cfg(unix)]
-fn open_page(
-    proxy: &crate::local_proxy::LocalProxy,
-    creds: &crate::config::Credentials,
-    agent: &str,
-    session_id: &str,
-) -> bool {
-    let token = creds.user_token.as_deref().unwrap_or("");
-    let api = super::mcp::page_api(token, session_id);
-    match proxy.open_page(api, |page| page.without_mod(agent)) {
-        Ok(Some(url)) => {
-            eprintln!("  {} {url}", console::style("Annotate in your browser:").dim());
-            true
-        }
-        Ok(None) if proxy.reflex.is_none() => {
-            eprintln!(
-                "  {} off: annotating {agent} needs Reflex. `edgee reflex pull` installs it.",
-                console::style("Annotation:").dim()
-            );
-            false
-        }
-        Ok(None) => {
-            eprintln!(
-                "  {} off: Reflex's daemon is from an older edgee. Run `edgee reflex stop`, then launch again.",
-                console::style("Annotation:").dim()
-            );
-            false
-        }
-        Err(e) => {
-            eprintln!(
-                "  {} {e:#}",
-                console::style("Annotation page not started:").yellow()
-            );
-            false
-        }
-    }
-}
-
 /// The annotated session's proxy to `gateway`: labelling with Reflex when this build has it and
 /// a model is installed, else without (launch says why). None when it cannot start: the session
 /// then talks to the gateway directly.
@@ -165,31 +118,60 @@ pub(crate) async fn start_local_proxy(
     gateway: &str,
     used: crate::local_proxy::Use,
     reflex_sources: Option<&crate::api::ReflexSources>,
+    page: Option<crate::local_proxy::PageConfig<'_>>,
 ) -> Option<crate::local_proxy::LocalProxy> {
+    let agent = page.as_ref().and_then(|config| config.agent_without_mod);
     #[cfg(feature = "reflex")]
-    let why = match start_reflex(gateway, used, reflex_sources).await {
-        Ok(proxy) => return Some(proxy),
-        Err(why) => why,
-    };
+    let started = start_reflex(gateway, used, reflex_sources, page).await;
     #[cfg(not(feature = "reflex"))]
-    let why = {
+    let started: Result<crate::local_proxy::LocalProxy, String> = {
         let _ = reflex_sources;
-        "this edgee has no Reflex".to_string()
+        Err("this edgee has no Reflex".to_string())
     };
-    // Without Reflex the proxy is there for the annotation only.
+
+    let proxy = match started {
+        Ok(proxy) => proxy,
+        Err(_) if !used.annotating => return None,
+        Err(why) => match crate::local_proxy::LocalProxy::without_reflex(gateway, &why, used) {
+            Ok(proxy) => proxy,
+            Err(e) => {
+                eprintln!(
+                    "  {} {e:#}: requests go straight to the gateway this session.",
+                    console::style("Annotation proxy not started:").yellow()
+                );
+                return None;
+            }
+        },
+    };
+
     if !used.annotating {
-        return None;
+        return Some(proxy);
     }
-    match crate::local_proxy::LocalProxy::without_reflex(gateway, &why, used) {
-        Ok(proxy) => Some(proxy),
-        Err(e) => {
-            eprintln!(
-                "  {} {e:#}: requests go straight to the gateway this session.",
-                console::style("Annotation proxy not started:").yellow()
-            );
-            None
+    let url = proxy
+        .reflex
+        .as_ref()
+        .and_then(|info| info.page_url.as_deref());
+    if let Some(url) = url {
+        eprintln!(
+            "  {} {url}",
+            console::style("Annotate in your browser:").dim()
+        );
+    } else if let Some(agent) = agent {
+        // Only the Claude Code mod can collect answers without the page.
+        let reason = if proxy.reflex.is_some() {
+            "Run `edgee reflex stop`, then launch again."
+        } else {
+            "Install Reflex with `edgee reflex pull`."
+        };
+        eprintln!(
+            "  {} off: no annotation page for {agent}. {reason}",
+            console::style("Annotation:").dim()
+        );
+        if !used.org_reflex {
+            return None;
         }
     }
+    Some(proxy)
 }
 
 /// Whether the organization runs Reflex for this launch (an admin's setting in the console, for
@@ -242,6 +224,7 @@ async fn start_reflex(
     gateway: &str,
     used: crate::local_proxy::Use,
     sources: Option<&crate::api::ReflexSources>,
+    page: Option<crate::local_proxy::PageConfig<'_>>,
 ) -> Result<crate::local_proxy::LocalProxy, String> {
     // A stand-in with fixed rules, to try annotation end to end without a model.
     #[cfg(debug_assertions)]
@@ -295,7 +278,7 @@ async fn start_reflex(
             return Err(format!("{e:#}"));
         }
     }
-    match crate::reflex::start(bundle, gateway, used).await {
+    match crate::reflex::start(bundle, gateway, used, page).await {
         Ok(proxy) => {
             if let Some(reflex) = &proxy.reflex {
                 let place = reflex.device.as_deref().unwrap_or("CPU");

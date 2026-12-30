@@ -25,7 +25,7 @@
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -168,8 +168,8 @@ pub struct Session {
     /// Whether the organization runs Reflex for this session ([`Session::labelling_always`]):
     /// its turns are labelled whether the developer annotates or not.
     always: bool,
-    /// The annotation page, once the launch opened it.
-    page: Arc<OnceLock<Page>>,
+    /// Shared by the gateway proxy and the session's Unix socket handler.
+    page: Option<Arc<Page>>,
 }
 
 impl Default for Session {
@@ -179,7 +179,7 @@ impl Default for Session {
             turns: Turns::default(),
             annotating: Arc::new(AtomicBool::new(true)),
             always: false,
-            page: Arc::default(),
+            page: None,
         }
     }
 }
@@ -245,27 +245,22 @@ impl Session {
         self.annotating.store(on, Ordering::Relaxed);
     }
 
-    /// Serves `page` for this session; its address.
-    pub fn open_page(&self, page: Page) -> String {
-        self.page.get_or_init(|| page).url()
+    /// Attach the annotation page before serving the session.
+    pub fn with_page(mut self, page: Page) -> Self {
+        self.page = Some(Arc::new(page));
+        self
     }
 
     /// The session's turns as the annotation page draws them, `visible` or not when it says;
     /// None without a page.
     pub(crate) fn page_state(&self, visible: Option<bool>) -> Option<Value> {
-        let page = self.page.get()?;
+        let page = self.page.as_ref()?;
         Some(page.view(&self.turns, self.annotating(), visible))
-    }
-
-    /// Takes an answer given on the annotation page; None without a page.
-    pub(crate) async fn page_answer(&self, body: &[u8]) -> Option<(StatusCode, Value)> {
-        let page = self.page.get()?;
-        Some(page.give(body, &self.turns, self.annotating()).await)
     }
 
     /// Exchanges answers between the mod and the page; None without a page.
     pub(crate) fn sync_page(&self, sync: page::Sync) -> Option<Value> {
-        Some(self.page.get()?.sync(sync))
+        Some(self.page.as_ref()?.sync(sync))
     }
 
     #[cfg(test)]
@@ -278,8 +273,8 @@ impl Session {
     /// exchange before it when the model reads one; a resent request shares the first one's.
     /// Without a mod, the annotation page lists the turn, unless a `subagent` started it.
     pub fn observe(&self, api: Api, body: &[u8], subagent: bool) -> Option<(Pending, RequestId)> {
-        let prompt = Prompt::from_api(api, body)?;
-        let page = self.page.get().filter(|_| !subagent);
+        let prompt = Arc::new(Prompt::from_api(api, body)?);
+        let page = self.page.as_deref().filter(|_| !subagent);
         let turn_id = page.and_then(Page::next_turn);
         let begun = self.turns.begin_as(prompt.clone(), turn_id.clone());
         if let Some(sender) = begun.sender {
@@ -325,7 +320,8 @@ impl Session {
         struct Annotate {
             on: bool,
         }
-        let route = (request.method().clone(), request.uri().path().to_string());
+        let (parts, body) = request.into_parts();
+        let path = parts.uri.path();
         let no_page = || {
             reply(
                 StatusCode::NOT_FOUND,
@@ -333,8 +329,8 @@ impl Session {
             )
         };
         // Reflex's daemon, for the annotation page it serves.
-        if route == (Method::GET, "/v1/page/state".to_string()) {
-            let visible = match request.uri().query() {
+        if parts.method == Method::GET && path == "/v1/page/state" {
+            let visible = match parts.uri.query() {
                 Some("visible=1") => Some(true),
                 Some("visible=0") => Some(false),
                 _ => None,
@@ -344,11 +340,11 @@ impl Session {
                 None => no_page(),
             });
         }
-        let body = match (&route.0, route.1.as_str()) {
+        let body = match (&parts.method, path) {
             (
                 &Method::POST,
                 "/v1/turn" | "/v1/turn/request" | "/v1/annotate" | "/v1/page" | "/v1/page/answer",
-            ) => Limited::new(request.into_body(), MAX_BODY).collect().await,
+            ) => Limited::new(body, MAX_BODY).collect().await,
             _ => return Ok(reply(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))),
         };
         let Ok(body) = body.map(|b| b.to_bytes()) else {
@@ -357,7 +353,7 @@ impl Session {
                 json!({"detail": "Request too large"}),
             ));
         };
-        let (status, body) = if route.1 == "/v1/annotate" {
+        let (status, body) = if path == "/v1/annotate" {
             match serde_json::from_slice::<Annotate>(&body) {
                 Ok(annotate) => {
                     self.set_annotating(annotate.on);
@@ -368,24 +364,21 @@ impl Session {
                     json!({"detail": "Expected {\"on\": true|false}"}),
                 ),
             }
-        } else if route.1 == "/v1/page/answer" {
-            match self.page_answer(&body).await {
-                Some(answered) => answered,
+        } else if path == "/v1/page/answer" {
+            match &self.page {
+                Some(page) => page.give(&body, &self.turns).await,
                 None => return Ok(no_page()),
             }
-        } else if route.1 == "/v1/page" {
+        } else if path == "/v1/page" {
             match serde_json::from_slice(&body).map(|sync| self.sync_page(sync)) {
                 Ok(Some(answer)) => (StatusCode::OK, answer),
-                Ok(None) => (
-                    StatusCode::NOT_FOUND,
-                    json!({"detail": "This session has no annotation page"}),
-                ),
+                Ok(None) => return Ok(no_page()),
                 Err(_) => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     json!({"detail": "Expected {\"turns\": [...]}"}),
                 ),
             }
-        } else if route.1 == "/v1/turn" {
+        } else if path == "/v1/turn" {
             match serde_json::from_slice::<Turn>(&body) {
                 Ok(turn) => self.turn(&turn.text, turn.turn_id.as_deref()).await,
                 Err(_) => (
