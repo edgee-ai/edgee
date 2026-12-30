@@ -60,9 +60,14 @@ curl -sS http://127.0.0.1:8080/classify \
   `{"text":"Fix a typo","questions":["capability"]}` asks only for the complexity tier.
   Omit `questions` to get all available signals for the input.
 
-The API limits the JSON body to 64 KiB, the total input to 1,000 tokens and `text` to
-the bundle’s character limit (4,000 for Reflex Code 0.2.1). Reduce the input on HTTP
-413. One request runs at a time and up to eight wait. Retry with backoff on HTTP 429.
+The API limits the JSON body to 64 KiB and `text` to the bundle’s character limit
+(4,000 for Reflex Code 0.2.1). Each inference pass can process up to 4,096 tokens,
+including the selected questions and candidate answers. The model trims history
+to the bundle’s limits and skips it for questions about the current message alone.
+The response’s `tokens` total can exceed 4,096 across multiple passes. On HTTP 413,
+shorten the input or request fewer questions.
+
+One request runs at a time and up to eight wait. Retry with backoff on HTTP 429.
 
 The default device setting is `auto`. Official Apple Silicon builds prefer Metal
 (float16) and fall back to CPU (float32) if GPU initialization fails. Other official

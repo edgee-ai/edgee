@@ -26,7 +26,8 @@ use super::{dtype_name, local_model, DEFAULT_SOURCE};
 use crate::reflex::{self, Ask, Bundle, SessionDevice};
 
 const MAX_BODY: usize = 64 * 1024;
-const MAX_TOKENS: usize = 1000;
+// At 4,096 tokens, the 16 CPU attention heads already need 1 GiB for fp32 scores alone.
+const MAX_PASS_TOKENS: usize = 4096;
 const QUEUE_SIZE: usize = 8;
 
 #[derive(Debug, clap::Args)]
@@ -108,6 +109,12 @@ fn unavailable() -> Reply {
 }
 
 fn classification_error(err: anyhow::Error, check: &str) -> Reply {
+    if let Some(limit) = err.downcast_ref::<reflex::PassTooLong>() {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("{limit} Shorten the input or request fewer questions."),
+        );
+    }
     eprintln!("  Classification failed ({err:#}). Run `{check}` to diagnose the model.");
     error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -127,7 +134,7 @@ impl Classifier {
         let dtype = reflex::session_dtype(&device);
         let name = if device.is_cpu() { "cpu" } else { "metal" };
         eprintln!("  Loading Reflex Code on {name} ({})…", dtype_name(dtype));
-        let bundle = Bundle::load(dir, &device, dtype)?;
+        let bundle = Bundle::load(dir, &device, dtype)?.with_max_pass_tokens(MAX_PASS_TOKENS);
         let sensitivity = reflex_proxy::sensitivity_enabled();
         let message = bundle.manifest.question_names(false, sensitivity);
         let exchange = bundle.manifest.question_names(true, sensitivity);
@@ -164,19 +171,6 @@ impl Classifier {
                     "available": available,
                 }),
             ));
-        }
-        let mut tokens = 0;
-        for text in [Some(ask.text), ask.previous, ask.reply]
-            .into_iter()
-            .flatten()
-        {
-            tokens += self.bundle.input_tokens(text)?;
-            if tokens > MAX_TOKENS {
-                return Ok(error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "Shorten the input to 1,000 tokens or fewer.",
-                ));
-            }
         }
         let label = self.bundle.label(&Ask {
             questions: Some(ask.questions.unwrap_or(available)),
@@ -462,6 +456,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn oversized_pass_is_a_request_error() {
+        let err = reflex::PassTooLong { tokens: MAX_PASS_TOKENS + 1, limit: MAX_PASS_TOKENS };
+        let response = classification_error(err.into(), "private check command");
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice::<Value>(&body).unwrap();
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("4096") && !message.contains("private"));
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 
 pub use encode::Encoded;
+pub(crate) use encode::PassTooLong;
 use head::{Head, HeadConfig};
 use qwen3::{Backbone, Config};
 use reflex_proxy::session::Labeller;
@@ -294,6 +295,7 @@ pub struct Bundle {
     tokenizer: Tokenizer,
     prefix: Vec<u32>,
     branches: BTreeMap<String, encode::Question>,
+    max_pass_tokens: Option<usize>,
     backbone: Backbone,
     head: Head,
 }
@@ -592,9 +594,15 @@ impl Bundle {
             tokenizer,
             prefix,
             branches,
+            max_pass_tokens: None,
             backbone,
             head,
         })
+    }
+
+    pub(crate) fn with_max_pass_tokens(mut self, limit: usize) -> Self {
+        self.max_pass_tokens = Some(limit);
+        self
     }
 
     /// Count raw user input before expanding it into questions and attention masks.
@@ -657,7 +665,7 @@ impl Bundle {
                 .context("Reflex: unknown question")?;
             asked_questions.push(branch.clone());
         }
-        Ok(encode::tree(shared, asked_questions))
+        Ok(encode::tree(shared, asked_questions, self.max_pass_tokens)?)
     }
 
     /// Each question's answer probabilities for an encoded message, in the manifest's order.

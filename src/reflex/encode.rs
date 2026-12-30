@@ -6,6 +6,26 @@
 //! were alone, in one forward pass. Mirrors `reflex/src/reflex/model.py` (`tree`), the
 //! layout the bundle's model was trained on.
 
+use std::fmt;
+
+#[derive(Debug)]
+pub(crate) struct PassTooLong {
+    pub tokens: usize,
+    pub limit: usize,
+}
+
+impl fmt::Display for PassTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Inference pass needs {} tokens, exceeding the limit of {}.",
+            self.tokens, self.limit
+        )
+    }
+}
+
+impl std::error::Error for PassTooLong {}
+
 /// The token layout of one message with its questions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Encoded {
@@ -33,7 +53,11 @@ impl Encoded {
 pub type Question = (Vec<u32>, Vec<Vec<u32>>);
 
 /// The layout of the shared message's tokens and each question's.
-pub fn tree(shared: Vec<u32>, questions: Vec<Question>) -> Encoded {
+pub(super) fn tree(
+    shared: Vec<u32>,
+    questions: Vec<Question>,
+    max_tokens: Option<usize>,
+) -> Result<Encoded, PassTooLong> {
     // Each part: its token ids, its first position, and the parts above it.
     let shared_len = shared.len();
     let mut parts: Vec<(Vec<u32>, usize, Vec<usize>)> = vec![(shared, 0, Vec::new())];
@@ -53,6 +77,10 @@ pub fn tree(shared: Vec<u32>, questions: Vec<Question>) -> Encoded {
         starts.push(starts.last().unwrap() + ids.len());
     }
     let len = *starts.last().unwrap();
+    // Count the actual branches before allocating the quadratic attention mask.
+    if let Some(limit) = max_tokens.filter(|limit| len > *limit) {
+        return Err(PassTooLong { tokens: len, limit });
+    }
     let mut allowed = vec![false; len * len];
     let mut position_ids = Vec::with_capacity(len);
     for (i, (ids, first, above)) in parts.iter().enumerate() {
@@ -66,7 +94,7 @@ pub fn tree(shared: Vec<u32>, questions: Vec<Question>) -> Encoded {
         }
         position_ids.extend((*first..*first + ids.len()).map(|p| p as u32));
     }
-    Encoded {
+    Ok(Encoded {
         input_ids: parts
             .iter()
             .flat_map(|(ids, _, _)| ids.iter().copied())
@@ -78,7 +106,7 @@ pub fn tree(shared: Vec<u32>, questions: Vec<Question>) -> Encoded {
             .flat_map(|range| range.clone().map(|i| (starts[i + 1] - 1) as u32))
             .collect(),
         groups: read.iter().map(|range| range.len()).collect(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -90,7 +118,20 @@ mod tests {
         tree(
             vec![1, 2],
             vec![(vec![3, 9], vec![vec![4, 9], vec![5, 6, 9]])],
+            None,
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn pass_limit_includes_the_shared_input_questions_and_candidates() {
+        let questions = vec![(vec![3, 9], vec![vec![4, 9], vec![5, 6, 9]])];
+        assert_eq!(
+            tree(vec![1, 2], questions.clone(), Some(9)).unwrap(),
+            one_question()
+        );
+        let err = tree(vec![1, 2], questions, Some(8)).unwrap_err();
+        assert_eq!((err.tokens, err.limit), (9, 8));
     }
 
     fn sees(e: &Encoded, i: usize, j: usize) -> bool {
@@ -134,7 +175,9 @@ mod tests {
                 (vec![3, 9], vec![vec![4, 9]]),
                 (vec![7, 9], vec![vec![8, 9]]),
             ],
-        );
+            None,
+        )
+        .unwrap();
         assert_eq!(e.input_ids, [1, 2, 3, 9, 4, 9, 7, 9, 8, 9]);
         assert_eq!(e.position_ids, [0, 1, 2, 3, 4, 5, 2, 3, 4, 5]);
         // The second question sees the message but not the first question's tokens.
