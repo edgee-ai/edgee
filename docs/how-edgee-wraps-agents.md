@@ -29,6 +29,14 @@ from model requests and shows the previous reply when a later request includes i
 cannot tell whether a turn was interrupted. Only sessions with a page send
 `x-edgee-annotate: 1` to the Gateway.
 
+To recognize retries, the proxy compares the prompt and a local fingerprint of the
+conversation history, including `conversation` and `previous_response_id` when supplied. Repeating
+`continue` after another exchange starts a new turn. Resending the same request
+reuses the original turn and its gateway request ID.
+The proxy attaches a reply to an earlier turn only when exactly one retained turn
+matches both the previous prompt and the history leading up to it. Otherwise the
+earlier turn's reply stays blank.
+
 Annotation requires Reflex Code, not the Claude Code mod or MCP injection. The browser
 is the only place to answer. The proxy saves labels through the Edgee MCP API's
 `annotateTurn` tool. To change annotation mode, relaunch with `EDGEE_ANNOTATE=1` or `0`.

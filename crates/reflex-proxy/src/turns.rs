@@ -13,6 +13,7 @@
 //! never logged.
 
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -64,6 +65,10 @@ impl Api {
 /// A message the developer typed, with the exchange before it when there is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
+    /// Distinguish repeated exchanges without retaining the whole conversation.
+    history: u64,
+    /// The same fingerprint just before the previous developer message.
+    previous_history: Option<u64>,
     pub text: String,
     /// The developer's message before this one.
     pub previous: Option<String>,
@@ -72,7 +77,7 @@ pub struct Prompt {
 }
 
 /// Who wrote a message of the conversation, whatever the API calls them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Role {
     /// The developer, or a tool's result handed back on their side.
     User,
@@ -83,33 +88,23 @@ enum Role {
 /// One message of the conversation, in any API: who wrote it and its text blocks (trimmed,
 /// empty ones left out). A tool's result is a user message without text; a tool call an
 /// assistant message without text.
+#[derive(Hash)]
 struct Message {
     role: Role,
     texts: Vec<String>,
 }
 
 impl Message {
-    fn new(role: Role, texts: Vec<String>) -> Self {
+    fn new(role: Role, mut texts: Vec<String>) -> Self {
+        // Agent-injected context can change between attempts of the same turn.
+        if role == Role::User {
+            texts.retain(|t| !ADDED.iter().any(|added| t.starts_with(added)));
+        }
         Self { role, texts }
     }
 
-    /// What the developer typed in it: its text, without what agents add to it (system
-    /// reminders, the note that a turn was interrupted, the environment and project
-    /// instructions). None for an assistant message.
-    fn typed(&self) -> Option<String> {
-        if self.role != Role::User {
-            return None;
-        }
-        let mut blocks = self
-            .texts
-            .iter()
-            .filter(|t| !ADDED.iter().any(|added| t.starts_with(added)));
-        let mut text = blocks.next()?.clone();
-        for block in blocks {
-            text.push('\n');
-            text.push_str(block);
-        }
-        Some(text)
+    fn is_typed(&self) -> bool {
+        self.role == Role::User && !self.texts.is_empty()
     }
 }
 
@@ -150,24 +145,55 @@ impl Prompt {
             Api::Responses => response_items(body)?,
             Api::GenerateContent => gemini_contents(body)?,
         };
-        Self::from_messages(&messages)
+        let conversation = body["conversation"]
+            .as_str()
+            .or_else(|| body["conversation"]["id"].as_str());
+        Self::from_messages(&messages, conversation, body["previous_response_id"].as_str())
     }
 
-    fn from_messages(messages: &[Message]) -> Option<Self> {
+    fn from_messages(
+        messages: &[Message],
+        conversation: Option<&str>,
+        parent: Option<&str>,
+    ) -> Option<Self> {
         let (last, before) = messages.split_last()?;
-        let text = last.typed()?;
+        if !last.is_typed() {
+            return None;
+        }
+        // Responses clients can reference server-side history instead of resending it.
+        let mut history = DefaultHasher::new();
+        conversation.hash(&mut history);
+        parent.hash(&mut history);
+        // Hash messages individually so the prefix at each turn is exactly the history
+        // that turn had when it was first observed, independent of later messages.
+        let mut previous = None;
+        let mut previous_history = None;
         let mut reply = None;
-        let previous = before.iter().rev().find_map(|message| {
-            if reply.is_none() && message.role == Role::Assistant && !message.texts.is_empty() {
-                reply = Some(message.texts.join("\n"));
+        for message in before {
+            if message.is_typed() {
+                previous = Some(message);
+                previous_history = Some(history.finish());
+                reply = None;
+            } else if previous.is_some()
+                && message.role == Role::Assistant
+                && !message.texts.is_empty()
+            {
+                reply = Some(message);
             }
-            message.typed()
-        });
+            message.hash(&mut history);
+        }
         Some(Self {
-            text,
-            reply: previous.as_ref().and(reply),
-            previous,
+            history: history.finish(),
+            previous_history,
+            text: last.texts.join("\n"),
+            previous: previous.map(|m| m.texts.join("\n")),
+            reply: reply.map(|m| m.texts.join("\n")),
         })
+    }
+
+    pub(crate) fn follows(&self, candidate: &Self) -> bool {
+        self.previous_history == Some(candidate.history)
+            && self.previous.as_ref() == Some(&candidate.text)
     }
 }
 
@@ -552,11 +578,12 @@ mod tests {
     }
 
     fn prompt(text: &str, previous: Option<&str>) -> Arc<Prompt> {
-        Arc::new(Prompt {
-            text: text.into(),
-            previous: previous.map(String::from),
-            reply: None,
-        })
+        let mut messages = Vec::new();
+        if let Some(previous) = previous {
+            messages.push(json!({"role": "user", "content": previous}));
+        }
+        messages.push(json!({"role": "user", "content": text}));
+        Arc::new(Prompt::from_request(&request(Value::Array(messages))).unwrap())
     }
 
     #[test]
@@ -578,6 +605,24 @@ mod tests {
         let second = turns.begin(prompt("continue", Some("continue")), false);
         assert!(second.sender.is_some());
         assert!(!first.label.same_channel(&second.label));
+    }
+
+    #[test]
+    fn responses_with_different_parents_are_not_retries() {
+        let turns = Turns::default();
+        let send = |parent: &str| {
+            let body = json!({
+                "tools": [{"type": "function"}],
+                "previous_response_id": parent,
+                "input": "continue",
+            });
+            let prompt = Prompt::from_api(Api::Responses, body.to_string().as_bytes()).unwrap();
+            turns.begin(Arc::new(prompt), false)
+        };
+        let first = send("resp_1");
+        let second = send("resp_2");
+        assert!(!first.label.same_channel(&second.label));
+        assert!(second.label.same_channel(&send("resp_2").label));
     }
 
     #[test]

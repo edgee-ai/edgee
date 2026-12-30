@@ -128,8 +128,10 @@ impl Page {
             return;
         };
         let mut turns = self.turns.lock().unwrap();
-        if let (Some(previous), Some(reply)) = (&prompt.previous, &prompt.reply) {
-            if let Some(turn) = turns.iter_mut().rev().find(|t| t.prompt.text == *previous) {
+        if let Some(reply) = &prompt.reply {
+            let mut matches = turns.iter_mut().filter(|turn| prompt.follows(&turn.prompt));
+            // An old request outside the retry window can have multiple page entries.
+            if let (Some(turn), None) = (matches.next(), matches.next()) {
                 turn.reply = Some(cut(reply));
             }
         }
@@ -620,6 +622,121 @@ mod tests {
         assert!(saved.lock().unwrap().is_empty());
         // The gateway saw the turn's request, never the page's.
         assert_eq!(forwarded.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn repeated_prompts_keep_separate_answers_but_retries_share_the_first_request_id() {
+        let (url, saved) = server(confirmed()).await;
+        let api = Api {
+            url,
+            headers: HashMap::new(),
+            session_id: "sess-1".into(),
+        };
+        let (session, url) = board(api, "Claude Code").await;
+        let mut messages = Vec::new();
+        for id in ["first", "second", "third"] {
+            messages.push(json!({"role": "user", "content": "continue"}));
+            let body = json!({"tools": [{"name": "Bash"}], "messages": messages}).to_string();
+            for attempt in [id, "retry"] {
+                let (_, request) = session
+                    .observe(crate::turns::Api::Messages, body.as_bytes(), false)
+                    .unwrap();
+                request.set(attempt);
+            }
+            messages.push(json!({"role": "assistant", "content": "Done."}));
+        }
+
+        let shown = state(&url).await;
+        let turns = shown["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 3);
+        let answered = request(&url, reqwest::Method::POST, "/answer")
+            .json(&json!({"turnId": turns[2]["id"], "field": "tier", "value": "low"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(answered["turns"][1]["answers"], json!({}));
+        assert_eq!(answered["turns"][2]["answers"]["tier"], "low");
+        assert_eq!(
+            saved.lock().unwrap()[0].1["params"]["arguments"]["requestId"],
+            "third"
+        );
+    }
+
+    #[test]
+    fn identical_openers_require_a_unique_match_in_the_right_conversation() {
+        let api = Api {
+            url: "http://127.0.0.1:1".into(),
+            headers: HashMap::new(),
+            session_id: "sess-1".into(),
+        };
+        let page = Page::new(api, "Codex").unwrap();
+        let start = |conversation: &str, input: &Value| {
+            let body = json!({
+                "tools": [{"type": "function"}], "conversation": conversation, "input": input
+            });
+            let prompt = Prompt::from_api(crate::turns::Api::Responses, body.to_string().as_bytes())
+                .unwrap();
+            let (_, label) = tokio::sync::watch::channel(None);
+            page.started(Arc::new(prompt), label, RequestId::default());
+        };
+        let first = json!([{"role": "user", "content": "Fix the bug"}]);
+        let follow_up = json!([
+            {"role": "user", "content": "Fix the bug"},
+            {"role": "assistant", "content": "Fixed."},
+            {"role": "user", "content": "Thanks"}
+        ]);
+        start("a", &first);
+        start("b", &first);
+        start("b", &first);
+        start("a", &follow_up);
+        start("b", &follow_up);
+        let shown = page.view();
+        assert_eq!(shown["turns"][0]["reply"], "Fixed.");
+        assert!(shown["turns"][1]["reply"].is_null());
+        assert!(shown["turns"][2]["reply"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_reply_belongs_to_the_matching_history_not_the_latest_matching_text() {
+        let api = Api {
+            url: "http://127.0.0.1:1".into(),
+            headers: HashMap::new(),
+            session_id: "sess-1".into(),
+        };
+        let (session, url) = board(api, "Claude Code").await;
+        let send = |topic: &str, reply: Option<&str>| {
+            let mut messages = vec![
+                json!({"role": "user", "content": topic}),
+                json!({"role": "assistant", "content": "Ready."}),
+                json!({"role": "user", "content": "Fix the bug"}),
+            ];
+            if let Some(reply) = reply {
+                messages.push(json!({"role": "assistant", "content": reply}));
+                messages.push(json!({"role": "user", "content": "Thanks"}));
+            }
+            let body = json!({"tools": [{"name": "Bash"}], "messages": messages});
+            session
+                .observe(
+                    crate::turns::Api::Messages,
+                    body.to_string().as_bytes(),
+                    false,
+                )
+                .unwrap();
+        };
+        send("Login", None);
+        send("Checkout", None);
+        send("Login", Some("Fixed login."));
+        // The proxy never saw the original turn in this third conversation.
+        send("Search", Some("Fixed search."));
+
+        let shown = state(&url).await;
+        let turns = shown["turns"].as_array().unwrap();
+        assert_eq!(turns[0]["reply"], "Fixed login.");
+        assert!(turns[1]["reply"].is_null());
+        assert_eq!(turns[3]["before"], "Fixed search.");
     }
 
     #[tokio::test]
