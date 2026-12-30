@@ -208,31 +208,25 @@ impl Page {
         if !allowed(&field, &value) {
             bail!("Unknown {field}: {value}");
         }
-        let request = {
-            let turns = self.turns.lock().unwrap();
-            let turn = turns
-                .iter()
-                .find(|t| t.id == turn_id)
-                .context("This turn is no longer in the session")?;
-            turn.request.clone()
-        };
         // An answer can come before the gateway answered: its id links the answer to the turn's
         // usage row, a better match than the time.
+        let request = self.with_turn(&turn_id, |turn| turn.request.clone())?;
         request.wait(REQUEST_WAIT).await;
-        let args = {
-            let turns = self.turns.lock().unwrap();
-            let turn = turns
-                .iter()
-                .find(|t| t.id == turn_id)
-                .context("This turn is no longer in the session")?;
-            Self::arguments(turn, &field, &value)
-        };
+        let args = self.with_turn(&turn_id, |turn| Self::arguments(turn, &field, &value))?;
         self.save(args).await?;
-        let mut turns = self.turns.lock().unwrap();
-        if let Some(turn) = turns.iter_mut().find(|t| t.id == turn_id) {
-            turn.answers.insert(field, value);
-        }
+        // Saved: a turn that has left the session meanwhile has nothing to show it on.
+        let _ = self.with_turn(&turn_id, |turn| turn.answers.insert(field, value));
         Ok(())
+    }
+
+    /// `f` on the session's turn `id`, unless it has left the session.
+    fn with_turn<T>(&self, id: &str, f: impl FnOnce(&mut Turn) -> T) -> Result<T> {
+        let mut turns = self.turns.lock().unwrap();
+        let turn = turns
+            .iter_mut()
+            .find(|t| t.id == id)
+            .context("This turn is no longer in the session")?;
+        Ok(f(turn))
     }
 
     fn arguments(turn: &Turn, field: &str, value: &str) -> Value {

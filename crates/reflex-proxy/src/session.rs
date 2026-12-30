@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::model::Model;
 use crate::page::Page;
@@ -27,14 +27,6 @@ use crate::{Ask, Label};
 
 /// Largest answer accepted over the session socket.
 const MAX_BODY: usize = 1 << 20;
-
-fn reply(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
-        .expect("a valid response")
-}
 
 /// What Reflex reads on a message alone, and on the exchange before it.
 const MESSAGE_QUESTIONS: [&str; 2] = ["capability", "task_type"];
@@ -230,26 +222,26 @@ impl Session {
         request: Request<Incoming>,
     ) -> Result<Response<Full<Bytes>>, Infallible> {
         let Some(page) = page else {
-            return Ok(reply(
+            return Ok(crate::json_reply(
                 StatusCode::NOT_FOUND,
-                json!({"detail": "This session has no annotation page"}),
+                &json!({"detail": "This session has no annotation page"}),
             ));
         };
         let (parts, body) = request.into_parts();
         let (status, body) = match (parts.method, parts.uri.path()) {
             (Method::GET, "/v1/page/state") => (StatusCode::OK, page.view()),
             (Method::POST, "/v1/page/answer") => {
-                let Ok(body) = Limited::new(body, MAX_BODY).collect().await else {
-                    return Ok(reply(
+                let Some(body) = crate::limited(body, MAX_BODY).await else {
+                    return Ok(crate::json_reply(
                         StatusCode::PAYLOAD_TOO_LARGE,
-                        json!({"detail": "Request too large"}),
+                        &json!({"detail": "Request too large"}),
                     ));
                 };
-                page.give(&body.to_bytes()).await
+                page.give(&body).await
             }
             _ => (StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
         };
-        Ok(reply(status, body))
+        Ok(crate::json_reply(status, &body))
     }
 
     /// Labels a turn's message: its difficulty and kind of work, and its reaction to the
@@ -274,6 +266,8 @@ impl Session {
 mod tests {
     use std::collections::BTreeMap;
     use std::time::Duration;
+
+    use serde_json::Value;
 
     use super::*;
     use crate::turns::wait;

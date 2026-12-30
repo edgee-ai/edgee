@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
@@ -114,9 +114,8 @@ impl Proxy {
 
     async fn forward(self, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
         let (parts, body) = request.into_parts();
-        let body = match Limited::new(body, MAX_BODY).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(_) => return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
+        let Some(body) = crate::limited(body, MAX_BODY).await else {
+            return Ok(error(StatusCode::PAYLOAD_TOO_LARGE, "request too large"));
         };
         let api = Api::of_path(parts.uri.path()).filter(|_| parts.method == Method::POST);
         let turn = api.and_then(|api| {

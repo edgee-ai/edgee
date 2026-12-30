@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{header, Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
@@ -174,25 +174,28 @@ impl Board {
             }
             (&Method::GET, "/state") => reply(StatusCode::OK, merged(registered()).await),
             (&Method::POST, "/answer" | "/token") if !from_page => not_found(),
-            (&Method::POST, path @ ("/answer" | "/token")) => {
-                let Ok(body) = Limited::new(body, MAX_BODY).collect().await else {
-                    return refuse(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
-                };
-                let body = body.to_bytes();
-                if path == "/answer" {
-                    return answer(registered(), &body).await;
-                }
-                let code = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-                if self.redeem(code["code"].as_str().unwrap_or_default()) {
-                    reply(StatusCode::OK, json!({"token": self.0.token}))
-                } else {
-                    refuse(
-                        StatusCode::UNAUTHORIZED,
-                        "This link was used or expired. Run `edgee reflex annotate` again",
-                    )
-                }
-            }
+            (&Method::POST, "/answer") => match crate::limited(body, MAX_BODY).await {
+                Some(body) => answer(registered(), &body).await,
+                None => too_large(),
+            },
+            (&Method::POST, "/token") => match crate::limited(body, MAX_BODY).await {
+                Some(body) => self.token_for(&body),
+                None => too_large(),
+            },
             _ => not_found(),
+        }
+    }
+
+    /// The bearer token, for a body that names a live code; the code is spent.
+    fn token_for(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        let given = serde_json::from_slice::<Value>(body).unwrap_or_default();
+        if self.redeem(given["code"].as_str().unwrap_or_default()) {
+            reply(StatusCode::OK, json!({"token": self.0.token}))
+        } else {
+            refuse(
+                StatusCode::UNAUTHORIZED,
+                "This link was used or expired. Run `edgee reflex annotate` again",
+            )
         }
     }
 }
@@ -285,10 +288,7 @@ async fn ask(
     timeout: Duration,
     request: impl FnOnce(&reqwest::Client) -> reqwest::RequestBuilder,
 ) -> anyhow::Result<(StatusCode, Value)> {
-    let client = reqwest::Client::builder()
-        .unix_socket(socket.to_path_buf())
-        .timeout(timeout)
-        .build()?;
+    let client = crate::unix_client(socket, timeout)?;
     let response = request(&client).send().await?;
     let status = response.status();
     Ok((status, response.json().await.unwrap_or(Value::Null)))
@@ -320,4 +320,8 @@ fn refuse(status: StatusCode, why: &str) -> Response<Full<Bytes>> {
 
 fn not_found() -> Response<Full<Bytes>> {
     refuse(StatusCode::NOT_FOUND, "Not found")
+}
+
+fn too_large() -> Response<Full<Bytes>> {
+    refuse(StatusCode::PAYLOAD_TOO_LARGE, "Request too large")
 }

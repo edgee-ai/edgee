@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -258,23 +258,23 @@ impl Daemon {
                 (StatusCode::OK, json!(self.board.as_ref().map(Board::link)))
             }
             (&Method::POST, "/v1/label") => {
-                match Limited::new(request.into_body(), MAX_BODY).collect().await {
-                    Ok(body) => match serde_json::from_slice::<AskBody>(&body.to_bytes()) {
+                match crate::limited(request.into_body(), MAX_BODY).await {
+                    Some(body) => match serde_json::from_slice::<AskBody>(&body) {
                         Ok(ask) => self.label(ask).await,
                         Err(_) => (
                             StatusCode::UNPROCESSABLE_ENTITY,
                             json!({"detail": "Expected {\"text\": ...}"}),
                         ),
                     },
-                    Err(_) => (
+                    None => (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         json!({"detail": "Request too large"}),
                     ),
                 }
             }
             (&Method::POST, "/v1/sessions") => {
-                match Limited::new(request.into_body(), MAX_BODY).collect().await {
-                    Ok(body) => match serde_json::from_slice::<Lease>(&body.to_bytes()) {
+                match crate::limited(request.into_body(), MAX_BODY).await {
+                    Some(body) => match serde_json::from_slice::<Lease>(&body) {
                         Ok(lease) if !lease.id.is_empty() && lease.id.len() <= 128 => {
                             self.renew(lease.id, lease.page);
                             (StatusCode::OK, json!(self.status()))
@@ -284,7 +284,7 @@ impl Daemon {
                             json!({"detail": "Expected {\"id\": ...}"}),
                         ),
                     },
-                    Err(_) => (
+                    None => (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         json!({"detail": "Request too large"}),
                     ),
@@ -297,11 +297,7 @@ impl Daemon {
             _ => (StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
         };
         self.seen();
-        Ok(Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body.to_string())))
-            .expect("a valid response"))
+        Ok(crate::json_reply(status, &body))
     }
 
     fn status(&self) -> Status {
@@ -395,16 +391,9 @@ fn format_label(label: &Label, exchange: bool, wall_ms: f64) -> String {
     line
 }
 
-fn client(socket: &Path, timeout: Duration) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .unix_socket(socket.to_path_buf())
-        .timeout(timeout)
-        .build()?)
-}
-
 /// The status of the daemon on `socket`; an error when none answers.
 pub async fn status(socket: &Path) -> Result<Status> {
-    fetch_status(&client(socket, STATUS_TIMEOUT)?).await
+    fetch_status(&crate::unix_client(socket, STATUS_TIMEOUT)?).await
 }
 
 async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
@@ -420,7 +409,7 @@ async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
 /// A one-time browser link to the annotation page, over the user's private socket, never over
 /// loopback HTTP.
 pub async fn page_url(socket: &Path) -> Result<Option<String>> {
-    let response = client(socket, STATUS_TIMEOUT)?
+    let response = crate::unix_client(socket, STATUS_TIMEOUT)?
         .get("http://reflex/v1/page")
         .send()
         .await?;
@@ -439,7 +428,7 @@ pub async fn renew(socket: &Path, id: &str, page: Option<&Path>) -> Result<Statu
         id: id.to_string(),
         page: page.map(Path::to_path_buf),
     };
-    let response = client(socket, STATUS_TIMEOUT)?
+    let response = crate::unix_client(socket, STATUS_TIMEOUT)?
         .post("http://reflex/v1/sessions")
         .json(&lease)
         .send()
@@ -450,7 +439,7 @@ pub async fn renew(socket: &Path, id: &str, page: Option<&Path>) -> Result<Statu
 
 /// Asks the daemon on `socket` to stop.
 pub async fn shutdown(socket: &Path) -> Result<()> {
-    client(socket, STATUS_TIMEOUT)?
+    crate::unix_client(socket, STATUS_TIMEOUT)?
         .post("http://reflex/v1/shutdown")
         .send()
         .await?
@@ -472,7 +461,7 @@ impl Remote {
     /// The daemon on `socket`, which answered `status`. Call it within a Tokio runtime.
     pub fn new(socket: &Path, status: &Status) -> Result<Self> {
         Ok(Self {
-            client: client(socket, LABEL_TIMEOUT)?,
+            client: crate::unix_client(socket, LABEL_TIMEOUT)?,
             run: status.run.clone(),
             questions: Mutex::new(status.questions.clone()),
             runtime: tokio::runtime::Handle::current(),

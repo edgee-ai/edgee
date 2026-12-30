@@ -18,6 +18,10 @@
 
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
@@ -53,6 +57,33 @@ where
             Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
         }
     }
+}
+
+/// A request's whole body, unless it is longer than `max`.
+async fn limited(body: Incoming, max: usize) -> Option<Bytes> {
+    Some(Limited::new(body, max).collect().await.ok()?.to_bytes())
+}
+
+/// A JSON response on a private socket: the daemon's or a session's.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn json_reply(status: StatusCode, body: &serde_json::Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("a valid response")
+}
+
+/// A client for the HTTP server on the Unix socket `socket`: the daemon's or a session's.
+#[cfg(unix)]
+fn unix_client(
+    socket: &std::path::Path,
+    timeout: std::time::Duration,
+) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .unix_socket(socket.to_path_buf())
+        .timeout(timeout)
+        .build()
 }
 
 /// What to label: a message and, after a turn, the exchange that led to it.
