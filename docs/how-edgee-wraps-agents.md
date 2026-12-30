@@ -37,9 +37,12 @@ The proxy attaches a reply to an earlier turn only when exactly one retained tur
 matches both the previous prompt and the history leading up to it. Otherwise the
 earlier turn's reply stays blank.
 
-Annotation requires Reflex Code, not the Claude Code mod or MCP injection. The browser
-is the only place to answer. The proxy saves labels through the Edgee MCP API's
-`annotateTurn` tool. To change annotation mode, relaunch with `EDGEE_ANNOTATE=1` or `0`.
+Annotation requires Reflex Code and a signed-in organization, not the Claude Code
+mod or MCP injection. The browser is the only place to answer. The launch proxy
+sends labels and turn metadata, never conversation text, to
+`POST /v1/organizations/:orgId/launch-sessions/:sessionId/turn-annotations`
+using the CLI's user token. Answers appear as saved only after a `204` response.
+To change annotation mode, relaunch with `EDGEE_ANNOTATE=1` or `0`.
 
 Launching an agent does not open a browser. Run `edgee annotate` in another terminal.
 The CLI gets a private link over the daemon's Unix socket and opens it through a

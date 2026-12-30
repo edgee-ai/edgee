@@ -244,8 +244,8 @@ impl Session {
     /// Labels a turn's message: its difficulty and kind of work, and its reaction to the
     /// exchange before it when there is one and the model was trained on it.
     fn label(model: &Model, prompt: &Prompt) -> Result<Label> {
-        let exchange = prompt.previous.is_some()
-            && model.questions()?.iter().any(|q| q == EXCHANGE_QUESTION);
+        let exchange =
+            prompt.previous.is_some() && model.questions()?.iter().any(|q| q == EXCHANGE_QUESTION);
         let mut questions: Vec<String> = MESSAGE_QUESTIONS.map(String::from).to_vec();
         if exchange {
             questions.push(EXCHANGE_QUESTION.to_string());

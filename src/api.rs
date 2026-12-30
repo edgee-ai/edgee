@@ -1329,6 +1329,18 @@ impl ApiClient {
         )
     }
 
+    #[cfg(all(feature = "reflex", unix))]
+    pub(crate) fn into_annotation_api(
+        self,
+        org: &str,
+        launch_id: &str,
+    ) -> Result<reflex_proxy::page::Api> {
+        Ok(reflex_proxy::page::Api {
+            url: self.launch_session_url(org, launch_id, "turn-annotations")?,
+            client: self.http,
+        })
+    }
+
     pub async fn put_session_reroute(
         &self,
         org_id: &str,

@@ -35,7 +35,25 @@ impl OrgProxy {
         let annotating = annotate_turns(crate::config::annotate_env_override(), creds.annotate);
         #[cfg(all(feature = "reflex", unix))]
         {
-            let (org_reflex, sources) = org_runs_reflex(creds, provider).await;
+            let (Some(token), Some(org_id)) = (
+                creds.user_token.as_deref().filter(|t| !t.is_empty()),
+                creds.org_id.as_deref().filter(|o| !o.is_empty()),
+            ) else {
+                if annotating {
+                    eprintln!("  Annotation off: sign in with `edgee auth login` and select an organization.");
+                }
+                return Self::direct(gateway);
+            };
+            let Ok(client) = crate::api::ApiClient::new(token) else {
+                if annotating {
+                    eprintln!("  Annotation off: could not initialize the Edgee API client.");
+                }
+                return Self::direct(gateway);
+            };
+            let key_id = creds
+                .provider(provider)
+                .and_then(|p| p.api_key_id.as_deref());
+            let (org_reflex, sources) = org_runs_reflex(&client, org_id, key_id).await;
             if !org_reflex && !annotating {
                 return Self::direct(gateway);
             }
@@ -52,10 +70,20 @@ impl OrgProxy {
                 }
                 return Self::direct(gateway);
             }
-            let page = annotating.then(|| crate::local_proxy::PageConfig {
-                api: super::mcp::page_api(creds.user_token.as_deref().unwrap_or(""), session_id),
-                agent,
-            });
+            let page = if annotating {
+                match client.into_annotation_api(org_id, session_id) {
+                    Ok(api) => Some(reflex_proxy::page::Page::new(api, agent)),
+                    Err(e) => {
+                        eprintln!("  Annotation off: {e:#}");
+                        if !org_reflex {
+                            return Self::direct(gateway);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let proxy = match start_reflex(&gateway, org_reflex, sources.as_ref(), page).await {
                 Ok(proxy) => Some(proxy),
                 Err(e) => {
@@ -108,19 +136,10 @@ fn annotate_turns(env: Option<bool>, profile: Option<bool>) -> bool {
 /// format. Off when Edgee cannot say in time: the session starts as usual.
 #[cfg(all(feature = "reflex", unix))]
 async fn org_runs_reflex(
-    creds: &crate::config::Credentials,
-    provider: &str,
+    client: &crate::api::ApiClient,
+    org_id: &str,
+    key_id: Option<&str>,
 ) -> (bool, Option<crate::api::ReflexSources>) {
-    let (Some(token), Some(org_id)) = (
-        creds.user_token.as_deref().filter(|t| !t.is_empty()),
-        creds.org_id.as_deref().filter(|o| !o.is_empty()),
-    ) else {
-        return (false, None);
-    };
-    let Ok(client) = crate::api::ApiClient::new(token) else {
-        return (false, None);
-    };
-    let key_id = creds.provider(provider).and_then(|p| p.api_key_id.as_deref());
     match tokio::time::timeout(ORG_REFLEX_TIMEOUT, client.get_org_reflex(org_id, key_id)).await {
         Ok(Ok(org)) => (org.enabled, org.model_sources),
         Ok(Err(e)) => {
@@ -152,7 +171,7 @@ async fn start_reflex(
     gateway: &str,
     org_reflex: bool,
     sources: Option<&crate::api::ReflexSources>,
-    page: Option<crate::local_proxy::PageConfig<'_>>,
+    page: Option<reflex_proxy::page::Page>,
 ) -> anyhow::Result<crate::local_proxy::LocalProxy> {
     // The debug labeller runs in-process, without a daemon to serve the page.
     #[cfg(debug_assertions)]

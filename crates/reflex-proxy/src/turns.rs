@@ -148,7 +148,11 @@ impl Prompt {
         let conversation = body["conversation"]
             .as_str()
             .or_else(|| body["conversation"]["id"].as_str());
-        Self::from_messages(&messages, conversation, body["previous_response_id"].as_str())
+        Self::from_messages(
+            &messages,
+            conversation,
+            body["previous_response_id"].as_str(),
+        )
     }
 
     fn from_messages(

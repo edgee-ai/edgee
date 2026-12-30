@@ -18,16 +18,6 @@ pub(super) fn edgee_http_headers(token: &str, launch_id: &str) -> std::collectio
     ])
 }
 
-/// Where the annotation page saves this launch's answers.
-#[cfg(all(feature = "reflex", unix))]
-pub(super) fn page_api(token: &str, launch_id: &str) -> reflex_proxy::page::Api {
-    reflex_proxy::page::Api {
-        url: crate::config::mcp_base_url(),
-        headers: edgee_http_headers(token, launch_id),
-        session_id: launch_id.to_string(),
-    }
-}
-
 /// Edgee HTTP server entry with explicit launch context.
 pub(super) fn edgee_http_server(token: &str, launch_id: &str) -> serde_json::Value {
     serde_json::json!({

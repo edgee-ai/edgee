@@ -288,7 +288,7 @@ pub async fn start(
     bundle: PathBuf,
     gateway: &str,
     org_reflex: bool,
-    page: Option<crate::local_proxy::PageConfig<'_>>,
+    page: Option<reflex_proxy::page::Page>,
 ) -> Result<crate::local_proxy::LocalProxy> {
     let lease = uuid::Uuid::new_v4().to_string();
     let joined = daemon::ensure(&bundle, &lease, 0, None).await?;
@@ -296,18 +296,15 @@ pub async fn start(
     let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
     let loading = !status.is_ready();
     let mut session = Session::ready(remote);
-    if let Some(config) = page {
-        let page = if status.annotation_page {
-            reflex_proxy::page::Page::new(config.api, config.agent)
+    if let Some(page) = page {
+        if status.annotation_page {
+            session = session.with_page(page);
         } else {
-            Err(anyhow::anyhow!(
-                "The running daemon has no annotation page. After other sessions finish, run `edgee reflex stop` and relaunch."
-            ))
-        };
-        match page {
-            Ok(page) => session = session.with_page(page),
-            Err(e) if org_reflex => eprintln!("  Annotation off: {e:#}"),
-            Err(e) => return Err(e),
+            let message = "The running daemon has no annotation page. After other sessions finish, run `edgee reflex stop` and relaunch.";
+            if !org_reflex {
+                anyhow::bail!(message);
+            }
+            eprintln!("  Annotation off: {message}");
         }
     }
     let info = crate::local_proxy::ReflexInfo {

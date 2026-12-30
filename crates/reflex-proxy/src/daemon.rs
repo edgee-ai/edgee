@@ -640,11 +640,10 @@ mod tests {
         };
         // Session a has a page, its turn on it; b does not.
         let api = crate::page::Api {
-            url: "http://127.0.0.1:1".into(),
-            headers: HashMap::new(),
-            session_id: "sess-a".into(),
+            url: "http://127.0.0.1:1".parse().unwrap(),
+            client: reqwest::Client::new(),
         };
-        let page = crate::page::Page::new(api, "Claude Code").unwrap();
+        let page = crate::page::Page::new(api, "Claude Code");
         let session = crate::session::Session::ready(Simulated).with_page(page);
         session
             .observe(

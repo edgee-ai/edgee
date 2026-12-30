@@ -6,7 +6,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use reflex_proxy::page::Api;
 use reflex_proxy::session::Session;
 use tokio::task::JoinSet;
 
@@ -20,12 +19,6 @@ pub struct ReflexInfo {
     pub loading: bool,
     /// Why the session shares a daemon set up otherwise than it asked, if it does.
     pub shared: Option<String>,
-}
-
-/// An opted-in agent and the API where its answers go.
-pub struct PageConfig<'a> {
-    pub api: Api,
-    pub agent: &'a str,
 }
 
 pub struct LocalProxy {
@@ -71,7 +64,9 @@ impl LocalProxy {
     }
 
     pub fn page_socket(&self) -> Option<PathBuf> {
-        self.folder.as_ref().map(|dir| dir.path().join("reflex.sock"))
+        self.folder
+            .as_ref()
+            .map(|dir| dir.path().join("reflex.sock"))
     }
 
     /// Keep the daemon lease alive until the agent exits.
@@ -86,14 +81,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_serves_from_a_private_folder_removed_after_it() {
-        let api = Api {
-            url: "http://127.0.0.1:1".into(),
-            headers: Default::default(),
-            session_id: "s1".into(),
-        };
-        let page = reflex_proxy::page::Page::new(api, "Claude Code").unwrap();
+        let api = crate::api::ApiClient::with_base_url("token", "http://127.0.0.1:1")
+            .unwrap()
+            .into_annotation_api("org", "s1")
+            .unwrap();
+        let page = reflex_proxy::page::Page::new(api, "Claude Code");
         let session = Session::ready(reflex_proxy::session::Simulated).with_page(page);
-        let proxy = LocalProxy::serve(session, "http://127.0.0.1:1", ReflexInfo::default()).unwrap();
+        let proxy =
+            LocalProxy::serve(session, "http://127.0.0.1:1", ReflexInfo::default()).unwrap();
         assert!(proxy.base_url.starts_with("http://127.0.0.1:"));
         let socket = proxy.page_socket().unwrap();
         let folder = socket.parent().unwrap();

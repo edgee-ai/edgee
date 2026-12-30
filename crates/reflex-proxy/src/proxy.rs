@@ -543,11 +543,10 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let gateway = gateway(seen.clone()).await;
         let api = crate::page::Api {
-            url: gateway.clone(),
-            headers: Default::default(),
-            session_id: "session-1".into(),
+            url: gateway.parse().unwrap(),
+            client: reqwest::Client::new(),
         };
-        let page = crate::page::Page::new(api, "Claude Code").unwrap();
+        let page = crate::page::Page::new(api, "Claude Code");
         let reflex = Session::ready(crate::session::Simulated).with_page(page);
         let address = proxy(&gateway, reflex.clone()).await;
 

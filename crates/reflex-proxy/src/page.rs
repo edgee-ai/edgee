@@ -4,15 +4,15 @@
 //! it the answers given to them (`POST /v1/page/answer`).
 //!
 //! The proxy reports new turns ([`Page::started`]). The next request carries the previous
-//! reply in its conversation history. Only labels are sent to the Edgee API's `annotateTurn`.
+//! reply in its conversation history. Only labels and turn metadata go to the Edgee API.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use hyper::{header, StatusCode};
+use hyper::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
@@ -71,11 +71,10 @@ fn allowed(field: &str, value: &str) -> bool {
         .any(|(name, values)| *name == field && values.contains(&value))
 }
 
-/// Where answers are saved: the Edgee MCP server, as the launched session reaches it.
+/// An authenticated client and the annotation endpoint for this launch.
 pub struct Api {
-    pub url: String,
-    pub headers: HashMap<String, String>,
-    pub session_id: String,
+    pub url: reqwest::Url,
+    pub client: reqwest::Client,
 }
 
 #[derive(Deserialize)]
@@ -101,19 +100,17 @@ pub struct Page {
     agent: String,
     turn_counter: AtomicUsize,
     api: Api,
-    client: reqwest::Client,
     turns: Mutex<VecDeque<Turn>>,
 }
 
 impl Page {
-    pub fn new(api: Api, agent: &str) -> Result<Self> {
-        Ok(Self {
+    pub fn new(api: Api, agent: &str) -> Self {
+        Self {
             agent: agent.to_owned(),
             turn_counter: AtomicUsize::new(0),
             api,
-            client: reqwest::Client::builder().timeout(SAVE_TIMEOUT).build()?,
             turns: Mutex::default(),
-        })
+        }
     }
 
     /// Keep the same label and request ID handles as the proxy: both can arrive later.
@@ -209,7 +206,7 @@ impl Page {
                 .iter()
                 .find(|t| t.id == turn_id)
                 .context("This turn is no longer in the session")?;
-            self.arguments(turn, &field, &value)
+            Self::arguments(turn, &field, &value)
         };
         self.save(args).await?;
         let mut turns = self.turns.lock().unwrap();
@@ -219,19 +216,14 @@ impl Page {
         Ok(())
     }
 
-    fn arguments(&self, turn: &Turn, field: &str, value: &str) -> Value {
+    fn arguments(turn: &Turn, field: &str, value: &str) -> Value {
         let mut args = json!({
-            "sessionId": self.api.session_id,
-            "turnStartedAt": turn.started_at,
-            "modVersion": VERSION,
+            "turn_started_at": turn.started_at,
+            "mod_version": VERSION,
         });
-        args[if field == "task_type" {
-            "taskType"
-        } else {
-            field
-        }] = json!(value);
+        args[field] = json!(value);
         if let Some(id) = turn.request.get() {
-            args["requestId"] = Value::String(id);
+            args["request_id"] = Value::String(id);
         }
         if let Some(Ok(label)) = turn.label.borrow().as_ref() {
             let suggested = Suggested::from(label);
@@ -249,53 +241,35 @@ impl Page {
                         reflex[name] = json!(value);
                     }
                 }
-                args["reflex"] = reflex;
+                args["local_reflex"] = reflex;
             }
         }
         args
     }
 
-    /// Calls `annotateTurn` on the Edgee MCP server.
-    async fn save(&self, arguments: Value) -> Result<()> {
-        let mut request = self
+    async fn save(&self, answer: Value) -> Result<()> {
+        let response = self
+            .api
             .client
-            .post(&self.api.url)
-            .header(header::ACCEPT, "application/json, text/event-stream");
-        for (name, value) in &self.api.headers {
-            request = request.header(name, value);
-        }
-        let response = request
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "annotateTurn", "arguments": arguments},
-            }))
+            .post(self.api.url.clone())
+            .timeout(SAVE_TIMEOUT)
+            .json(&answer)
             .send()
             .await
             .map_err(|e| anyhow!("Edgee could not be reached: {}", e.without_url()))?;
         let status = response.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(());
+        }
         if status == StatusCode::UNAUTHORIZED {
             bail!("Your Edgee login expired. Run `edgee auth login`, then launch again");
         }
-        if !status.is_success() {
-            bail!("Edgee answered {status}");
+        if let Ok(body) = response.json::<Value>().await {
+            if let Some(message) = body["error"]["message"].as_str() {
+                bail!("{message}");
+            }
         }
-        let answer: Value = response
-            .json()
-            .await
-            .context("Edgee's answer is not JSON")?;
-        if let Some(message) = answer["error"]["message"].as_str() {
-            bail!("{message}");
-        }
-        if answer["result"]["isError"] == true {
-            let said = answer["result"]["content"][0]["text"].as_str();
-            bail!("{}", said.unwrap_or("Edgee refused the answer"));
-        }
-        if !answer["result"].is_object() {
-            bail!("Edgee did not confirm the answer");
-        }
-        Ok(())
+        bail!("Edgee did not confirm the answer ({status})")
     }
 }
 
@@ -341,7 +315,7 @@ mod tests {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;
-    use hyper::header::HeaderMap;
+    use hyper::header::{HeaderMap, AUTHORIZATION};
     use hyper::{Request, Response};
 
     use super::*;
@@ -349,25 +323,28 @@ mod tests {
     use crate::proxy::Proxy;
     use crate::session::{Session, Simulated};
 
-    /// An HTTP server that answers `body` to all and keeps what it was sent.
-    async fn server(body: Value) -> (String, Arc<Mutex<Vec<(HeaderMap, Value)>>>) {
+    type Seen = Arc<Mutex<Vec<(hyper::http::request::Parts, Value)>>>;
+    const SAVED: (StatusCode, &str) = (StatusCode::NO_CONTENT, "");
+
+    async fn server((status, body): (StatusCode, &'static str)) -> (String, Seen) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let kept = seen.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let (seen, body) = (seen.clone(), body.to_string());
+                let seen = seen.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(move |r: Request<Incoming>| {
-                        let (seen, body) = (seen.clone(), body.clone());
+                        let seen = seen.clone();
                         async move {
-                            let headers = r.headers().clone();
-                            let sent = r.into_body().collect().await.unwrap().to_bytes();
+                            let (parts, sent) = r.into_parts();
+                            let sent = sent.collect().await.unwrap().to_bytes();
                             let sent = serde_json::from_slice(&sent).unwrap_or(Value::Null);
-                            seen.lock().unwrap().push((headers, sent));
+                            seen.lock().unwrap().push((parts, sent));
                             Ok::<_, std::convert::Infallible>(
                                 Response::builder()
+                                    .status(status)
                                     .header("x-edgee-request-id", "req-1")
                                     .body(Full::new(Bytes::from(body)))
                                     .unwrap(),
@@ -388,7 +365,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let board = Board::new(&format!("http://{}", listener.local_addr().unwrap()));
         let url = board.url();
-        let page = Page::new(api, agent).unwrap();
+        let page = Page::new(api, agent);
         let session = Session::ready(Simulated).with_page(page);
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("reflex.sock");
@@ -403,19 +380,27 @@ mod tests {
         (session, url)
     }
 
-    type Seen = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
+    fn annotation_api(base: &str, launch: &str) -> Api {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, "Bearer me".parse().unwrap());
+        Api {
+            url: format!("{base}/v1/organizations/org/launch-sessions/{launch}/turn-annotations")
+                .parse()
+                .unwrap(),
+            client: reqwest::Client::builder()
+                .default_headers(headers)
+                .build()
+                .unwrap(),
+        }
+    }
 
     /// A Claude Code request through the proxy, its page and what the gateway and API saw.
-    async fn session(api_answer: Value) -> (String, Seen, Seen) {
-        let (gateway, forwarded) = server(json!({})).await;
+    async fn session(api_answer: (StatusCode, &'static str)) -> (String, Seen, Seen) {
+        let (gateway, forwarded) = server((StatusCode::OK, "{}")).await;
         let (api, saved) = server(api_answer).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let api = Api {
-            url: api,
-            headers: HashMap::from([("Authorization".to_string(), "Bearer me".to_string())]),
-            session_id: "sess-1".into(),
-        };
+        let api = annotation_api(&api, "sess-1");
         let (session, url) = board(api, "Claude Code").await;
         tokio::spawn(Proxy::new(&gateway, session).unwrap().serve(listener));
         reqwest::Client::new()
@@ -426,10 +411,6 @@ mod tests {
             .await
             .unwrap();
         (url, forwarded, saved)
-    }
-
-    fn confirmed() -> Value {
-        json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}})
     }
 
     fn request(url: &str, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -457,8 +438,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_claude_request_is_annotated_from_the_proxy_alone() {
-        let (url, forwarded, saved) = session(confirmed()).await;
-        assert_eq!(forwarded.lock().unwrap()[0].0["x-edgee-annotate"], "1");
+        let (url, forwarded, saved) = session(SAVED).await;
+        assert_eq!(
+            forwarded.lock().unwrap()[0].0.headers["x-edgee-annotate"],
+            "1"
+        );
         let shown = state(&url).await;
         let turn = &shown["turns"][0];
         assert_eq!(turn["message"], "fix the login bug");
@@ -468,20 +452,23 @@ mod tests {
         assert_eq!(answer(&url, "task_type", "backend").await.status(), 200);
         {
             let saved = saved.lock().unwrap();
-            let (headers, call) = &saved[0];
-            assert_eq!(headers["authorization"], "Bearer me");
-            assert_eq!(call["params"]["name"], "annotateTurn");
-            let args = &call["params"]["arguments"];
-            assert_eq!(args["sessionId"], "sess-1");
-            assert_eq!(args["turnStartedAt"], turn["startedAt"]);
-            assert_eq!(args["requestId"], "req-1");
-            assert_eq!(args["taskType"], "backend");
+            let (request, args) = &saved[0];
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.headers[AUTHORIZATION], "Bearer me");
+            assert_eq!(
+                request.uri.path(),
+                "/v1/organizations/org/launch-sessions/sess-1/turn-annotations"
+            );
+            assert_eq!(args["turn_started_at"], turn["startedAt"]);
+            assert_eq!(args["request_id"], "req-1");
+            assert_eq!(args["task_type"], "backend");
             assert_eq!(
                 args["suggested"],
                 json!({"task_type": {"value": "debugging", "source": "reflex"}})
             );
-            assert_eq!(args["reflex"]["tier"], "low");
-            assert!(!call.to_string().contains("login bug"), "labels only");
+            assert_eq!(args["local_reflex"]["tier"], "low");
+            assert_eq!(args["local_reflex"]["taskType"], "debugging");
+            assert!(!args.to_string().contains("login bug"), "labels only");
         }
 
         assert_eq!(
@@ -492,7 +479,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_page_shows_every_session_and_answers_each_in_its_own() {
-        let (api, saved) = server(confirmed()).await;
+        let (api, saved) = server(SAVED).await;
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -503,12 +490,7 @@ mod tests {
             ("a", "Claude Code", "2026-01-01T00:00:02.000Z"),
             ("b", "Codex", "2026-01-01T00:00:01.5Z"),
         ] {
-            let api = Api {
-                url: api.clone(),
-                headers: HashMap::new(),
-                session_id: format!("sess-{lease}"),
-            };
-            let page = Page::new(api, agent).unwrap();
+            let page = Page::new(annotation_api(&api, &format!("sess-{lease}")), agent);
             let prompt = Prompt::from_api(
                 crate::turns::Api::Messages,
                 br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"fix it"}]}"#,
@@ -546,8 +528,8 @@ mod tests {
         assert_eq!(after["turns"][0]["answers"]["tier"], "high");
         assert_eq!(after["turns"][1]["answers"], json!({}));
         assert_eq!(
-            saved.lock().unwrap()[0].1["params"]["arguments"]["sessionId"],
-            "sess-b"
+            saved.lock().unwrap()[0].0.uri.path(),
+            "/v1/organizations/org/launch-sessions/sess-b/turn-annotations"
         );
 
         let gone = request(&url, reqwest::Method::POST, "/answer")
@@ -564,8 +546,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_edgee_refuses_is_not_kept() {
-        let refused = json!({"result": {"isError": true, "content": [{"type": "text", "text": "Session not found"}]}});
-        let (url, _, _) = session(refused).await;
+        let (url, _, _) = session((
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"message":"Session not found"}}"#,
+        ))
+        .await;
         let response = answer(&url, "tier", "high").await;
         assert_eq!(response.status(), 502);
         let said: Value = response.json().await.unwrap();
@@ -574,8 +559,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_login_page_or_expired_token_does_not_confirm_a_save() {
+        for reply in [
+            (StatusCode::OK, "<html>Login</html>"),
+            (StatusCode::UNAUTHORIZED, ""),
+        ] {
+            let (url, _, _) = session(reply).await;
+            let response = answer(&url, "tier", "high").await;
+            assert_eq!(response.status(), 502);
+            assert_eq!(state(&url).await["turns"][0]["answers"], json!({}));
+        }
+    }
+
+    #[tokio::test]
     async fn reading_and_answering_require_this_daemons_token() {
-        let (url, _, saved) = session(confirmed()).await;
+        let (url, _, saved) = session(SAVED).await;
         let (origin, _) = url.split_once("/#").unwrap();
         let other = Board::new(origin).url();
         let client = reqwest::Client::new();
@@ -599,7 +597,7 @@ mod tests {
 
     #[tokio::test]
     async fn answers_only_its_host_and_origin() {
-        let (url, forwarded, saved) = session(confirmed()).await;
+        let (url, forwarded, saved) = session(SAVED).await;
         let client = reqwest::Client::new();
         let (origin, _) = url.split_once("/#").unwrap();
         assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
@@ -626,12 +624,8 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_prompts_keep_separate_answers_but_retries_share_the_first_request_id() {
-        let (url, saved) = server(confirmed()).await;
-        let api = Api {
-            url,
-            headers: HashMap::new(),
-            session_id: "sess-1".into(),
-        };
+        let (url, saved) = server(SAVED).await;
+        let api = annotation_api(&url, "sess-1");
         let (session, url) = board(api, "Claude Code").await;
         let mut messages = Vec::new();
         for id in ["first", "second", "third"] {
@@ -659,26 +653,19 @@ mod tests {
             .unwrap();
         assert_eq!(answered["turns"][1]["answers"], json!({}));
         assert_eq!(answered["turns"][2]["answers"]["tier"], "low");
-        assert_eq!(
-            saved.lock().unwrap()[0].1["params"]["arguments"]["requestId"],
-            "third"
-        );
+        assert_eq!(saved.lock().unwrap()[0].1["request_id"], "third");
     }
 
     #[test]
     fn identical_openers_require_a_unique_match_in_the_right_conversation() {
-        let api = Api {
-            url: "http://127.0.0.1:1".into(),
-            headers: HashMap::new(),
-            session_id: "sess-1".into(),
-        };
-        let page = Page::new(api, "Codex").unwrap();
+        let page = Page::new(annotation_api("http://127.0.0.1:1", "sess-1"), "Codex");
         let start = |conversation: &str, input: &Value| {
             let body = json!({
                 "tools": [{"type": "function"}], "conversation": conversation, "input": input
             });
-            let prompt = Prompt::from_api(crate::turns::Api::Responses, body.to_string().as_bytes())
-                .unwrap();
+            let prompt =
+                Prompt::from_api(crate::turns::Api::Responses, body.to_string().as_bytes())
+                    .unwrap();
             let (_, label) = tokio::sync::watch::channel(None);
             page.started(Arc::new(prompt), label, RequestId::default());
         };
@@ -701,11 +688,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_belongs_to_the_matching_history_not_the_latest_matching_text() {
-        let api = Api {
-            url: "http://127.0.0.1:1".into(),
-            headers: HashMap::new(),
-            session_id: "sess-1".into(),
-        };
+        let api = annotation_api("http://127.0.0.1:1", "sess-1");
         let (session, url) = board(api, "Claude Code").await;
         let send = |topic: &str, reply: Option<&str>| {
             let mut messages = vec![
@@ -741,15 +724,11 @@ mod tests {
 
     #[tokio::test]
     async fn lists_new_main_turns_and_fills_in_the_previous_reply() {
-        let (gateway, _) = server(json!({})).await;
-        let (api, saved) = server(confirmed()).await;
+        let (gateway, _) = server((StatusCode::OK, "{}")).await;
+        let (api, saved) = server(SAVED).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let api = Api {
-            url: api,
-            headers: HashMap::new(),
-            session_id: "sess-1".into(),
-        };
+        let api = annotation_api(&api, "sess-1");
         let (session, url) = board(api, "Codex").await;
         tokio::spawn(Proxy::new(&gateway, session).unwrap().serve(listener));
         let send = |input: Value, subagent: bool| {
@@ -798,9 +777,9 @@ mod tests {
         let after: Value = answered.json().await.unwrap();
         assert_eq!(after["turns"][1]["answers"]["reaction"], "approval");
         let saved = saved.lock().unwrap();
-        let args = &saved[0].1["params"]["arguments"];
-        assert_eq!(args["turnStartedAt"], turns[1]["startedAt"]);
-        assert_eq!(args["requestId"], "req-1");
+        let args = &saved[0].1;
+        assert_eq!(args["turn_started_at"], turns[1]["startedAt"]);
+        assert_eq!(args["request_id"], "req-1");
         assert_eq!(args["reaction"], "approval");
     }
 }
