@@ -59,6 +59,9 @@ Reflex rates both tasks `medium` in complexity. It labels the test with dummy sa
 `standard` and the file with salaries by name `restricted`. The playground’s **Enterprise**
 policy recommends a private endpoint for the second request.
 
+**Try it.** Choose **Route sensitive data to a private model** in the playground. Compare
+**Payroll · Staff records** with **Payroll · Test data** under the simulated Enterprise policy.
+
 [Compare the payroll examples](https://huggingface.co/edgee/reflex-code#data-sensitivity).
 A `standard` prediction can miss sensitive content. Enforce access rules independently at your gateway.
 

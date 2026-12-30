@@ -86,6 +86,7 @@ fn prediction(label: Label, hardware: &str) -> Value {
 struct Playground {
     authority: String,
     hardware: &'static str,
+    sensitivity: bool,
     model: Bundle,
     ui: ui::Ui,
     page: Bytes,
@@ -230,14 +231,16 @@ impl Playground {
                 format!("Could not load Reflex. Run `{check_command}` to diagnose the model.")
             })
         })?;
+        let sensitivity = reflex_proxy::sensitivity_enabled() && model.manifest.supports_sensitivity();
         let page = ui.page(&json!({
             "model": manifest.display_name(),
             "version": manifest.version,
             "hardware": hardware,
-        }))?;
+        }), sensitivity)?;
         Ok(Self {
             authority,
             hardware,
+            sensitivity,
             model,
             ui,
             page,
@@ -274,6 +277,8 @@ impl Playground {
     }
 
     async fn classify(self: &Arc<Self>, request: Request<Incoming>) -> Reply {
+        let sensitivity = self.sensitivity
+            && request.headers().get("x-reflex-sensitivity").is_some_and(|v| v == "1");
         let content_type = request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -320,7 +325,9 @@ impl Playground {
                     "Please shorten the conversation to 1,000 tokens or fewer.",
                 ));
             }
-            let label = app.model.label(&input.ask())?;
+            let ask = input.ask();
+            let questions = app.model.manifest.question_names(ask.has_exchange(), sensitivity);
+            let label = app.model.label(&Ask { questions: Some(&questions), ..ask })?;
             Ok(json_response(
                 StatusCode::OK,
                 &prediction(label, app.hardware),
