@@ -32,7 +32,7 @@ let connected = true;
 let selected = null; // a turn id
 let following = true; // showing the newest turn, and moving on with it
 let active = null; // the field the digit keys answer
-const saving = new Map(); // "turn field" → value on its way
+const saving = new Map(); // "turn field" → the newest value chosen, until the API confirms it
 const failed = new Map(); // "turn field" → { value, why }
 const open = new Set(); // the replies unfolded
 
@@ -43,8 +43,11 @@ const human = (value) => {
   return words[0].toUpperCase() + words.slice(1);
 };
 const asked = (turn) => QUESTIONS.filter((q) => q.field !== "reaction" || turn.follows);
+// What the developer chose, saved or on its way: it moves the keyboard on.
 const answer = (turn, field) => saving.get(slot(turn, field)) ?? turn.answers[field];
 const unanswered = (turn) => asked(turn).find((q) => !answer(turn, q.field));
+// Only what the API confirmed counts as labeled.
+const unsaved = (turn) => asked(turn).find((q) => !turn.answers[q.field]);
 const current = () => state?.turns.find((t) => t.id === selected);
 // Several agents on the page: each turn says whose it is.
 const several = () => (state?.agents?.length ?? 0) > 1;
@@ -73,17 +76,17 @@ function select(id) {
 function drawTurns() {
   const list = $("turns");
   const top = list.scrollTop;
-  const done = state.turns.filter((t) => !unanswered(t)).length;
+  const done = state.turns.filter((t) => !unsaved(t)).length;
   $("count").textContent = `${done} of ${state.turns.length} labeled`;
   list.replaceChildren(
     ...state.turns.toReversed().map((turn) => {
-      const answered = asked(turn).filter((q) => answer(turn, q.field)).length;
+      const saved = asked(turn).filter((q) => turn.answers[q.field]).length;
       const when = new Date(turn.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       return el("li", {},
         el("button", { class: "row", "data-key": `row ${turn.id}`, "aria-current": turn.id === selected ? "true" : null, onclick: () => select(turn.id) },
           el("span", { class: "said" }, turn.message.slice(0, 120)),
-          el("span", { class: "dots", role: "img", "aria-label": `${answered} of ${asked(turn).length} answered` },
-            ...asked(turn).map((q) => el("i", { class: answer(turn, q.field) ? "done" : null }))),
+          el("span", { class: "dots", role: "img", "aria-label": `${saved} of ${asked(turn).length} saved` },
+            ...asked(turn).map((q) => el("i", { class: turn.answers[q.field] ? "done" : saving.has(slot(turn, q.field)) ? "saving" : null }))),
           el("span", { class: "when" }, several() ? `${turn.agent} · ${when}` : when)));
     }),
   );
@@ -118,6 +121,7 @@ function drawQuestion(turn, question) {
         class: `choice${suggested ? " suggested" : ""}`,
         "data-key": `choice ${turn.id} ${field} ${value}`,
         "aria-pressed": String(value === given),
+        "aria-busy": value === given && saving.has(slot(turn, field)) ? "true" : null,
         disabled: !connected,
         onclick: () => save(turn.id, field, value),
       }, el("kbd", { "aria-hidden": "true" }, KEYS[i]), human(value), suggested ? reflexIcon("suggested by Reflex") : null);
@@ -129,8 +133,8 @@ function drawQuestion(turn, question) {
 }
 
 function drawNext(turn) {
-  if (unanswered(turn)) return null;
-  const next = state.turns.findLast((t) => t.id !== turn.id && unanswered(t));
+  if (unsaved(turn)) return null;
+  const next = state.turns.findLast((t) => t.id !== turn.id && unsaved(t));
   return el("div", { class: "next" },
     el("p", {}, next ? "This turn is labeled." : "Every turn is labeled. The next one appears here."),
     next ? el("button", { class: "go", "data-key": "next", onclick: () => select(next.id) }, "Label another turn") : null);
@@ -151,7 +155,7 @@ function drawTurn(turn) {
       el("blockquote", { tabindex: long ? "0" : null }, turn.message),
       fold(turn, "reply", "Agent reply", turn.reply),
       fold(turn, "before", "Agent reply before this message", turn.before)),
-    el("div", { class: "card", "data-reflex": turn.reflex }, ...asked(turn).map((q) => drawQuestion(turn, q))),
+    el("div", { class: "card" }, ...asked(turn).map((q) => drawQuestion(turn, q))),
     drawNext(turn),
   ].filter(Boolean);
 }
@@ -185,16 +189,18 @@ function draw() {
   if (focused) document.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
 }
 
-function take(next) {
+function take(next, changed = false) {
   const text = JSON.stringify(next);
   const back = !connected;
   connected = true;
   // A finished turn gives way to the newest; one still being labeled stays.
-  const before = current();
   const added = next.turns.at(-1)?.id !== state?.turns.at(-1)?.id;
-  if (added && following && before && unanswered(before)) following = false;
   state = next;
-  if (text === drawn && !back) return;
+  const shown = current();
+  if (added && following && shown && (unsaved(shown) || [...saving.keys()].some((k) => k.startsWith(`${shown.id} `)))) {
+    following = false;
+  }
+  if (text === drawn && !back && !changed) return;
   drawn = text;
   draw();
 }
@@ -216,27 +222,41 @@ async function request(path, body) {
   return response;
 }
 
+// One save per answer at a time; a value chosen meanwhile goes next, so the newest choice wins.
 async function save(id, field, value) {
   const key = `${id} ${field}`;
-  if (!connected || saving.has(key)) return;
+  if (!connected) return;
   failed.delete(key);
+  const busy = saving.has(key);
   saving.set(key, value);
   const turn = current();
   if (turn?.id === id) active = unanswered(turn)?.field ?? field;
   draw();
-  try {
-    const response = await request("/answer", { turnId: id, field, value });
-    const body = await response.json();
-    if (!response.ok) throw new Error(body.detail);
-    state = body;
-  } catch (err) {
-    const why = err instanceof TypeError ? "Reflex did not answer" : String(err.message).replace(/\.$/, "");
-    failed.set(key, { value, why });
-    if (current()?.id === id) active = field;
+  if (busy) return;
+  let sent;
+  let failure = null;
+  let latest = null;
+  while (sent !== saving.get(key)) {
+    sent = saving.get(key);
+    try {
+      const response = await request("/answer", { turnId: id, field, value: sent });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.detail);
+      latest = body;
+      failure = null;
+    } catch (err) {
+      const why = err instanceof TypeError ? "Reflex did not answer" : String(err.message).replace(/\.$/, "");
+      failure = { value: sent, why };
+    }
   }
   saving.delete(key);
-  drawn = JSON.stringify(state);
-  draw();
+  if (failure) {
+    failed.set(key, failure);
+    if (current()?.id === id) active = field;
+  }
+  // Through `take`, so a turn that arrived meanwhile does not take the keyboard.
+  if (latest) take(latest, true);
+  else draw();
 }
 
 let timer;

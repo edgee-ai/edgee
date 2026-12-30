@@ -46,6 +46,16 @@ const SUBAGENT_HEADERS: [&str; 3] = [
     "x-parent-session-id",
 ];
 
+/// Where agents name the conversation a request belongs to: Claude Code (a new one on
+/// `/clear`), Codex (both spellings), pi through its Edgee extension, OpenCode.
+const CONVERSATION_HEADERS: [&str; 5] = [
+    "x-claude-code-session-id",
+    "session-id",
+    "session_id",
+    "x-edgee-harness-session-id",
+    "x-opencode-session-id",
+];
+
 /// The largest request passed on: a long session with images stays far below it.
 const MAX_BODY: usize = 256 << 20;
 
@@ -90,7 +100,8 @@ impl Proxy {
 
     /// Serves connections from `listener` until the task is dropped.
     pub async fn serve(self, listener: tokio::net::TcpListener) {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = crate::accepted(|| listener.accept()).await;
             let proxy = self.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |r| proxy.clone().forward(r));
@@ -111,7 +122,11 @@ impl Proxy {
         let turn = api.and_then(|api| {
             let json = decoded(&parts.headers, &body)?;
             let subagent = from_subagent(&parts.headers, &json);
-            self.reflex.observe(api, &json, subagent)
+            let conversation = CONVERSATION_HEADERS
+                .iter()
+                .find_map(|name| parts.headers.get(*name)?.to_str().ok())
+                .filter(|id| !id.trim().is_empty());
+            self.reflex.observe(api, &json, subagent, conversation)
         });
         let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let mut headers = parts.headers;
@@ -232,7 +247,6 @@ fn strip(headers: &mut HeaderMap) {
     headers.remove(header::TRANSFER_ENCODING);
 }
 
-/// An error in the Messages API's shape, so Claude Code shows it as it shows the gateway's.
 /// The request's JSON as the agent wrote it: Codex signed in with ChatGPT compresses its bodies.
 /// The gateway gets the bytes unchanged; only Reflex reads them decoded. None for an encoding
 /// this does not know, or a body that inflates past [`MAX_BODY`].
@@ -255,6 +269,7 @@ fn decoded<'a>(headers: &HeaderMap, body: &'a Bytes) -> Option<Cow<'a, [u8]>> {
     (json.len() <= MAX_BODY).then_some(Cow::Owned(json))
 }
 
+/// An error in the Messages API's shape, so Claude Code shows it as it shows the gateway's.
 fn error(status: StatusCode, message: &str) -> Response<Body> {
     let body = json!({"type": "error", "error": {"type": "api_error", "message": message}});
     Response::builder()
@@ -558,7 +573,12 @@ mod tests {
         ]);
         send(&address, &tool_loop).await;
         let (_, request) = reflex
-            .observe(Api::Messages, turn_start().to_string().as_bytes(), false)
+            .observe(
+                Api::Messages,
+                turn_start().to_string().as_bytes(),
+                false,
+                None,
+            )
             .unwrap();
         assert_eq!(request.get().as_deref(), Some("edgee-req-1"));
 

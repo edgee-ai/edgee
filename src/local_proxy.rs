@@ -9,6 +9,9 @@ use anyhow::Result;
 use reflex_proxy::session::Session;
 use tokio::task::JoinSet;
 
+/// The session socket's name in its private folder.
+const SOCKET: &str = "reflex.sock";
+
 /// Reflex as a session's proxy runs it.
 #[derive(Debug, Clone, Default)]
 pub struct ReflexInfo {
@@ -43,7 +46,7 @@ impl LocalProxy {
                 .prefix("edgee-reflex-")
                 .permissions(std::fs::Permissions::from_mode(0o700))
                 .tempdir()?;
-            let listener = tokio::net::UnixListener::bind(folder.path().join("reflex.sock"))?;
+            let listener = tokio::net::UnixListener::bind(folder.path().join(SOCKET))?;
             tasks.spawn(session.clone().serve_unix(listener));
             Some(folder)
         } else {
@@ -64,9 +67,7 @@ impl LocalProxy {
     }
 
     pub fn page_socket(&self) -> Option<PathBuf> {
-        self.folder
-            .as_ref()
-            .map(|dir| dir.path().join("reflex.sock"))
+        self.folder.as_ref().map(|dir| dir.path().join(SOCKET))
     }
 
     /// Keep the daemon lease alive until the agent exits.
@@ -86,7 +87,8 @@ mod tests {
             .into_annotation_api("org", "s1")
             .unwrap();
         let page = reflex_proxy::page::Page::new(api, "Claude Code");
-        let session = Session::ready(reflex_proxy::session::Simulated).with_page(page);
+        // No labeller: `Simulated` is debug-only, and the socket needs none.
+        let session = Session::default().with_page(page);
         let proxy =
             LocalProxy::serve(session, "http://127.0.0.1:1", ReflexInfo::default()).unwrap();
         assert!(proxy.base_url.starts_with("http://127.0.0.1:"));

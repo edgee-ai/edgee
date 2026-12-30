@@ -36,7 +36,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 toml = "1.1.2"
 uuid = { version = "1.23.1", features = ["v4"] }
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "process", "time", "fs"] }
-reqwest = { version = "0.13.2", default-features = false, features = ["json", "form"] }
+reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "json", "form"] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
 serde_json = "1.0.149"
 serde_yaml = "0.9.34"

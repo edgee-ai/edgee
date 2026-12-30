@@ -425,8 +425,17 @@ async fn run_with_reroute(
     // organization runs Reflex for this relay's key; it lives as long as the relay. Ctrl-C while
     // its model installs stops the relay: the partial download is a temporary folder, removed
     // when the install is dropped.
+    let org_proxy = crate::commands::launch::org_reflex::OrgProxy::start_with(
+        &creds,
+        &provider,
+        &gateway_url,
+        annotated_name(&agent),
+        &session_id,
+        // Cursor speaks Connect-RPC, not an API the proxy reads turns from.
+        is_cursor(&agent).then_some("Reflex cannot read Cursor's requests."),
+    );
     let reflex = tokio::select! {
-        reflex = crate::commands::launch::org_reflex::OrgProxy::start(&creds, &provider, &gateway_url, annotated_name(&agent), &session_id) => reflex,
+        reflex = org_proxy => reflex,
         _ = tokio::signal::ctrl_c() => std::process::exit(130),
     };
     let mut gateway = build_gateway_target(

@@ -58,6 +58,9 @@ relaunch the annotated agent with the updated CLI.
 Requests that Codex, OpenCode or Claude mark as a subagent's are left out; other agents do not mark
 theirs, so a subagent's first message can appear as a turn. Only labels are saved, never text.
 
+[The annotation page](annotation-page.md) diagrams the components, one turn, and the security
+model.
+
 This document answers six questions, mechanism by mechanism, with links to each vendor's own
 documentation. The [FAQ](#faq) answers them in this order:
 

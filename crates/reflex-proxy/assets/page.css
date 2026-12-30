@@ -30,7 +30,6 @@ body {
     linear-gradient(var(--line) 1px, transparent 1px) 0 -1px / 100% 32px,
     linear-gradient(90deg, var(--line) 1px, transparent 1px) -1px 0 / 32px 100%,
     var(--bg);
-  background-blend-mode: normal;
   font: 14px/1.5 Supreme, Arial, Helvetica, sans-serif;
 }
 /* Leaves the grid barely visible. */
@@ -97,6 +96,7 @@ nav { border-right: 1px solid var(--line); background: var(--panel); }
 .dots { display: flex; gap: 3px; align-items: center; }
 .dots i { width: 14px; height: 4px; background: var(--edge); }
 .dots i.done { background: var(--blue); }
+.dots i.saving { background: transparent; box-shadow: inset 0 0 0 1px var(--blue); }
 
 #turn { width: 100%; max-width: 1040px; padding: 24px 32px 40px; }
 

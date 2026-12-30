@@ -283,9 +283,10 @@ fn admin_settings_path() -> Option<PathBuf> {
 
 /// Refuses a launch agy would silently route elsewhere: admin settings that pin
 /// another `gateway.url`, or that agy cannot parse. `None` means no readable file.
-fn check_admin_settings(content: Option<&str>, gateway_url: &str) -> Result<()> {
+/// Whether they pin Edgee's own gateway, which agy then uses instead of a local proxy.
+fn check_admin_settings(content: Option<&str>, gateway_url: &str) -> Result<bool> {
     let Some(content) = content else {
-        return Ok(());
+        return Ok(false);
     };
     let settings: Value = serde_json::from_str(content).map_err(|e| {
         anyhow::anyhow!(
@@ -302,7 +303,7 @@ fn check_admin_settings(content: Option<&str>, gateway_url: &str) -> Result<()> 
             gateway_url.trim_end_matches('/')
         );
     }
-    Ok(())
+    Ok(pinned.is_some())
 }
 
 fn edgee_mcp_entry(mcp_url: &str, token: &str, launch_id: &str) -> Value {
@@ -518,12 +519,15 @@ async fn launch_gateway(
     let mcp_disabled = matches!(client, Client::Desktop) || super::mcp_injection_disabled_with_org(org.as_ref());
 
     // Admin settings outrank the environment, so refuse before any side effect.
-    if let Some(path) = admin_settings_path() {
+    let pinned = match admin_settings_path() {
         // An unreadable file (permissions) is unreadable to agy as well.
-        let content = std::fs::read_to_string(&path).ok();
-        check_admin_settings(content.as_deref(), &gateway_url)
-            .with_context(|| format!("Refusing to launch: {}", path.display()))?;
-    }
+        Some(path) => {
+            let content = std::fs::read_to_string(&path).ok();
+            check_admin_settings(content.as_deref(), &gateway_url)
+                .with_context(|| format!("Refusing to launch: {}", path.display()))?
+        }
+        None => false,
+    };
 
     // ACP never prompts: an unset preference means no MCP.
     if !mcp_disabled && !acp {
@@ -541,7 +545,15 @@ async fn launch_gateway(
 
     // Step 4: agy has no model discovery in gateway mode, so hand it the list.
     // Through the local proxy when the developer annotates or the organization runs Reflex.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, "antigravity", &gateway_url, "Antigravity", &session_id).await;
+    let reflex = super::org_reflex::OrgProxy::start_with(
+        &creds,
+        "antigravity",
+        &gateway_url,
+        "Antigravity",
+        &session_id,
+        pinned.then_some("admin_settings.json pins agy to the gateway, past the local proxy."),
+    )
+    .await;
     let launch_env = gateway_mode_env(&creds, reflex.base_url(), &api_key, &session_id, wire).await?;
 
     let mut cmd = std::process::Command::new(binary);
@@ -777,11 +789,12 @@ mod tests {
     #[test]
     fn admin_settings_pinning_another_gateway_refuse_the_launch() {
         let ours = "https://api.edgee.ai/";
-        assert!(check_admin_settings(None, ours).is_ok());
-        assert!(check_admin_settings(Some(r#"{"gateway":{"url":"https://api.edgee.ai"}}"#), ours).is_ok());
-        assert!(check_admin_settings(Some(r#"{"gateway":{"url":"https://api.edgee.ai/"}}"#), "https://api.edgee.ai").is_ok());
-        assert!(check_admin_settings(Some(r#"{"other":1}"#), ours).is_ok());
-        assert!(check_admin_settings(Some(r#"{"gateway":{}}"#), ours).is_ok());
+        assert!(!check_admin_settings(None, ours).unwrap());
+        // Edgee's own gateway pinned: launched, but past any local proxy.
+        assert!(check_admin_settings(Some(r#"{"gateway":{"url":"https://api.edgee.ai"}}"#), ours).unwrap());
+        assert!(check_admin_settings(Some(r#"{"gateway":{"url":"https://api.edgee.ai/"}}"#), "https://api.edgee.ai").unwrap());
+        assert!(!check_admin_settings(Some(r#"{"other":1}"#), ours).unwrap());
+        assert!(!check_admin_settings(Some(r#"{"gateway":{}}"#), ours).unwrap());
 
         let err = check_admin_settings(Some(r#"{"gateway":{"url":"https://corp.example"}}"#), ours)
             .unwrap_err()

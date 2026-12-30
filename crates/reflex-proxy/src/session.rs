@@ -184,8 +184,14 @@ impl Session {
     /// it starts one. A new turn has Reflex label its message in the background, with the
     /// exchange before it when the model reads one; a resent request shares the first one's.
     /// Only the developer's turns appear on the annotation page.
-    pub fn observe(&self, api: Api, body: &[u8], subagent: bool) -> Option<(Pending, RequestId)> {
-        let prompt = Arc::new(Prompt::from_api(api, body)?);
+    pub fn observe(
+        &self,
+        api: Api,
+        body: &[u8],
+        subagent: bool,
+        conversation: Option<&str>,
+    ) -> Option<(Pending, RequestId)> {
+        let prompt = Arc::new(Prompt::from_api(api, body, conversation)?);
         let begun = self.turns.begin(prompt.clone(), subagent);
         if let Some(sender) = begun.sender {
             if let Some(page) = self.page.as_ref().filter(|_| !subagent) {
@@ -203,7 +209,8 @@ impl Session {
     /// Serves the annotation page's reads and answers until the task is dropped.
     #[cfg(unix)]
     pub async fn serve_unix(self, listener: tokio::net::UnixListener) {
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = crate::accepted(|| listener.accept()).await;
             let page = self.page.clone();
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |r| Self::handle(page.clone(), r));
@@ -359,7 +366,7 @@ mod tests {
     }
 
     async fn labelled(session: &Session, body: &[u8]) -> Result<Label, String> {
-        let (pending, _) = session.observe(Api::Messages, body, false).unwrap();
+        let (pending, _) = session.observe(Api::Messages, body, false, None).unwrap();
         wait(pending, Duration::from_secs(5)).await.unwrap()
     }
 
@@ -396,7 +403,7 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a"}]}
         ]));
         assert!(session
-            .observe(Api::Messages, &tool_results, false)
+            .observe(Api::Messages, &tool_results, false, None)
             .is_none());
     }
 

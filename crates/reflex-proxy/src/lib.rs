@@ -41,6 +41,20 @@ fn clean(value: &str) -> String {
         .collect()
 }
 
+/// The next connection `accept` takes. Accepting fails only for that connection, or until
+/// descriptors free up: a server waits and tries again instead of ending.
+async fn accepted<S, A, F>(mut accept: impl FnMut() -> F) -> S
+where
+    F: std::future::Future<Output = std::io::Result<(S, A)>>,
+{
+    loop {
+        match accept().await {
+            Ok((stream, _)) => return stream,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+}
+
 /// What to label: a message and, after a turn, the exchange that led to it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ask<'a> {

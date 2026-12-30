@@ -2,8 +2,8 @@
 //! annotation page for all of them ([`crate::board`]).
 //!
 //! The CLI runs it in the background (`edgee reflex daemon`); each launch keeps its own proxy
-//! (and, for Claude Code, mod socket), and labels its turns with [`Remote`], which asks the
-//! daemon. It answers on a Unix socket in a folder only this user can open, over HTTP/1:
+//! (and, when annotating, a session socket), and labels its turns with [`Remote`], which asks
+//! the daemon. It answers on a Unix socket in a folder only this user can open, over HTTP/1:
 //!
 //! - `GET /v1/status`: [`Status`], what it serves and whether it is ready.
 //! - `GET /v1/page`: the private link for `edgee annotate`, or null without a page.
@@ -94,7 +94,8 @@ pub struct Status {
     /// The questions the model answers; empty until it is ready.
     #[serde(default)]
     pub questions: Vec<String>,
-    /// The private link itself is never part of status or a lease renewal.
+    /// Whether the daemon serves the annotation page; false from a daemon predating it. The
+    /// private link itself is never part of status or a lease renewal.
     #[serde(default)]
     pub annotation_page: bool,
 }
@@ -190,13 +191,11 @@ pub async fn serve(
 
 impl Daemon {
     async fn serve(&self, listener: tokio::net::UnixListener, idle: Duration) {
-        let daemon = self;
         loop {
-            let deadline = *daemon.last_seen.lock().unwrap() + idle;
+            let deadline = *self.last_seen.lock().unwrap() + idle;
             tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { break };
-                    let daemon = daemon.clone();
+                stream = crate::accepted(|| listener.accept()) => {
+                    let daemon = self.clone();
                     tokio::spawn(async move {
                         let service = hyper::service::service_fn(move |r| daemon.clone().handle(r));
                         let _ = hyper::server::conn::http1::Builder::new()
@@ -204,22 +203,20 @@ impl Daemon {
                             .await;
                     });
                 }
-                _ = daemon.stop.notified() => break,
+                _ = self.stop.notified() => break,
                 _ = tokio::time::sleep_until(deadline.into()) => {
-                    if daemon.sessions() == 0 && daemon.last_seen.lock().unwrap().elapsed() >= idle {
+                    if self.sessions() == 0 && self.last_seen.lock().unwrap().elapsed() >= idle {
                         break;
                     }
                     // Held by a session: look again once the lease could have lapsed.
-                    if daemon.sessions() > 0 {
-                        daemon.seen();
+                    if self.sessions() > 0 {
+                        self.seen();
                     }
                 }
             }
         }
     }
-}
 
-impl Daemon {
     fn seen(&self) {
         *self.last_seen.lock().unwrap() = Instant::now();
     }
@@ -650,6 +647,7 @@ mod tests {
                 crate::turns::Api::Messages,
                 br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"fix it"}]}"#,
                 false,
+                None,
             )
             .unwrap();
         let mine = dir.path().join("session.sock");

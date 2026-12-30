@@ -481,14 +481,20 @@ fn standalone_args(args: &[String]) -> Vec<String> {
 }
 
 
+/// Whether `args` attach to a running OpenCode server, which keeps its own configuration and
+/// session identity whatever this launch writes.
+fn attaches_to_server(args: &[String]) -> bool {
+    args.first().is_some_and(|arg| arg == "attach")
+        || args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
+            matches!(arg.as_str(), "--server" | "--attach")
+                || arg.starts_with("--server=")
+                || arg.starts_with("--attach=")
+        })
+}
+
 fn reject_session_override_server_attachment(args: &[String]) -> Result<()> {
     anyhow::ensure!(
-        args.first().is_none_or(|arg| arg != "attach")
-            && !args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| {
-                matches!(arg.as_str(), "--server" | "--attach")
-                    || arg.starts_with("--server=")
-                    || arg.starts_with("--attach=")
-            }),
+        !attaches_to_server(args),
         "OpenCode server attachment cannot install this launch's session identity. Start a standalone session without --server/--attach, or use organization pass-through mode."
     );
     Ok(())
@@ -562,7 +568,16 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let binary = util::resolve_binary("opencode");
     let version = detect_config_version(&binary);
     // Through the local proxy when the developer annotates or the organization runs Reflex.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, "opencode", &gateway_url, "OpenCode", &session_id).await;
+    let reflex = super::org_reflex::OrgProxy::start_with(
+        &creds,
+        "opencode",
+        &gateway_url,
+        "OpenCode",
+        &session_id,
+        attaches_to_server(&opts.args)
+            .then_some("the OpenCode server it attaches to keeps its own configuration."),
+    )
+    .await;
     let (provider_key, edgee_provider) = match version {
         ConfigVersion::V1 => (
             "provider",

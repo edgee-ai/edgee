@@ -2,10 +2,11 @@
 //! Reflex's daemon ([`crate::daemon`]) on 127.0.0.1.
 //!
 //! The page keeps no turns. Each session holds its own ([`crate::page::Page`]) and registers its
-//! socket with its lease on the daemon; the page asks each one for its turns when the browser
-//! reads it (`GET /v1/page/state`) and hands an answer to the session whose turn it is
-//! (`POST /v1/page/answer`), which saves it. A turn's id on the page is `<lease>:<turn id>`. A
-//! daemon that restarts loses nothing: the sessions register again with their next lease.
+//! socket with its lease on the daemon. When the browser reads `/state`, the page asks each
+//! session for its turns (`GET /v1/page/state` on its socket); an answer posted to `/answer`
+//! goes to the session whose turn it is (`POST /v1/page/answer`), which saves it. A turn's id
+//! on the page is `<lease>:<turn id>`. A daemon that restarts loses nothing: the sessions
+//! register again with their next lease.
 //!
 //! The browser gets a per-daemon bearer token from `edgee annotate` in the URL fragment.
 //! Static assets are public; every read or write of session data requires the token.
@@ -30,8 +31,9 @@ const MAX_BODY: usize = 16 << 10;
 /// How long a session may take to tell its turns: one that does not is left out of this read.
 const STATE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long a session may take to save an answer: it waits on Edgee.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a session may take to save an answer: it waits on the turn's gateway request id
+/// (`page::REQUEST_WAIT`), then on Edgee (`page::SAVE_TIMEOUT`).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(35);
 
 /// The page loads itself from here and its fonts from Edgee's site, and nothing else.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
@@ -68,7 +70,8 @@ impl Board {
     {
         let board = Arc::new(self);
         let registered = Arc::new(registered);
-        while let Ok((stream, _)) = listener.accept().await {
+        loop {
+            let stream = crate::accepted(|| listener.accept()).await;
             let (board, registered) = (board.clone(), registered.clone());
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |r| {

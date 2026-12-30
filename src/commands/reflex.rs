@@ -15,10 +15,10 @@
 //!
 //! - `stop` stops Reflex's daemon.
 //!
-//! `edgee launch claude`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
-//! profile), labels its Claude Code session's turns with Reflex's daemon, which loads the
-//! installed model once for every session (started by the first, `edgee reflex daemon`,
-//! hidden), and stops once no session has used it for a while.
+//! `edgee launch <agent>`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
+//! profile) or the organization runs Reflex, labels the session's turns with Reflex's daemon,
+//! which loads the installed model once for every session (started by the first, `edgee reflex
+//! daemon`, hidden), and stops once no session has used it for a while.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -71,11 +71,11 @@ enum Action {
         #[arg(long)]
         model: Option<PathBuf>,
     },
-    /// Stop Reflex's daemon, which serves the model to your Claude Code sessions (the next
+    /// Stop Reflex's daemon, which serves the model to your sessions (the next
     /// session starts it again)
     #[cfg(unix)]
     Stop,
-    /// Run Reflex's daemon in the foreground (`edgee launch claude` starts it in the background)
+    /// Run Reflex's daemon in the foreground (`edgee launch` starts it in the background)
     #[cfg(unix)]
     #[command(hide = true)]
     Daemon,
@@ -1014,7 +1014,7 @@ async fn daemon_line() -> String {
     };
     match status {
         None => format!(
-            "{} not running: the next annotated Claude Code session (`EDGEE_ANNOTATE=1`) starts it",
+            "{} not running: the next annotated session (`EDGEE_ANNOTATE=1`) starts it",
             style("Daemon ·").bold()
         ),
         Some(s) => {

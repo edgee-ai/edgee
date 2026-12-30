@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -124,14 +124,20 @@ impl Prompt {
     /// The new turn a Messages API request body starts, if it starts one; see
     /// [`Prompt::from_api`].
     pub fn from_request(body: &[u8]) -> Option<Self> {
-        Self::from_api(Api::Messages, body)
+        Self::from_api(Api::Messages, body, None)
     }
 
     /// The new turn a request body in `api` starts, if it starts one: its last message is the
     /// developer's, with text of their own. A request that carries tools' results continues a
     /// turn; one without tools is the agent's own (a title, a summary), not the agent's loop.
-    pub fn from_api(api: Api, body: &[u8]) -> Option<Self> {
+    /// `conversation` is the agent's own id for it, from the request's headers, else from its
+    /// body: the same opening message in two conversations (after Claude Code's `/clear`) is
+    /// two turns, not a resend.
+    pub fn from_api(api: Api, body: &[u8], conversation: Option<&str>) -> Option<Self> {
         let body: Value = serde_json::from_slice(body).ok()?;
+        let native = conversation
+            .map(str::to_owned)
+            .or_else(|| native_conversation(&body));
         // Code Assist wraps Gemini's request in `request`.
         let body = match api {
             Api::GenerateContent if body["contents"].is_null() => &body["request"],
@@ -145,26 +151,27 @@ impl Prompt {
             Api::Responses => response_items(body)?,
             Api::GenerateContent => gemini_contents(body)?,
         };
-        let conversation = body["conversation"]
+        let server_side = body["conversation"]
             .as_str()
             .or_else(|| body["conversation"]["id"].as_str());
         Self::from_messages(
             &messages,
-            conversation,
+            [native.as_deref(), server_side],
             body["previous_response_id"].as_str(),
         )
     }
 
     fn from_messages(
         messages: &[Message],
-        conversation: Option<&str>,
+        conversation: [Option<&str>; 2],
         parent: Option<&str>,
     ) -> Option<Self> {
         let (last, before) = messages.split_last()?;
         if !last.is_typed() {
             return None;
         }
-        // Responses clients can reference server-side history instead of resending it.
+        // Responses clients can reference server-side history instead of resending it, and
+        // agents name their conversations: neither is in the messages.
         let mut history = DefaultHasher::new();
         conversation.hash(&mut history);
         parent.hash(&mut history);
@@ -199,6 +206,17 @@ impl Prompt {
         self.previous_history == Some(candidate.history)
             && self.previous.as_ref() == Some(&candidate.text)
     }
+}
+
+/// The agent's own id for the conversation, when the body carries it: Claude Code's session in
+/// `metadata.user_id` (a JSON string, of which nothing else is kept), Code Assist's
+/// `request.sessionId`.
+fn native_conversation(body: &Value) -> Option<String> {
+    if let Some(id) = body["request"]["sessionId"].as_str() {
+        return Some(id.to_owned());
+    }
+    let user: Value = serde_json::from_str(body["metadata"]["user_id"].as_str()?).ok()?;
+    user["session_id"].as_str().map(str::to_owned)
 }
 
 /// Whether a request offers the model tools: in `tools`, or, in a Responses request, in an
@@ -314,18 +332,36 @@ fn gemini_contents(body: &Value) -> Option<Vec<Message>> {
 }
 
 /// The gateway's id for the usage row of a turn's first request, once it answered: set once.
-#[derive(Clone, Default)]
-pub struct RequestId(Arc<OnceLock<String>>);
+#[derive(Clone)]
+pub struct RequestId(Arc<watch::Sender<Option<String>>>);
+
+impl Default for RequestId {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(None).0))
+    }
+}
 
 impl RequestId {
     /// Keeps `id`, unless the turn has one already (a resent request keeps the first's).
     pub fn set(&self, id: &str) {
-        self.0.get_or_init(|| id.to_string());
+        self.0.send_if_modified(|kept| {
+            let new = kept.is_none();
+            if new {
+                *kept = Some(id.to_string());
+            }
+            new
+        });
     }
 
     /// The id, if the gateway answered already.
     pub(crate) fn get(&self) -> Option<String> {
-        self.0.get().cloned()
+        self.0.borrow().clone()
+    }
+
+    /// Waits at most `within` for the gateway to answer.
+    pub(crate) async fn wait(&self, within: Duration) {
+        let mut id = self.0.subscribe();
+        let _ = tokio::time::timeout(within, id.wait_for(Option::is_some)).await;
     }
 }
 
@@ -499,7 +535,8 @@ mod tests {
             {"role": "assistant", "content": "I added /login."},
             {"role": "user", "content": [{"type": "text", "text": "make the button bigger"}]}
         ]});
-        let prompt = Prompt::from_api(Api::ChatCompletions, body.to_string().as_bytes()).unwrap();
+        let prompt =
+            Prompt::from_api(Api::ChatCompletions, body.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "make the button bigger");
         assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
         assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
@@ -509,9 +546,12 @@ mod tests {
             {"role": "assistant", "tool_calls": [{"id": "a"}]},
             {"role": "tool", "tool_call_id": "a", "content": "done"}
         ]});
-        assert!(
-            Prompt::from_api(Api::ChatCompletions, tool_result.to_string().as_bytes()).is_none()
-        );
+        assert!(Prompt::from_api(
+            Api::ChatCompletions,
+            tool_result.to_string().as_bytes(),
+            None
+        )
+        .is_none());
     }
 
     #[test]
@@ -528,7 +568,7 @@ mod tests {
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I added /login."}]},
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "make the button bigger"}]}
         ]});
-        let prompt = Prompt::from_api(Api::Responses, body.to_string().as_bytes()).unwrap();
+        let prompt = Prompt::from_api(Api::Responses, body.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "make the button bigger");
         assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
         assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
@@ -541,15 +581,15 @@ mod tests {
             ]},
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "say hi"}]}
         ]});
-        let prompt = Prompt::from_api(Api::Responses, codex.to_string().as_bytes()).unwrap();
+        let prompt = Prompt::from_api(Api::Responses, codex.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "say hi");
         let no_tools = json!({"input": [
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "title this"}]}
         ]});
-        assert!(Prompt::from_api(Api::Responses, no_tools.to_string().as_bytes()).is_none());
+        assert!(Prompt::from_api(Api::Responses, no_tools.to_string().as_bytes(), None).is_none());
 
         let bare = json!({"tools": [{"type": "function"}], "input": "fix it"});
-        let prompt = Prompt::from_api(Api::Responses, bare.to_string().as_bytes()).unwrap();
+        let prompt = Prompt::from_api(Api::Responses, bare.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "fix it");
 
         let output = json!({"tools": [{"type": "function"}], "input": [
@@ -557,7 +597,7 @@ mod tests {
             {"type": "function_call", "call_id": "a"},
             {"type": "function_call_output", "call_id": "a", "output": "ok"}
         ]});
-        assert!(Prompt::from_api(Api::Responses, output.to_string().as_bytes()).is_none());
+        assert!(Prompt::from_api(Api::Responses, output.to_string().as_bytes(), None).is_none());
     }
 
     #[test]
@@ -574,7 +614,7 @@ mod tests {
         let wrapped = json!({"model": "m", "request": direct});
         for body in [direct.clone(), wrapped] {
             let prompt =
-                Prompt::from_api(Api::GenerateContent, body.to_string().as_bytes()).unwrap();
+                Prompt::from_api(Api::GenerateContent, body.to_string().as_bytes(), None).unwrap();
             assert_eq!(prompt.text, "make the button bigger");
             assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
             assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
@@ -620,13 +660,41 @@ mod tests {
                 "previous_response_id": parent,
                 "input": "continue",
             });
-            let prompt = Prompt::from_api(Api::Responses, body.to_string().as_bytes()).unwrap();
+            let prompt =
+                Prompt::from_api(Api::Responses, body.to_string().as_bytes(), None).unwrap();
             turns.begin(Arc::new(prompt), false)
         };
         let first = send("resp_1");
         let second = send("resp_2");
         assert!(!first.label.same_channel(&second.label));
         assert!(second.label.same_channel(&send("resp_2").label));
+    }
+
+    #[test]
+    fn the_same_opening_message_in_another_conversation_is_a_new_turn() {
+        let turns = Turns::default();
+        let messages = json!([{"role": "user", "content": "fix the build"}]);
+        // Claude Code names its session in a header, or in the body's metadata; `/clear` starts
+        // a new one.
+        let in_header = |session: &str| {
+            let prompt = Prompt::from_api(Api::Messages, &request(messages.clone()), Some(session));
+            turns.begin(Arc::new(prompt.unwrap()), false)
+        };
+        let first = in_header("s1");
+        assert!(in_header("s1").sender.is_none());
+        assert!(in_header("s2").sender.is_some());
+        let in_body = |session: &str| {
+            let user_id = json!({"device_id": "d", "session_id": session}).to_string();
+            let body = json!({
+                "tools": [{"name": "Bash"}],
+                "metadata": {"user_id": user_id},
+                "messages": messages,
+            });
+            let prompt = Prompt::from_api(Api::Messages, body.to_string().as_bytes(), None);
+            turns.begin(Arc::new(prompt.unwrap()), false)
+        };
+        assert!(first.label.same_channel(&in_body("s1").label));
+        assert!(in_body("s3").sender.is_some());
     }
 
     #[test]

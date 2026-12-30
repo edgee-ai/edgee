@@ -31,8 +31,30 @@ impl OrgProxy {
         agent: &str,
         session_id: &str,
     ) -> Self {
+        Self::start_with(creds, provider, gateway, agent, session_id, None).await
+    }
+
+    /// [`OrgProxy::start`], unless `unannotated` says why this launch's turns never reach the
+    /// proxy or are not read by it: then no annotation page is announced to stay empty.
+    pub(crate) async fn start_with(
+        creds: &crate::config::Credentials,
+        provider: &str,
+        gateway: &str,
+        agent: &str,
+        session_id: &str,
+        unannotated: Option<&str>,
+    ) -> Self {
         let gateway = gateway.trim_end_matches('/').to_string();
-        let annotating = annotate_turns(crate::config::annotate_env_override(), creds.annotate);
+        let mut annotating = annotate_turns(crate::config::annotate_env_override(), creds.annotate);
+        if let Some(why) = unannotated.filter(|_| annotating) {
+            annotating = false;
+            let off = format!("Annotation off for {agent}: {why}");
+            if super::preview::enabled() {
+                super::preview::note(off);
+            } else {
+                eprintln!("  {off}");
+            }
+        }
         #[cfg(all(feature = "reflex", unix))]
         {
             let (Some(token), Some(org_id)) = (

@@ -1,7 +1,7 @@
 //! `edgee reflex daemon`: Reflex's model, loaded once for every session on this machine, and the
 //! annotation page for all of them ([`reflex_proxy::daemon`], [`reflex_proxy::board`]).
 //!
-//! `edgee launch claude` starts it when none answers ([`ensure`]), in the background and on its
+//! `edgee launch` starts it when none answers ([`ensure`]), in the background and on its
 //! own (its own process group, its output in `daemon.log`). A lock file keeps it to one per user.
 //!
 //! Each session holds a lease on it ([`keep_alive`]). A launch that wants another edgee, model

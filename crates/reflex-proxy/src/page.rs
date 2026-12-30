@@ -29,6 +29,9 @@ const MAX_TEXT: usize = 20_000;
 
 const SAVE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long an answer given before the gateway answered the turn's request waits for its id.
+const REQUEST_WAIT: Duration = Duration::from_secs(10);
+
 /// Identifies the client that saved an answer.
 const VERSION: &str = "edgee-page/annotate-1";
 
@@ -87,6 +90,8 @@ struct Given {
 
 struct Turn {
     id: String,
+    /// Unique in the session: the API keys a turn's annotations by launch and millisecond.
+    started: OffsetDateTime,
     started_at: String,
     prompt: Arc<Prompt>,
     label: Pending,
@@ -115,16 +120,18 @@ impl Page {
 
     /// Keep the same label and request ID handles as the proxy: both can arrive later.
     pub(crate) fn started(&self, prompt: Arc<Prompt>, label: Pending, request: RequestId) {
+        let mut turns = self.turns.lock().unwrap();
         let now = OffsetDateTime::now_utc();
-        // The API keeps milliseconds.
-        let started_at = now
-            .replace_millisecond(now.millisecond())
-            .ok()
-            .and_then(|at| at.format(&Rfc3339).ok());
-        let Some(started_at) = started_at else {
+        // The API keys a turn by its millisecond: turns of one session never share one.
+        let Ok(mut started) = now.replace_millisecond(now.millisecond()) else {
             return;
         };
-        let mut turns = self.turns.lock().unwrap();
+        if let Some(last) = turns.back().map(|turn| turn.started) {
+            started = started.max(last + time::Duration::milliseconds(1));
+        }
+        let Ok(started_at) = started.format(&Rfc3339) else {
+            return;
+        };
         if let Some(reply) = &prompt.reply {
             let mut matches = turns.iter_mut().filter(|turn| prompt.follows(&turn.prompt));
             // An old request outside the retry window can have multiple page entries.
@@ -138,6 +145,7 @@ impl Page {
         let id = self.turn_counter.fetch_add(1, Ordering::Relaxed);
         turns.push_back(Turn {
             id: format!("turn-{id}"),
+            started,
             started_at,
             prompt,
             label,
@@ -200,6 +208,17 @@ impl Page {
         if !allowed(&field, &value) {
             bail!("Unknown {field}: {value}");
         }
+        let request = {
+            let turns = self.turns.lock().unwrap();
+            let turn = turns
+                .iter()
+                .find(|t| t.id == turn_id)
+                .context("This turn is no longer in the session")?;
+            turn.request.clone()
+        };
+        // An answer can come before the gateway answered: its id links the answer to the turn's
+        // usage row, a better match than the time.
+        request.wait(REQUEST_WAIT).await;
         let args = {
             let turns = self.turns.lock().unwrap();
             let turn = turns
@@ -494,10 +513,13 @@ mod tests {
             let prompt = Prompt::from_api(
                 crate::turns::Api::Messages,
                 br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"fix it"}]}"#,
+                None,
             )
             .unwrap();
             let (_, label) = tokio::sync::watch::channel(None);
-            page.started(Arc::new(prompt), label, RequestId::default());
+            let request = RequestId::default();
+            request.set(&format!("req-{lease}"));
+            page.started(Arc::new(prompt), label, request);
             page.turns.lock().unwrap()[0].started_at = started_at.into();
             let session = Session::ready(Simulated).with_page(page);
             let socket = dir.path().join(format!("{lease}.sock"));
@@ -556,6 +578,47 @@ mod tests {
         let said: Value = response.json().await.unwrap();
         assert_eq!(said["detail"], "Session not found");
         assert_eq!(state(&url).await["turns"][0]["answers"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn turns_of_one_session_never_share_a_millisecond() {
+        let page = Page::new(annotation_api("http://127.0.0.1:1", "sess-1"), "Codex");
+        for _ in 0..3 {
+            let prompt = Prompt::from_request(
+                br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"go"}]}"#,
+            );
+            let (_, label) = tokio::sync::watch::channel(None);
+            page.started(Arc::new(prompt.unwrap()), label, RequestId::default());
+        }
+        let turns = page.turns.lock().unwrap();
+        assert!(turns
+            .iter()
+            .zip(turns.iter().skip(1))
+            .all(|(a, b)| a.started < b.started));
+    }
+
+    #[tokio::test]
+    async fn an_answer_before_the_gateway_answered_waits_for_its_request_id() {
+        let (api, saved) = server(SAVED).await;
+        let page = Arc::new(Page::new(annotation_api(&api, "sess-1"), "Codex"));
+        let prompt = Prompt::from_request(
+            br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"go"}]}"#,
+        );
+        let (_, label) = tokio::sync::watch::channel(None);
+        let request = RequestId::default();
+        page.started(Arc::new(prompt.unwrap()), label, request.clone());
+        let answered = tokio::spawn({
+            let page = page.clone();
+            async move {
+                page.give(br#"{"turnId":"turn-0","field":"tier","value":"high"}"#)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(saved.lock().unwrap().is_empty(), "waits for the id");
+        request.set("req-late");
+        assert_eq!(answered.await.unwrap().0, StatusCode::OK);
+        assert_eq!(saved.lock().unwrap()[0].1["request_id"], "req-late");
     }
 
     #[tokio::test]
@@ -633,7 +696,7 @@ mod tests {
             let body = json!({"tools": [{"name": "Bash"}], "messages": messages}).to_string();
             for attempt in [id, "retry"] {
                 let (_, request) = session
-                    .observe(crate::turns::Api::Messages, body.as_bytes(), false)
+                    .observe(crate::turns::Api::Messages, body.as_bytes(), false, None)
                     .unwrap();
                 request.set(attempt);
             }
@@ -663,9 +726,12 @@ mod tests {
             let body = json!({
                 "tools": [{"type": "function"}], "conversation": conversation, "input": input
             });
-            let prompt =
-                Prompt::from_api(crate::turns::Api::Responses, body.to_string().as_bytes())
-                    .unwrap();
+            let prompt = Prompt::from_api(
+                crate::turns::Api::Responses,
+                body.to_string().as_bytes(),
+                None,
+            )
+            .unwrap();
             let (_, label) = tokio::sync::watch::channel(None);
             page.started(Arc::new(prompt), label, RequestId::default());
         };
@@ -706,6 +772,7 @@ mod tests {
                     crate::turns::Api::Messages,
                     body.to_string().as_bytes(),
                     false,
+                    None,
                 )
                 .unwrap();
         };
