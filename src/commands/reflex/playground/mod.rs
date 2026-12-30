@@ -325,7 +325,9 @@ impl Playground {
                     "Please shorten the conversation to 1,000 tokens or fewer.",
                 ));
             }
-            let label = app.model.label_with_sensitivity(&input.ask(), sensitivity)?;
+            let ask = input.ask();
+            let questions = app.model.manifest.question_names(ask.has_exchange(), sensitivity);
+            let label = app.model.label(&Ask { questions: Some(&questions), ..ask })?;
             Ok(json_response(
                 StatusCode::OK,
                 &prediction(label, app.hardware),

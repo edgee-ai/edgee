@@ -84,19 +84,47 @@ fn sensitivity_question(exchange: bool) -> Question {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SensitivitySource {
+    Native,
+    Space,
+}
+
 impl Manifest {
-    // Keep custom bundles' own questions and reference predictions intact.
-    pub(crate) fn supports_sensitivity(&self) -> bool {
-        self.name.as_deref() == Some("reflex-code")
-            && self.exchange.is_some()
-            && !self.questions.iter().any(|q| q.name == DATA_SENSITIVITY)
+    fn sensitivity_source(&self) -> Option<SensitivitySource> {
+        if let Some(q) = self.questions.iter().find(|q| q.name == DATA_SENSITIVITY) {
+            let compatible = self.capability.question != DATA_SENSITIVITY
+                && (q.values == ["standard", "restricted"]
+                    || q.values == ["restricted", "standard"]);
+            return compatible.then_some(SensitivitySource::Native);
+        }
+        (self.name.as_deref() == Some("reflex-code") && self.exchange.is_some())
+            .then_some(SensitivitySource::Space)
     }
 
-    fn sensitivity_for(&self, ask: &Ask, include_by_default: bool) -> Option<Question> {
-        let requested = ask.questions.map_or(include_by_default, |names| {
-            names.iter().any(|name| name == DATA_SENSITIVITY)
-        });
-        (requested && self.supports_sensitivity()).then(|| sensitivity_question(ask.has_exchange()))
+    pub(crate) fn supports_sensitivity(&self) -> bool {
+        self.sensitivity_source().is_some()
+    }
+
+    // The UI expects a sensitivity result even on the first turn. A native exchange
+    // question uses the bundle's placeholders for missing history.
+    pub(crate) fn question_names(&self, include_exchange: bool, sensitivity: bool) -> Vec<String> {
+        self.questions
+            .iter()
+            .filter(|q| {
+                q.name != DATA_SENSITIVITY && (include_exchange || q.reads == Reads::Message)
+            })
+            .map(|q| q.name.clone())
+            .chain(
+                (sensitivity && self.supports_sensitivity()).then(|| DATA_SENSITIVITY.to_owned()),
+            )
+            .collect()
+    }
+
+    fn extra_sensitivity(&self, ask: &Ask) -> Option<Question> {
+        let requested = ask.questions?.iter().any(|name| name == DATA_SENSITIVITY);
+        (requested && self.sensitivity_source() == Some(SensitivitySource::Space))
+            .then(|| sensitivity_question(ask.has_exchange()))
     }
 
     /// The model as people read it: `reflex-code 0.2.1`, or the run's name for a bundle
@@ -483,17 +511,7 @@ impl Labeller for Bundle {
     }
 
     fn questions(&self) -> Vec<String> {
-        self.manifest
-            .questions
-            .iter()
-            .filter(|q| q.name != DATA_SENSITIVITY)
-            .map(|q| q.name.clone())
-            .chain(
-                self.manifest
-                    .supports_sensitivity()
-                    .then(|| DATA_SENSITIVITY.to_owned()),
-            )
-            .collect()
+        self.manifest.question_names(true, true)
     }
 
     fn label(&self, ask: &Ask) -> Result<Label> {
@@ -651,18 +669,8 @@ impl Bundle {
     /// Label a message: the asked questions' answers, timed. The questions on the message
     /// share one pass, those on the exchange another.
     pub fn label(&self, ask: &Ask) -> Result<Label> {
-        self.label_with_sensitivity(ask, false)
-    }
-
-    /// The playground opts in through its request header. Launch sessions explicitly
-    /// list their questions so a shared daemon can serve both settings.
-    pub(crate) fn label_with_sensitivity(
-        &self,
-        ask: &Ask,
-        include_by_default: bool,
-    ) -> Result<Label> {
         let started = Instant::now();
-        let extra = self.manifest.sensitivity_for(ask, include_by_default);
+        let extra = self.manifest.extra_sensitivity(ask);
         let asked: Vec<&Question> = match ask.questions {
             Some(names) => names
                 .iter()
@@ -681,7 +689,6 @@ impl Bundle {
                 .manifest
                 .questions
                 .iter()
-                .chain(extra.iter())
                 .filter(|q| q.reads == Reads::Message || ask.has_exchange())
                 .collect(),
         };
@@ -854,33 +861,74 @@ mod tests {
     #[test]
     fn sensitivity_joins_the_relevant_pass_only_when_requested() {
         let mut m = manifest();
-        let mut ask = Ask::default();
-        assert!(m.sensitivity_for(&ask, true).is_none());
+        let names = ["capability".to_owned(), DATA_SENSITIVITY.to_owned()];
+        let mut ask = Ask {
+            questions: Some(&names),
+            ..Ask::default()
+        };
+        assert!(m.extra_sensitivity(&ask).is_none());
         m.name = Some("reflex-code".into());
-        assert!(m.sensitivity_for(&ask, false).is_none());
-        let message = m.sensitivity_for(&ask, true).unwrap();
+        assert_eq!(
+            m.question_names(false, true),
+            ["capability", DATA_SENSITIVITY]
+        );
+        assert_eq!(m.question_names(false, false), ["capability"]);
+        let message = m.extra_sensitivity(&ask).unwrap();
         assert_eq!(message.reads, Reads::Message);
         assert_eq!(message.values, ["standard", "restricted"]);
         assert_eq!(message.candidates.len(), 2);
 
-        let names = ["capability".to_owned(), DATA_SENSITIVITY.to_owned()];
-        ask.questions = Some(&names);
         ask.previous = Some("Check the staff payroll CSV.");
-        assert_eq!(
-            m.sensitivity_for(&ask, false).unwrap().reads,
-            Reads::Exchange
-        );
+        assert_eq!(m.extra_sensitivity(&ask).unwrap().reads, Reads::Exchange);
         ask.previous = None;
         ask.reply = Some("I checked the totals.");
-        assert_eq!(
-            m.sensitivity_for(&ask, false).unwrap().reads,
-            Reads::Exchange
-        );
+        assert_eq!(m.extra_sensitivity(&ask).unwrap().reads, Reads::Exchange);
         ask.questions = Some(&names[..1]);
-        assert!(m.sensitivity_for(&ask, true).is_none());
+        assert!(m.extra_sensitivity(&ask).is_none());
+        assert!(m.extra_sensitivity(&Ask::default()).is_none());
+    }
 
-        m.questions.push(message);
+    #[test]
+    fn native_sensitivity_is_requested_once_and_opt_out_keeps_the_manifest_intact() {
+        for exchange in [false, true] {
+            let mut m = manifest();
+            let mut native = sensitivity_question(exchange);
+            if exchange {
+                native.values.reverse();
+                native.candidates.reverse();
+            }
+            m.questions.push(native);
+            m.validate().unwrap();
+            assert!(m.supports_sensitivity());
+            m.name = Some("reflex-code".into());
+            for context in [false, true] {
+                let names = m.question_names(context, true);
+                assert_eq!(names.iter().filter(|n| *n == DATA_SENSITIVITY).count(), 1);
+                let ask = Ask {
+                    questions: Some(&names),
+                    previous: context.then_some("Payroll"),
+                    ..Ask::default()
+                };
+                assert!(m.extra_sensitivity(&ask).is_none());
+                let disabled = m.question_names(context, false);
+                assert!(!disabled.iter().any(|n| n == DATA_SENSITIVITY));
+                assert_eq!(disabled.iter().any(|n| n == "reaction_context"), context);
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_native_sensitivity_is_never_replaced_or_advertised() {
+        let mut m = manifest();
+        m.name = Some("reflex-code".into());
+        let mut native = sensitivity_question(false);
+        native.values = vec!["public".into(), "private".into()];
+        m.questions.push(native);
         assert!(!m.supports_sensitivity());
+        assert_eq!(
+            m.question_names(true, true),
+            ["capability", "reaction_context"]
+        );
     }
 
     #[test]

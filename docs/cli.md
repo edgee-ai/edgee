@@ -31,11 +31,16 @@ Use `--no-open` to print the URL without opening a browser or `--port 7860` to c
 
 ### Data Sensitivity (Beta)
 
-Reflex Code considers the latest developer message and the previous exchange when available.
+If the bundle defines `data_sensitivity` with the two labels `standard` and `restricted`,
+the CLI uses that question and the input context specified by the bundle. For Reflex Code
+bundles without this question, the CLI uses the playground question, which considers the
+latest developer message and the previous exchange when available.
+
 When Reflex Code is active in `edgee launch`, the CLI can send `standard` or `restricted`
 to Edgee Gateway with the other turn labels. The signal can miss sensitive data and does
 not block requests or enforce a routing policy. Set `REFLEX_SENSITIVITY=0` before running
-`edgee launch` or `edgee reflex playground` to disable it.
+`edgee launch` or `edgee reflex playground` to disable it. `edgee reflex check` always
+verifies the bundle’s original questions.
 
 ## Installation options
 
