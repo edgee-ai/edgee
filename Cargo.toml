@@ -21,7 +21,7 @@ path = "src/main.rs"
 
 [dependencies]
 # External dependencies
-anyhow = "1.0.102"
+anyhow = "1.0.105"
 argon2 = "0.5.3"
 base64 = "0.22"
 clap = { version = "4.6.1", features = ["derive", "env"] }
@@ -38,7 +38,7 @@ uuid = { version = "1.23.1", features = ["v4"] }
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "process", "time", "fs"] }
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "form"] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 tempfile = "3"
 self_update = { version = "0.44.0", default-features = false, optional = true, features = ["reqwest", "rustls"] }
