@@ -124,22 +124,38 @@ pub async fn run(opts: Options) -> Result<()> {
     }
 }
 
-/// Opens the annotation page with a one-time link from the daemon. The page spends its code
-/// within seconds, so the browser launcher's arguments, visible to other users, grant nothing
-/// lasting; the link is printed too, for a browser that cannot be opened from here.
+/// Opens the annotation page with one-time links from the daemon. The browser launcher's
+/// arguments can be visible to other users, so it gets only the path of a redirect in the
+/// daemon's private folder, holding one link. Another link is printed, for a browser that
+/// cannot read that folder (snap and Flatpak builds cannot read hidden ones) or that could not
+/// be started from here.
 #[cfg(unix)]
 async fn annotate() -> Result<()> {
     let socket = reflex::daemon::socket()?;
-    let link = reflex_proxy::daemon::page_url(&socket)
-        .await
-        .context("Cannot reach Reflex. Start an annotated session first, e.g. `EDGEE_ANNOTATE=1 edgee launch claude`")?
-        .context("This Reflex daemon serves no annotation page. Run `edgee reflex stop`, then relaunch your annotated agent")?;
-    if open::that(&link).is_ok() {
+    let link = || async {
+        reflex_proxy::daemon::page_link(&socket)
+            .await
+            .context("Cannot reach Reflex. Start an annotated session first, e.g. `EDGEE_ANNOTATE=1 edgee launch claude`")?
+            .context("This Reflex daemon serves no annotation page, or predates one-time links. Run `edgee reflex stop`, then relaunch your annotated agent")
+    };
+    let dir = reflex::daemon::dir()?;
+    let mut redirect = tempfile::NamedTempFile::new_in(&dir)?;
+    write!(
+        redirect,
+        r#"<!doctype html><meta http-equiv="refresh" content="0;url={}">"#,
+        link().await?
+    )?;
+    let path = dir.join("annotate.html");
+    redirect.persist(&path)?;
+    if open::that(&path).is_ok() {
         println!("  {} the annotation page", style("Opening").green());
     } else {
         println!("  {} no browser could be started from here", style("!").yellow());
     }
-    println!("  {}", style(format!("One-time link, for 2 minutes: {link}")).dim());
+    println!(
+        "  {}",
+        style(format!("Not open? This one-time link works for 2 minutes: {}", link().await?)).dim()
+    );
     Ok(())
 }
 

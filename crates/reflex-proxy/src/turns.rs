@@ -127,14 +127,26 @@ impl Message {
         self.role == Role::User && !self.texts.is_empty()
     }
 
+    /// The developer's own message: not one the agent wrote on their side.
     fn by_developer(&self) -> bool {
+        self.is_typed()
+            && !self.with_results
+            && !self.is_aside()
+            && !WORK_ORDERS
+                .iter()
+                .any(|work| self.texts[0].starts_with(work))
+    }
+
+    /// A side call or handoff the agent wrote on the developer's side: what the agent says
+    /// after it is not its reply to the developer.
+    fn is_aside(&self) -> bool {
         // Claude Code's quota probe is the whole text.
         self.is_typed()
             && !self.with_results
-            && self.texts[0] != "quota"
-            && !AGENT_TEXT
-                .iter()
-                .any(|agent| self.texts[0].starts_with(agent))
+            && (self.texts == ["quota"]
+                || AGENT_TEXT
+                    .iter()
+                    .any(|agent| self.texts[0].starts_with(agent)))
     }
 }
 
@@ -150,13 +162,17 @@ const ADDED: [&str; 7] = [
     "<INSTRUCTIONS>",
 ];
 
-/// How the messages agents write on the developer's side start, as the gateway tells them
-/// (`routing/labels/author.rs`, `routing/dynamic_routing/request.rs`): skills' bodies, work
-/// handed to another context, side calls and housekeeping. Labelled as turns, but not the
-/// developer's to annotate.
-const AGENT_TEXT: [&str; 18] = [
+/// How work the agent hands on starts, as the gateway tells it (`routing/labels/author.rs`): a
+/// skill's body, a subagent's assignment. Labelled as turns, but the developer's turn goes on.
+const WORK_ORDERS: [&str; 2] = [
     "Base directory for this skill",
     "Complete assignment thoroughly",
+];
+
+/// How the agents' side calls, handoffs and housekeeping on the developer's side start, as the
+/// gateway tells them (`routing/labels/author.rs`, `routing/dynamic_routing/request.rs`).
+/// Labelled as turns, but not the developer's to annotate, nor part of their exchange.
+const AGENT_TEXT: [&str; 16] = [
     "You are performing a CONTEXT CHECKPOINT",
     "Another language model started to solve",
     "Describe your most recent action",
@@ -235,12 +251,18 @@ impl Prompt {
         let mut previous = None;
         let mut previous_history = None;
         let mut reply = None;
+        // After a side call, until the developer writes again.
+        let mut aside = false;
         for message in before {
             if message.by_developer() {
                 previous = Some(message);
                 previous_history = Some(history.finish());
                 reply = None;
+                aside = false;
+            } else if message.is_aside() {
+                aside = true;
             } else if previous.is_some()
+                && !aside
                 && message.role == Role::Assistant
                 && !message.texts.is_empty()
             {
@@ -531,6 +553,26 @@ mod tests {
         ])))
         .unwrap();
         assert!(!side_call.by_developer);
+
+        // What the agent answers a side call is not its reply to the developer.
+        let after_title = Prompt::from_request(&request(json!([
+            asked,
+            done,
+            {"role": "user", "content": "Generate a session title for this conversation"},
+            {"role": "assistant", "content": "Crate release"},
+            {"role": "user", "content": "thanks"}
+        ])))
+        .unwrap();
+        assert_eq!(after_title.reply.as_deref(), Some("Released 1.2."));
+
+        // Only a message that is just `quota` is Claude Code's probe.
+        let quota = |content: Value| {
+            Prompt::from_request(&request(json!([{"role": "user", "content": content}])))
+        };
+        assert!(!quota(json!("quota")).unwrap().by_developer);
+        let asked_more =
+            json!([{"type": "text", "text": "quota"}, {"type": "text", "text": "raise it"}]);
+        assert!(quota(asked_more).unwrap().by_developer);
     }
 
     #[test]

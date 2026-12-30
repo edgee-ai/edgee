@@ -1,9 +1,7 @@
 "use strict";
 
-// The link carries a one-time code, spent here for the credential. That stays in this tab
-// across reloads, never in copied URLs, history or HTTP paths.
-const code = location.hash.slice(1);
-if (code) history.replaceState(null, "", "/");
+// Links carry a one-time code, spent here for the credential. That stays in this tab across
+// reloads, never in copied URLs, history or HTTP paths.
 let token = null;
 try {
   token = sessionStorage.getItem("reflex");
@@ -208,7 +206,8 @@ function take(next, changed = false) {
 }
 
 async function request(path, body) {
-  const headers = { authorization: `Bearer ${token}` };
+  const sent = token;
+  const headers = { authorization: `Bearer ${sent}` };
   if (body) headers["content-type"] = "application/json";
   const response = await fetch(path, {
     method: body ? "POST" : "GET",
@@ -216,7 +215,8 @@ async function request(path, body) {
     body: JSON.stringify(body),
     redirect: "error",
   });
-  if (response.status === 401) {
+  // Refused: unless a newer link replaced the credential meanwhile.
+  if (response.status === 401 && token === sent) {
     token = null;
     try { sessionStorage.removeItem("reflex"); } catch {}
     location.reload();
@@ -289,9 +289,6 @@ async function poll() {
   timer = setTimeout(poll, POLL_MS);
 }
 
-document.addEventListener("visibilitychange", poll);
-window.addEventListener("focus", poll);
-
 document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || !current()) return;
   if (e.key === "ArrowUp" || e.key === "ArrowDown") {
@@ -313,18 +310,31 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-// Spends the link's code for this daemon's credential. A spent or expired code leaves the one
-// this tab had, if any.
+// Spends the code of the link the tab was opened with, or one pasted into it, for this daemon's
+// credential. A spent or expired code leaves the one the tab had, if any.
 async function redeem() {
-  const response = await fetch("/token", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ code }),
-    redirect: "error",
-  });
-  if (!response.ok) return;
-  token = (await response.json()).token;
-  try { sessionStorage.setItem("reflex", token); } catch {}
+  const code = location.hash.slice(1);
+  if (!code) return;
+  history.replaceState(null, "", "/");
+  try {
+    const response = await fetch("/token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code }),
+      redirect: "error",
+    });
+    if (!response.ok) return;
+    token = (await response.json()).token;
+    try { sessionStorage.setItem("reflex", token); } catch {}
+  } catch {
+    // Reflex did not answer: polling says so.
+  }
 }
 
-(code ? redeem().catch(() => {}) : Promise.resolve()).then(poll);
+// Reads only once the link's code is spent, so no read goes out with a stale credential.
+redeem().then(() => {
+  document.addEventListener("visibilitychange", poll);
+  window.addEventListener("focus", poll);
+  window.addEventListener("hashchange", () => redeem().then(poll));
+  poll();
+});

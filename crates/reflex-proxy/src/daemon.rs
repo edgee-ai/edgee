@@ -6,7 +6,8 @@
 //! the daemon. It answers on a Unix socket in a folder only this user can open, over HTTP/1:
 //!
 //! - `GET /v1/status`: [`Status`], what it serves and whether it is ready.
-//! - `GET /v1/page`: a new one-time link for `edgee reflex annotate`, or null without a page.
+//! - `GET /v1/page/link`: a new one-time link for `edgee reflex annotate`, or null without a
+//!   page. A new path: daemons before one-time links answered `GET /v1/page` with their token.
 //! - `POST /v1/label` with `{"text", "previous", "reply", "questions"}`: the [`Label`], or 503
 //!   with `{"detail"}` while the model loads or when it failed.
 //! - `POST /v1/sessions` with `{"id", "page"}`: a session's lease, taken or renewed; answers
@@ -254,7 +255,7 @@ impl Daemon {
         let route = (request.method().clone(), request.uri().path().to_string());
         let (status, body) = match (&route.0, route.1.as_str()) {
             (&Method::GET, "/v1/status") => (StatusCode::OK, json!(self.status())),
-            (&Method::GET, "/v1/page") => {
+            (&Method::GET, "/v1/page/link") => {
                 (StatusCode::OK, json!(self.board.as_ref().map(Board::link)))
             }
             (&Method::POST, "/v1/label") => {
@@ -407,14 +408,13 @@ async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
 }
 
 /// A one-time browser link to the annotation page, over the user's private socket, never over
-/// loopback HTTP.
-pub async fn page_url(socket: &Path) -> Result<Option<String>> {
+/// loopback HTTP. None from a daemon without a page, or from one that predates one-time links.
+pub async fn page_link(socket: &Path) -> Result<Option<String>> {
     let response = crate::unix_client(socket, STATUS_TIMEOUT)?
-        .get("http://reflex/v1/page")
+        .get("http://reflex/v1/page/link")
         .send()
         .await?;
     if response.status() == StatusCode::NOT_FOUND {
-        // A daemon predating authenticated browser access.
         return Ok(None);
     }
     Ok(response.error_for_status()?.json().await?)
@@ -619,7 +619,7 @@ mod tests {
         let model = Model::ready(Simulated);
         let served = tokio::spawn(serve(model, about(), listener, LEASE, Some((board, page))));
         assert!(status(&socket).await.unwrap().annotation_page);
-        let link = page_url(&socket).await.unwrap().unwrap();
+        let link = page_link(&socket).await.unwrap().unwrap();
         let (url, code) = link.split_once("/#").unwrap();
         assert_eq!(url, origin);
         let redeem = || {

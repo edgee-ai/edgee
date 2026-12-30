@@ -30,8 +30,8 @@ flowchart LR
     proxy -- "new turn" --> page
     proxy -- "POST /v1/label" --> dsock
     launch -- "POST /v1/sessions {id, page}<br/>every 60 s" --> dsock
-    cli -- "GET /v1/page" --> dsock
-    cli -- "one-time link" --> browser
+    cli -- "GET /v1/page/link" --> dsock
+    cli -- "private redirect file,<br/>printed spare link" --> browser
     browser -- "POST /token {code}<br/>GET /state, POST /answer<br/>Bearer token" --> board
     board -- "GET /v1/page/state<br/>POST /v1/page/answer" --> sock
     sock --- page
@@ -56,7 +56,7 @@ flowchart LR
   [`src/reflex/daemon.rs`](../src/reflex/daemon.rs)). One per user, started by the first launch.
   Each session holds a lease (`POST /v1/sessions`, renewed every 60 s, lapses after 3 min) and
   names its session socket in it (`page`). `Status.annotation_page` says whether the daemon
-  serves the page; `GET /v1/page` returns the private link. Both are optional in protocol 1.
+  serves the page; `GET /v1/page/link` returns a one-time link. Both are optional in protocol 1.
 - **Board** ([`board.rs`](../crates/reflex-proxy/src/board.rs)). The page itself, on
   `127.0.0.1:47219` (any free port if taken). It keeps no turns: on each `/state` it asks every
   leased session socket (2 s each) and merges their turns oldest first, with ids
@@ -145,12 +145,14 @@ A request starts a turn when it offers tools and its last message is text the de
 - `POST /answer` and `POST /token` also require a JSON content type and, when the browser sends
   `Origin`, the board's own origin. Bodies are capped at 16 KiB. Every response is `no-store`,
   `nosniff`, `no-referrer`, with a CSP that only allows the page's own assets and Edgee's font.
-- `edgee reflex annotate` asks the daemon for a link over its Unix socket (`GET /v1/page`), in a
-  `0700` folder; links are never in `Status` or lease responses. Each link carries a new
+- `edgee reflex annotate` asks the daemon for links over its Unix socket (`GET /v1/page/link`),
+  in a `0700` folder; links are never in `Status` or lease responses. Each carries a new
   one-time code in its fragment, which the page spends on `POST /token` for the token: single
-  use, 2 minutes, at most 8 outstanding. The code may show in the browser launcher's arguments,
-  so any browser can open the link, including sandboxed ones that cannot read hidden folders;
-  the CLI prints it too.
+  use, 2 minutes, at most 8 outstanding. One link goes in `annotate.html` in that folder,
+  replaced atomically and removed when the daemon stops; the browser launcher gets only that
+  file's path, so no code is in process arguments. A second link is printed in the terminal, for
+  sandboxed browsers that cannot read hidden folders. Daemons before one-time links answered
+  `GET /v1/page` with their token; the new path keeps the CLI from mistaking that for a code.
 - The tab keeps the token in `sessionStorage` and clears the address bar. A `401` clears it.
   Processes running as the same user can still obtain the token.
 - Session sockets live in their own `0700` folders. Only labels and turn metadata go to the API,

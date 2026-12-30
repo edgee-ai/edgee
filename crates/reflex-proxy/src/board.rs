@@ -8,9 +8,9 @@
 //! on the page is `<lease>:<turn id>`. A daemon that restarts loses nothing: the sessions
 //! register again with their next lease.
 //!
-//! `edgee reflex annotate` opens the page with a one-time code in the URL fragment, which the
-//! page spends on `POST /token` for the per-daemon bearer token. The code is fit for a browser
-//! launcher's arguments, which other users can see: spent within seconds, and it expires.
+//! `edgee reflex annotate` opens the page through a redirect in the daemon's private folder and
+//! prints a spare link: each carries a one-time code in the URL fragment, which the page spends
+//! on `POST /token` for the per-daemon bearer token. Codes are single use and expire.
 //! Static assets are public; every read or write of session data requires the token.
 
 use std::convert::Infallible;
@@ -93,7 +93,7 @@ impl Board {
         let found = codes
             .iter()
             .position(|(live, _)| bool::from(live.as_bytes().ct_eq(code.as_bytes())));
-        found.map(|at| codes.swap_remove(at)).is_some()
+        found.map(|at| codes.remove(at)).is_some()
     }
 
     /// The page's address with the bearer token, as tests read and answer with it.

@@ -45,11 +45,11 @@ using the CLI's user token. Answers appear as saved only after a `204` response.
 To change annotation mode, relaunch with `EDGEE_ANNOTATE=1` or `0`.
 
 Launching an agent does not open a browser. Run `edgee reflex annotate` in another terminal.
-The CLI gets a link over the daemon's Unix socket and opens it. The link carries a one-time
-code, which the page spends for the daemon's token within seconds, so the code in the
-browser launcher's arguments grants nothing lasting. The tab removes it from the address bar
-and sends the token with reads and saves. The daemon issues a new token on restart.
-Processes running as the same user can still obtain it.
+The CLI gets one-time links over the daemon's Unix socket. It opens one through a user-only
+redirect file, so no code appears in process arguments, and prints another for a browser that
+cannot read that file. The page spends the code for the daemon's token, removes it from the
+address bar, and sends the token with reads and saves. The daemon issues a new token on
+restart. Processes running as the same user can still obtain it.
 
 The browser page is optional in Reflex protocol 1. If other sessions are using an older
 daemon without the page, new launches share it rather than interrupt those sessions.
