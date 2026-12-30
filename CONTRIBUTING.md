@@ -59,6 +59,24 @@ cargo run -- launch claude
 cargo run -- stats
 ```
 
+## Update the Reflex playground
+
+Run `make update-playground` on macOS or Linux to refresh the pinned
+[Space interface](https://huggingface.co/spaces/edgee/reflex-code) and run the
+updater and playground tests. The maintenance script uses Python 3.9+ with the
+standard library. It requires no Hugging Face account or model weights.
+
+To preview changes, run `python3 scripts/update-playground.py --check`. It exits
+with 0 for an unchanged UI, 1 for changes and 2 for an error. Review the changed
+assets before merging, especially any JavaScript that handles messages. Use
+`make update-playground PLAYGROUND_REVISION=<full-sha>` to pin the exact commit
+you reviewed. The [update-playground skill](.agents/skills/update-playground/SKILL.md)
+covers the compatibility and security checks.
+
+The command updates only `src/commands/reflex/playground/ui.json` when assets
+change. The next CLI release ships the updated pin. Server-only changes in the
+Space need no CLI update.
+
 ## Tests
 
 ```bash
