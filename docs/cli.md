@@ -29,6 +29,14 @@ from the CLI and sends messages to the local classifier.
 The playground listens on `127.0.0.1` on a free port and stops with Ctrl+C.
 Use `--no-open` to print the URL without opening a browser or `--port 7860` to choose a port.
 
+### Data Sensitivity (Beta)
+
+Reflex Code considers the latest developer message and the previous exchange when available.
+When Reflex Code is active in `edgee launch`, the CLI can send `standard` or `restricted`
+to Edgee Gateway with the other turn labels. The signal can miss sensitive data and does
+not block requests or enforce a routing policy. Set `REFLEX_SENSITIVITY=0` before running
+`edgee launch` or `edgee reflex playground` to disable it.
+
 ## Installation options
 
 To install with a coding assistant, ask it to follow [the CLI installation instructions](https://edgee.ai/install.md).

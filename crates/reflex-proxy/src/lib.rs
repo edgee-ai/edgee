@@ -26,6 +26,14 @@ pub mod proxy;
 pub mod session;
 pub mod turns;
 
+/// Optional question advertised by daemons that can score the Space's beta signal.
+pub const DATA_SENSITIVITY: &str = "data_sensitivity";
+
+/// Read in the launch or playground process. A daemon can serve sessions with different settings.
+pub fn sensitivity_enabled() -> bool {
+    std::env::var("REFLEX_SENSITIVITY").as_deref() != Ok("0")
+}
+
 /// What to label: a message and, after a turn, the exchange that led to it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ask<'a> {

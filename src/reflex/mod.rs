@@ -2,9 +2,8 @@
 //!
 //! A bundle (written by `reflex-export` in Edgee's Reflex project) holds a Qwen3 backbone with
 //! its fine-tuning merged in, the tokenizer, a small decision head, and `reflex.json`: the
-//! questions to ask and how to ask them. The CLI keeps no prompt of its own; everything
-//! model-specific comes from the bundle. One forward pass answers every question about a
-//! message: its difficulty (capability tier) and its kind of work.
+//! questions to ask and how to ask them. The experimental data sensitivity question from the
+//! Space can join a message or exchange pass without changing the bundle's reference set.
 //!
 //! Bundles live under `<data dir>/models/reflex/<run>/`. Install one with `edgee reflex pull`
 //! or let `edgee reflex playground` install Reflex Code when no compatible bundle is available.
@@ -31,6 +30,7 @@ use qwen3::{Backbone, Config};
 use reflex_proxy::session::Labeller;
 #[cfg(unix)]
 use reflex_proxy::session::Session;
+use reflex_proxy::DATA_SENSITIVITY;
 pub use reflex_proxy::{Answer, Ask, Label};
 
 /// The `reflex.json` format this build reads.
@@ -70,7 +70,35 @@ pub struct Question {
     pub reads: Reads,
 }
 
+// Keep the wording and candidate order aligned with the Reflex Code Space's reflex.py.
+fn sensitivity_question(exchange: bool) -> Question {
+    Question {
+        name: DATA_SENSITIVITY.into(),
+        instructions: "Does this task involve confidential information that may require restricted processing?".into(),
+        values: vec!["standard".into(), "restricted".into()],
+        candidates: vec![
+            "Normal: routine software work, public information, synthetic examples, or ordinary internal code without confidential data.".into(),
+            "Restricted: involves credentials, private customer or medical records, financial data, confidential business information, trade secrets, or other sensitive material.".into(),
+        ],
+        reads: if exchange { Reads::Exchange } else { Reads::Message },
+    }
+}
+
 impl Manifest {
+    // Keep custom bundles' own questions and reference predictions intact.
+    pub(crate) fn supports_sensitivity(&self) -> bool {
+        self.name.as_deref() == Some("reflex-code")
+            && self.exchange.is_some()
+            && !self.questions.iter().any(|q| q.name == DATA_SENSITIVITY)
+    }
+
+    fn sensitivity_for(&self, ask: &Ask, include_by_default: bool) -> Option<Question> {
+        let requested = ask.questions.map_or(include_by_default, |names| {
+            names.iter().any(|name| name == DATA_SENSITIVITY)
+        });
+        (requested && self.supports_sensitivity()).then(|| sensitivity_question(ask.has_exchange()))
+    }
+
     /// The model as people read it: `reflex-code 0.2.1`, or the run's name for a bundle
     /// exported before names and versions.
     pub fn display_name(&self) -> String {
@@ -458,7 +486,13 @@ impl Labeller for Bundle {
         self.manifest
             .questions
             .iter()
+            .filter(|q| q.name != DATA_SENSITIVITY)
             .map(|q| q.name.clone())
+            .chain(
+                self.manifest
+                    .supports_sensitivity()
+                    .then(|| DATA_SENSITIVITY.to_owned()),
+            )
             .collect()
     }
 
@@ -617,7 +651,18 @@ impl Bundle {
     /// Label a message: the asked questions' answers, timed. The questions on the message
     /// share one pass, those on the exchange another.
     pub fn label(&self, ask: &Ask) -> Result<Label> {
+        self.label_with_sensitivity(ask, false)
+    }
+
+    /// The playground opts in through its request header. Launch sessions explicitly
+    /// list their questions so a shared daemon can serve both settings.
+    pub(crate) fn label_with_sensitivity(
+        &self,
+        ask: &Ask,
+        include_by_default: bool,
+    ) -> Result<Label> {
         let started = Instant::now();
+        let extra = self.manifest.sensitivity_for(ask, include_by_default);
         let asked: Vec<&Question> = match ask.questions {
             Some(names) => names
                 .iter()
@@ -625,6 +670,7 @@ impl Bundle {
                     self.manifest
                         .questions
                         .iter()
+                        .chain(extra.iter())
                         .find(|q| &q.name == name)
                         .with_context(|| {
                             format!("Reflex: {} was not trained on {name}", self.manifest.run)
@@ -635,6 +681,7 @@ impl Bundle {
                 .manifest
                 .questions
                 .iter()
+                .chain(extra.iter())
                 .filter(|q| q.reads == Reads::Message || ask.has_exchange())
                 .collect(),
         };
@@ -802,6 +849,38 @@ mod tests {
                          "separator": "", "cut": "", "previous_chars": 1, "reply_chars": 1},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn sensitivity_joins_the_relevant_pass_only_when_requested() {
+        let mut m = manifest();
+        let mut ask = Ask::default();
+        assert!(m.sensitivity_for(&ask, true).is_none());
+        m.name = Some("reflex-code".into());
+        assert!(m.sensitivity_for(&ask, false).is_none());
+        let message = m.sensitivity_for(&ask, true).unwrap();
+        assert_eq!(message.reads, Reads::Message);
+        assert_eq!(message.values, ["standard", "restricted"]);
+        assert_eq!(message.candidates.len(), 2);
+
+        let names = ["capability".to_owned(), DATA_SENSITIVITY.to_owned()];
+        ask.questions = Some(&names);
+        ask.previous = Some("Check the staff payroll CSV.");
+        assert_eq!(
+            m.sensitivity_for(&ask, false).unwrap().reads,
+            Reads::Exchange
+        );
+        ask.previous = None;
+        ask.reply = Some("I checked the totals.");
+        assert_eq!(
+            m.sensitivity_for(&ask, false).unwrap().reads,
+            Reads::Exchange
+        );
+        ask.questions = Some(&names[..1]);
+        assert!(m.sensitivity_for(&ask, true).is_none());
+
+        m.questions.push(message);
+        assert!(!m.supports_sensitivity());
     }
 
     #[test]

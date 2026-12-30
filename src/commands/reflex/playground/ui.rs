@@ -61,7 +61,7 @@ pub(super) struct Ui {
 }
 
 impl Ui {
-    pub(super) fn page(&self, metadata: &Value) -> Result<Bytes> {
+    pub(super) fn page(&self, metadata: &Value, sensitivity: bool) -> Result<Bytes> {
         let examples = self
             .assets
             .get("static/examples.json")
@@ -71,7 +71,7 @@ impl Ui {
         let script_json = |value: &Value| value.to_string().replace('<', r"\u003c");
         let page = self
             .template
-            .replace("{{sensitivity}}", "0")
+            .replace("{{sensitivity}}", if sensitivity { "1" } else { "0" })
             .replace("v{{model_version}}", "")
             .replace("{{examples}}", &script_json(&prompts))
             .replace(
@@ -188,6 +188,18 @@ mod tests {
     const HTML: &str = "<body>{{examples}}</body>";
 
     #[test]
+    fn sensitivity_flag_matches_the_local_classifier() {
+        let ui = Ui {
+            template: r#"<html data-sensitivity="{{sensitivity}}">"#.into(),
+            assets: HashMap::from([("static/examples.json".into(), Bytes::from_static(b"{}"))]),
+        };
+        for enabled in [true, false] {
+            let page = ui.page(&Value::Null, enabled).unwrap();
+            assert_eq!(page, format!(r#"<html data-sensitivity="{}">"#, u8::from(enabled)));
+        }
+    }
+
+    #[test]
     fn page_embeds_space_prompts_separately_from_local_model_metadata() {
         let prompts = r#"{"checkout":[{"text":"Fix it"}],"context":[]}"#;
         let ui = Ui {
@@ -196,7 +208,7 @@ mod tests {
             assets: HashMap::from([("static/examples.json".into(), Bytes::from(prompts))]),
         };
         let metadata = serde_json::json!({"model":"</script><script>","hardware":"CPU"});
-        let page = ui.page(&metadata).unwrap();
+        let page = ui.page(&metadata, false).unwrap();
         let html = std::str::from_utf8(&page).unwrap();
         assert!(html.starts_with(&format!("<body>{prompts}")));
         assert!(html.contains(r#"<script id="edgee-local-metadata" type="application/json">"#));
