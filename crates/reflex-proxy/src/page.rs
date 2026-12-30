@@ -1,24 +1,15 @@
 //! A session's part of the annotation page: its turns, as the developer's browser shows them. The
 //! page itself is Reflex's daemon's, one for every session on this machine ([`crate::board`]);
 //! it asks each session for its turns on the session's socket (`GET /v1/page/state`) and hands
-//! it the answers given to them (`POST /v1/page/answer`). It asks what the mod's band asks, with
-//! the message and the agent's reply in view.
+//! it the answers given to them (`POST /v1/page/answer`).
 //!
-//! The mod pushes what it knows of its turns on its socket (`POST /v1/page`, [`Page::sync`]):
-//! when each started, whether it ended, its answers. It hears back the answers given on the page
-//! and whether the page is in view, in which case the band stays quiet. A turn's message and
-//! Reflex's label come from [`Turns`].
-//!
-//! For agents without a mod, the proxy reports new turns ([`Page::started`]). The next
-//! request carries the previous reply in its conversation history.
-//!
-//! An answer given here is saved like the mod's, through the Edgee API's `annotateTurn` and
-//! with a mod under the turn start it saw, so both write the same row. Only labels are sent.
+//! The proxy reports new turns ([`Page::started`]). The next request carries the previous
+//! reply in its conversation history. Only labels are sent to the Edgee API's `annotateTurn`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use hyper::{header, StatusCode};
@@ -27,21 +18,18 @@ use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::turns::{Prompt, Snapshot, Turns};
+use crate::turns::{Pending, Prompt, RequestId};
 use crate::{Answer, Label};
 
-/// How many turns the page lists: as many as Claude Code's mod keeps.
+/// How many turns each session keeps for the browser.
 const KEPT: usize = 50;
 
 /// The longest text shown of a message or a reply.
 const MAX_TEXT: usize = 20_000;
 
-/// How long after its last read a page in view still counts as in view.
-const IN_VIEW: Duration = Duration::from_secs(5);
-
 const SAVE_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// What saved an answer, next to the mod's own version.
+/// Identifies the client that saved an answer.
 const VERSION: &str = "edgee-page/annotate-1";
 
 /// The fields a turn is annotated with and their values, as the Edgee API takes them.
@@ -90,38 +78,6 @@ pub struct Api {
     pub session_id: String,
 }
 
-/// What the mod pushes: its turns, and the agent's reply to the one that just ended.
-#[derive(Deserialize)]
-pub struct Sync {
-    #[serde(default)]
-    turns: Vec<SyncedTurn>,
-    reply: Option<SyncedReply>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncedTurn {
-    turn_id: String,
-    /// RFC 3339, exactly as the mod saves the turn: it is the annotation's key.
-    started_at: String,
-    #[serde(default)]
-    ended: bool,
-    #[serde(default)]
-    aborted: bool,
-    /// A turn came before it: its message reacts to that one.
-    #[serde(default)]
-    follows: bool,
-    #[serde(default)]
-    answers: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SyncedReply {
-    turn_id: String,
-    text: String,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Given {
@@ -131,49 +87,37 @@ struct Given {
 }
 
 struct Turn {
-    seen: SyncedTurn,
+    id: String,
+    started_at: String,
+    prompt: Arc<Prompt>,
+    label: Pending,
+    request: RequestId,
     reply: Option<String>,
-    /// The fields answered on the page that the mod has not heard of yet: until it has, what it
-    /// pushes for them is older.
-    unheard: BTreeSet<String>,
+    answers: BTreeMap<String, String>,
 }
 
 pub struct Page {
-    /// The page's address, the daemon's.
-    url: String,
     /// The agent's name, as the page writes it.
     agent: String,
-    /// Generates turn IDs when no mod supplies them.
-    turn_counter: Option<AtomicUsize>,
+    turn_counter: AtomicUsize,
     api: Api,
     client: reqwest::Client,
-    turns: Mutex<Vec<Turn>>,
-    in_view: Mutex<Option<Instant>>,
+    turns: Mutex<VecDeque<Turn>>,
 }
 
 impl Page {
-    /// Claude Code's mod supplies turn IDs. For other agents the proxy generates them.
-    pub fn new(url: String, api: Api, agent_without_mod: Option<&str>) -> Result<Self> {
+    pub fn new(api: Api, agent: &str) -> Result<Self> {
         Ok(Self {
-            url,
-            agent: agent_without_mod.unwrap_or("Claude Code").to_owned(),
-            turn_counter: agent_without_mod.map(|_| AtomicUsize::new(0)),
+            agent: agent.to_owned(),
+            turn_counter: AtomicUsize::new(0),
             api,
             client: reqwest::Client::builder().timeout(SAVE_TIMEOUT).build()?,
             turns: Mutex::default(),
-            in_view: Mutex::default(),
         })
     }
 
-    /// The id of a turn about to start; None when the mod gives them.
-    pub(crate) fn next_turn(&self) -> Option<String> {
-        let begun = self.turn_counter.as_ref()?.fetch_add(1, Ordering::Relaxed);
-        Some(format!("turn-{begun}"))
-    }
-
-    /// Lists the turn `prompt` just started as `turn_id`, and gives the turn it follows the
-    /// reply it carries.
-    pub(crate) fn started(&self, turn_id: String, prompt: &Prompt, observed: &Turns) {
+    /// Keep the same label and request ID handles as the proxy: both can arrive later.
+    pub(crate) fn started(&self, prompt: Arc<Prompt>, label: Pending, request: RequestId) {
         let now = OffsetDateTime::now_utc();
         // The API keeps milliseconds.
         let started_at = now
@@ -185,140 +129,70 @@ impl Page {
         };
         let mut turns = self.turns.lock().unwrap();
         if let (Some(previous), Some(reply)) = (&prompt.previous, &prompt.reply) {
-            let followed = turns.iter_mut().rev().find(|t| {
-                observed
-                    .claimed(&t.seen.turn_id)
-                    .is_some_and(|s| s.prompt.text == *previous)
-            });
-            if let Some(turn) = followed {
+            if let Some(turn) = turns.iter_mut().rev().find(|t| t.prompt.text == *previous) {
                 turn.reply = Some(cut(reply));
             }
         }
-        turns.push(Turn {
-            seen: SyncedTurn {
-                turn_id,
-                started_at,
-                // The proxy cannot tell when a turn ends: none is shown as in progress.
-                ended: true,
-                aborted: false,
-                follows: prompt.previous.is_some(),
-                answers: BTreeMap::new(),
-            },
+        if turns.len() == KEPT {
+            turns.pop_front();
+        }
+        let id = self.turn_counter.fetch_add(1, Ordering::Relaxed);
+        turns.push_back(Turn {
+            id: format!("turn-{id}"),
+            started_at,
+            prompt,
+            label,
+            request,
             reply: None,
-            unheard: BTreeSet::new(),
+            answers: BTreeMap::new(),
         });
-        let extra = turns.len().saturating_sub(KEPT);
-        turns.drain(..extra);
     }
 
-    pub fn url(&self) -> String {
-        self.url.clone()
-    }
-
-    /// Takes in what the mod knows; answers the page's address, whether it is in view, and the
-    /// answers given on it since the last time.
-    pub fn sync(&self, sync: Sync) -> Value {
-        let mut turns = self.turns.lock().unwrap();
-        for mut seen in sync.turns {
-            seen.answers.retain(|field, value| allowed(field, value));
-            match turns.iter_mut().find(|t| t.seen.turn_id == seen.turn_id) {
-                Some(turn) => {
-                    for field in &turn.unheard {
-                        if let Some(value) = turn.seen.answers.get(field) {
-                            seen.answers.insert(field.clone(), value.clone());
-                        }
-                    }
-                    turn.seen = seen;
-                }
-                None => turns.push(Turn {
-                    seen,
-                    reply: None,
-                    unheard: BTreeSet::new(),
-                }),
-            }
-        }
-        if let Some(reply) = sync.reply {
-            if let Some(turn) = turns.iter_mut().find(|t| t.seen.turn_id == reply.turn_id) {
-                turn.reply = Some(cut(&reply.text));
-            }
-        }
-        let extra = turns.len().saturating_sub(KEPT);
-        turns.drain(..extra);
-        let mut answers = serde_json::Map::new();
-        for turn in turns.iter_mut().filter(|t| !t.unheard.is_empty()) {
-            let given: BTreeMap<String, String> = std::mem::take(&mut turn.unheard)
-                .into_iter()
-                .filter_map(|field| {
-                    let value = turn.seen.answers.get(&field)?.clone();
-                    Some((field, value))
-                })
-                .collect();
-            answers.insert(turn.seen.turn_id.clone(), json!(given));
-        }
-        let in_view = self
-            .in_view
-            .lock()
-            .unwrap()
-            .is_some_and(|at| at.elapsed() < IN_VIEW);
-        json!({"url": self.url, "inView": in_view, "answers": answers})
-    }
-
-    /// The session's turns as the page draws them. `visible` is whether the page is in view,
-    /// when it says: the band stays quiet while it is.
-    pub(crate) fn view(&self, observed: &Turns, annotating: bool, visible: Option<bool>) -> Value {
-        match visible {
-            Some(true) => *self.in_view.lock().unwrap() = Some(Instant::now()),
-            Some(false) => *self.in_view.lock().unwrap() = None,
-            None => {}
-        }
+    pub(crate) fn view(&self) -> Value {
         let turns = self.turns.lock().unwrap();
         let turns: Vec<Value> = turns
             .iter()
             .map(|turn| {
-                let snapshot = observed.claimed(&turn.seen.turn_id);
-                let message = snapshot.as_ref().map(|s| cut(&s.prompt.text));
-                let before = snapshot.as_ref().and_then(|s| s.prompt.reply.as_deref());
-                let (reflex, suggested) = match snapshot.as_ref().map(|s| &s.label) {
-                    Some(None) => ("reading", None),
-                    Some(Some(Ok(label))) => ("ready", Some(Suggested::from(label))),
-                    _ => ("none", None),
+                let label = turn.label.borrow();
+                let (reflex, suggested) = match label.as_ref() {
+                    None => ("reading", None),
+                    Some(Ok(label)) => ("ready", Some(Suggested::from(label))),
+                    Some(Err(_)) => ("none", None),
                 };
                 json!({
-                    "id": turn.seen.turn_id,
-                    "startedAt": turn.seen.started_at,
-                    "ended": turn.seen.ended,
-                    "aborted": turn.seen.aborted,
-                    "follows": turn.seen.follows,
-                    "message": message,
-                    "before": before.map(cut),
+                    "id": turn.id,
+                    "startedAt": turn.started_at,
+                    "follows": turn.prompt.previous.is_some(),
+                    "message": cut(&turn.prompt.text),
+                    "before": turn.prompt.reply.as_deref().map(cut),
                     "reply": turn.reply,
                     "reflex": reflex,
                     "suggested": suggested.map(|s| s.fields).unwrap_or_default(),
-                    "answers": turn.seen.answers,
+                    "answers": turn.answers,
                 })
             })
             .collect();
-        let mut state = json!({"agent": self.agent, "annotating": annotating});
+        let mut state = json!({"agent": self.agent});
         state["turns"] = Value::Array(turns);
         state
     }
 
     /// The board refreshes all sessions after a save, so only acknowledge the write here.
-    pub(crate) async fn give(&self, body: &[u8], observed: &Turns) -> (StatusCode, Value) {
+    pub(crate) async fn give(&self, body: &[u8]) -> (StatusCode, Value) {
         let Ok(given) = serde_json::from_slice::<Given>(body) else {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 json!({"detail": "Expected a turn, a field and a value"}),
             );
         };
-        match self.answer(given, observed).await {
+        match self.answer(given).await {
             Ok(()) => (StatusCode::OK, json!({})),
             Err(e) => (StatusCode::BAD_GATEWAY, json!({"detail": format!("{e:#}")})),
         }
     }
 
-    /// Saves an answer, then keeps it for the page and the mod.
-    async fn answer(&self, given: Given, observed: &Turns) -> Result<()> {
+    /// Only show a saved answer after the API confirms it.
+    async fn answer(&self, given: Given) -> Result<()> {
         let Given {
             turn_id,
             field,
@@ -327,39 +201,26 @@ impl Page {
         if !allowed(&field, &value) {
             bail!("Unknown {field}: {value}");
         }
-        let (started_at, aborted) = {
+        let args = {
             let turns = self.turns.lock().unwrap();
-            let turn = turns.iter().find(|t| t.seen.turn_id == turn_id);
-            turn.map(|t| (t.seen.started_at.clone(), t.seen.aborted))
-                .context("This turn is no longer in the session")?
+            let turn = turns
+                .iter()
+                .find(|t| t.id == turn_id)
+                .context("This turn is no longer in the session")?;
+            self.arguments(turn, &field, &value)
         };
-        let snapshot = observed.claimed(&turn_id);
-        let mut args = self.arguments(&started_at, &field, &value, snapshot.as_ref());
-        // As the mod saves it: both write the same row.
-        if aborted {
-            args["aborted"] = json!(true);
-        }
         self.save(args).await?;
         let mut turns = self.turns.lock().unwrap();
-        if let Some(turn) = turns.iter_mut().find(|t| t.seen.turn_id == turn_id) {
-            turn.seen.answers.insert(field.clone(), value);
-            turn.unheard.insert(field);
+        if let Some(turn) = turns.iter_mut().find(|t| t.id == turn_id) {
+            turn.answers.insert(field, value);
         }
         Ok(())
     }
 
-    /// `annotateTurn`'s arguments for one answer: the mod's (`saveAnswers`), with what Reflex
-    /// said of the turn.
-    fn arguments(
-        &self,
-        started_at: &str,
-        field: &str,
-        value: &str,
-        snapshot: Option<&Snapshot>,
-    ) -> Value {
+    fn arguments(&self, turn: &Turn, field: &str, value: &str) -> Value {
         let mut args = json!({
             "sessionId": self.api.session_id,
-            "turnStartedAt": started_at,
+            "turnStartedAt": turn.started_at,
             "modVersion": VERSION,
         });
         args[if field == "task_type" {
@@ -367,13 +228,10 @@ impl Page {
         } else {
             field
         }] = json!(value);
-        let Some(snapshot) = snapshot else {
-            return args;
-        };
-        if let Some(id) = &snapshot.request_id {
-            args["requestId"] = json!(id);
+        if let Some(id) = turn.request.get() {
+            args["requestId"] = Value::String(id);
         }
-        if let Some(Ok(label)) = &snapshot.label {
+        if let Some(Ok(label)) = turn.label.borrow().as_ref() {
             let suggested = Suggested::from(label);
             if let Some(value) = suggested.fields.get(field) {
                 args["suggested"] = json!({field: {"value": value, "source": "reflex"}});
@@ -478,8 +336,6 @@ fn cut(text: &str) -> String {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::sync::Arc;
-
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;
@@ -526,11 +382,11 @@ mod tests {
     }
 
     /// Serve one session under lease `s1`, keeping its private directory until shutdown.
-    async fn board(api: Api, agent_without_mod: Option<&str>) -> (Session, String) {
+    async fn board(api: Api, agent: &str) -> (Session, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let board = Board::new(&url);
-        let page = Page::new(url.clone(), api, agent_without_mod).unwrap();
+        let board = Board::new(&format!("http://{}", listener.local_addr().unwrap()));
+        let url = board.url();
+        let page = Page::new(api, agent).unwrap();
         let session = Session::ready(Simulated).with_page(page);
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("reflex.sock");
@@ -545,17 +401,10 @@ mod tests {
         (session, url)
     }
 
-    fn sync(session: &Session, body: Value) -> Value {
-        session
-            .sync_page(serde_json::from_value(body).unwrap())
-            .unwrap()
-    }
-
     type Seen = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
 
-    /// A session whose first turn ("fix the login bug", `t1`) went through the proxy, its page's
-    /// address, and what the gateway and the API were sent.
-    async fn session(api_answer: Value) -> (Session, String, Seen, Seen) {
+    /// A Claude Code request through the proxy, its page and what the gateway and API saw.
+    async fn session(api_answer: Value) -> (String, Seen, Seen) {
         let (gateway, forwarded) = server(json!({})).await;
         let (api, saved) = server(api_answer).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -565,12 +414,8 @@ mod tests {
             headers: HashMap::from([("Authorization".to_string(), "Bearer me".to_string())]),
             session_id: "sess-1".into(),
         };
-        let (session, url) = board(api, None).await;
-        tokio::spawn(
-            Proxy::new(&gateway, session.clone())
-                .unwrap()
-                .serve(listener),
-        );
+        let (session, url) = board(api, "Claude Code").await;
+        tokio::spawn(Proxy::new(&gateway, session).unwrap().serve(listener));
         reqwest::Client::new()
             .post(format!("{origin}/v1/messages"))
             .json(&json!({"tools": [{"name": "Bash"}],
@@ -578,40 +423,44 @@ mod tests {
             .send()
             .await
             .unwrap();
-        session.claim("t1", "fix the login bug").await;
-        sync(
-            &session,
-            json!({"turns": [{"turnId": "t1", "startedAt": "2026-01-01T00:00:00.000Z", "ended": true}],
-                "reply": {"turnId": "t1", "text": "Fixed."}}),
-        );
-        (session, url, forwarded, saved)
+        (url, forwarded, saved)
     }
 
     fn confirmed() -> Value {
         json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}})
     }
 
+    fn request(url: &str, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let (origin, token) = url.split_once("/#").unwrap();
+        reqwest::Client::new()
+            .request(method, format!("{origin}{path}"))
+            .bearer_auth(token)
+    }
+
     async fn state(url: &str) -> Value {
-        let state = reqwest::get(format!("{url}/state")).await.unwrap();
+        let state = request(url, reqwest::Method::GET, "/state")
+            .send()
+            .await
+            .unwrap();
         state.json().await.unwrap()
     }
 
     async fn answer(url: &str, field: &str, value: &str) -> reqwest::Response {
-        reqwest::Client::new()
-            .post(format!("{url}/answer"))
-            .json(&json!({"turnId": "s1:t1", "field": field, "value": value}))
+        request(url, reqwest::Method::POST, "/answer")
+            .json(&json!({"turnId": "s1:turn-0", "field": field, "value": value}))
             .send()
             .await
             .unwrap()
     }
 
     #[tokio::test]
-    async fn shows_a_turn_and_saves_its_answer_under_the_mods_key() {
-        let (session, url, _, saved) = session(confirmed()).await;
+    async fn a_claude_request_is_annotated_from_the_proxy_alone() {
+        let (url, forwarded, saved) = session(confirmed()).await;
+        assert_eq!(forwarded.lock().unwrap()[0].0["x-edgee-annotate"], "1");
         let shown = state(&url).await;
         let turn = &shown["turns"][0];
         assert_eq!(turn["message"], "fix the login bug");
-        assert_eq!(turn["reply"], "Fixed.");
+        assert_eq!(turn["agent"], "Claude Code");
         assert_eq!(turn["suggested"]["task_type"], "debugging");
 
         assert_eq!(answer(&url, "task_type", "backend").await.status(), 200);
@@ -622,7 +471,7 @@ mod tests {
             assert_eq!(call["params"]["name"], "annotateTurn");
             let args = &call["params"]["arguments"];
             assert_eq!(args["sessionId"], "sess-1");
-            assert_eq!(args["turnStartedAt"], "2026-01-01T00:00:00.000Z");
+            assert_eq!(args["turnStartedAt"], turn["startedAt"]);
             assert_eq!(args["requestId"], "req-1");
             assert_eq!(args["taskType"], "backend");
             assert_eq!(
@@ -633,35 +482,10 @@ mod tests {
             assert!(!call.to_string().contains("login bug"), "labels only");
         }
 
-        // The mod hears it once, though what it pushed was older; then its own answers win.
-        let stale = json!({"turns": [{"turnId": "t1", "startedAt": "2026-01-01T00:00:00.000Z",
-            "answers": {"task_type": "testing"}}]});
-        assert_eq!(
-            sync(&session, stale.clone())["answers"],
-            json!({"t1": {"task_type": "backend"}})
-        );
         assert_eq!(
             state(&url).await["turns"][0]["answers"]["task_type"],
             "backend"
         );
-        assert_eq!(sync(&session, stale)["answers"], json!({}));
-        assert_eq!(
-            state(&url).await["turns"][0]["answers"]["task_type"],
-            "testing"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_interrupted_turn_is_saved_interrupted_as_the_mod_saves_it() {
-        let (session, url, _, saved) = session(confirmed()).await;
-        sync(
-            &session,
-            json!({"turns": [{"turnId": "t1", "startedAt": "2026-01-01T00:00:00.000Z",
-                "ended": true, "aborted": true}]}),
-        );
-        assert_eq!(answer(&url, "tier", "high").await.status(), 200);
-        let saved = saved.lock().unwrap();
-        assert_eq!(saved[0].1["params"]["arguments"]["aborted"], true);
     }
 
     #[tokio::test]
@@ -674,20 +498,24 @@ mod tests {
         let url = board.url();
         let mut registered = Vec::new();
         for (lease, agent, started_at) in [
-            ("a", None, "2026-01-01T00:00:02.000Z"),
-            ("b", Some("Codex"), "2026-01-01T00:00:01.5Z"),
+            ("a", "Claude Code", "2026-01-01T00:00:02.000Z"),
+            ("b", "Codex", "2026-01-01T00:00:01.5Z"),
         ] {
             let api = Api {
                 url: api.clone(),
                 headers: HashMap::new(),
                 session_id: format!("sess-{lease}"),
             };
-            let page = Page::new(url.clone(), api, agent).unwrap();
+            let page = Page::new(api, agent).unwrap();
+            let prompt = Prompt::from_api(
+                crate::turns::Api::Messages,
+                br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"fix it"}]}"#,
+            )
+            .unwrap();
+            let (_, label) = tokio::sync::watch::channel(None);
+            page.started(Arc::new(prompt), label, RequestId::default());
+            page.turns.lock().unwrap()[0].started_at = started_at.into();
             let session = Session::ready(Simulated).with_page(page);
-            sync(
-                &session,
-                json!({"turns": [{"turnId": "t1", "startedAt": started_at, "ended": true}]}),
-            );
             let socket = dir.path().join(format!("{lease}.sock"));
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             tokio::spawn(session.serve_unix(listener));
@@ -703,12 +531,11 @@ mod tests {
         let turns = shown["turns"].as_array().unwrap();
         // Oldest first, whichever session they come from.
         let ids: Vec<_> = turns.iter().map(|t| t["id"].as_str().unwrap()).collect();
-        assert_eq!(ids, ["b:t1", "a:t1"]);
+        assert_eq!(ids, ["b:turn-0", "a:turn-0"]);
         assert_eq!(turns[0]["agent"], "Codex");
 
-        let answered = reqwest::Client::new()
-            .post(format!("{url}/answer"))
-            .json(&json!({"turnId": "b:t1", "field": "tier", "value": "high"}))
+        let answered = request(&url, reqwest::Method::POST, "/answer")
+            .json(&json!({"turnId": turns[0]["id"], "field": "tier", "value": "high"}))
             .send()
             .await
             .unwrap();
@@ -721,8 +548,7 @@ mod tests {
             "sess-b"
         );
 
-        let gone = reqwest::Client::new()
-            .post(format!("{url}/answer"))
+        let gone = request(&url, reqwest::Method::POST, "/answer")
             .json(&json!({"turnId": "c:t1", "field": "tier", "value": "high"}))
             .send()
             .await
@@ -737,22 +563,46 @@ mod tests {
     #[tokio::test]
     async fn an_answer_edgee_refuses_is_not_kept() {
         let refused = json!({"result": {"isError": true, "content": [{"type": "text", "text": "Session not found"}]}});
-        let (session, url, _, _) = session(refused).await;
+        let (url, _, _) = session(refused).await;
         let response = answer(&url, "tier", "high").await;
         assert_eq!(response.status(), 502);
         let said: Value = response.json().await.unwrap();
         assert_eq!(said["detail"], "Session not found");
         assert_eq!(state(&url).await["turns"][0]["answers"], json!({}));
-        assert_eq!(sync(&session, json!({}))["answers"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn reading_and_answering_require_this_daemons_token() {
+        let (url, _, saved) = session(confirmed()).await;
+        let (origin, _) = url.split_once("/#").unwrap();
+        let other = Board::new(origin).url();
+        let client = reqwest::Client::new();
+        let read = "/state";
+        for get in [
+            client.get(format!("{origin}{read}")),
+            request(&other, reqwest::Method::GET, read),
+        ] {
+            assert_eq!(get.send().await.unwrap().status(), 401);
+        }
+        let body = json!({"turnId": "s1:turn-0", "field": "tier", "value": "low"});
+        for post in [
+            client.post(format!("{origin}/answer")),
+            request(&other, reqwest::Method::POST, "/answer"),
+        ] {
+            assert_eq!(post.json(&body).send().await.unwrap().status(), 401);
+        }
+        assert!(saved.lock().unwrap().is_empty());
+        assert_eq!(state(&url).await["turns"][0]["answers"], json!({}));
     }
 
     #[tokio::test]
     async fn answers_only_its_host_and_origin() {
-        let (_, url, forwarded, saved) = session(confirmed()).await;
+        let (url, forwarded, saved) = session(confirmed()).await;
         let client = reqwest::Client::new();
+        let (origin, _) = url.split_once("/#").unwrap();
         assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
         assert_eq!(
-            reqwest::get(format!("{url}/nothing"))
+            reqwest::get(format!("{origin}/nothing"))
                 .await
                 .unwrap()
                 .status(),
@@ -760,8 +610,8 @@ mod tests {
         );
         let rebound = client.get(&url).header("host", "evil.example").send();
         assert_eq!(rebound.await.unwrap().status(), 404);
-        let body = json!({"turnId": "s1:t1", "field": "tier", "value": "low"});
-        let post = || client.post(format!("{url}/answer"));
+        let body = json!({"turnId": "s1:turn-0", "field": "tier", "value": "low"});
+        let post = || request(&url, reqwest::Method::POST, "/answer");
         let foreign = post().header("origin", "https://evil.example").json(&body);
         assert_eq!(foreign.send().await.unwrap().status(), 404);
         let form = post().body(body.to_string()).send();
@@ -773,22 +623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tells_the_mod_while_it_is_in_view() {
-        let (session, url, _, _) = session(confirmed()).await;
-        reqwest::get(format!("{url}/state?visible=0"))
-            .await
-            .unwrap();
-        assert_eq!(sync(&session, json!({}))["inView"], false);
-        reqwest::get(format!("{url}/state?visible=1"))
-            .await
-            .unwrap();
-        let heard = sync(&session, json!({}));
-        assert_eq!(heard["inView"], true);
-        assert_eq!(heard["url"], url);
-    }
-
-    #[tokio::test]
-    async fn without_a_mod_lists_the_turns_the_proxy_sees() {
+    async fn lists_new_main_turns_and_fills_in_the_previous_reply() {
         let (gateway, _) = server(json!({})).await;
         let (api, saved) = server(confirmed()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -798,7 +633,7 @@ mod tests {
             headers: HashMap::new(),
             session_id: "sess-1".into(),
         };
-        let (session, url) = board(api, Some("Codex")).await;
+        let (session, url) = board(api, "Codex").await;
         tokio::spawn(Proxy::new(&gateway, session).unwrap().serve(listener));
         let send = |input: Value, subagent: bool| {
             let mut request = reqwest::Client::new()
@@ -837,8 +672,7 @@ mod tests {
         assert_eq!(turns[1]["follows"], true);
         assert_eq!(turns[1]["suggested"]["reaction"], "approval");
 
-        let answered = reqwest::Client::new()
-            .post(format!("{url}/answer"))
+        let answered = request(&url, reqwest::Method::POST, "/answer")
             .json(&json!({"turnId": turns[1]["id"], "field": "reaction", "value": "approval"}))
             .send()
             .await

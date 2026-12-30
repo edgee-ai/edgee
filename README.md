@@ -126,7 +126,8 @@ see [Supported agents](#supported-agents).
 With Reflex Code installed on macOS or Linux, start an annotated session with
 `EDGEE_ANNOTATE=1 edgee launch claude`. In another terminal, run `edgee annotate`
 to open the shared page for all annotated sessions in your default browser.
-The command also prints the local URL.
+Annotation is browser-only and does not require the Claude Code mod or MCP injection.
+The page requires a private token. Run `edgee annotate` again after Reflex restarts.
 
 ---
 

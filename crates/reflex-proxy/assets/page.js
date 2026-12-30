@@ -1,5 +1,15 @@
 "use strict";
 
+// Keep the credential in this tab across reloads, not in copied URLs or HTTP paths.
+let token = location.hash.slice(1);
+if (token) history.replaceState(null, "", "/");
+try {
+  if (token) sessionStorage.setItem("reflex", token);
+  else token = sessionStorage.getItem("reflex");
+} catch {
+  // Storage disabled: the link still works until the page is reloaded.
+}
+
 const POLL_MS = 1500;
 const QUESTIONS = [
   { field: "tier", ask: "Difficulty", values: ["low", "medium", "high", "max"] },
@@ -69,13 +79,12 @@ function drawTurns() {
     ...state.turns.toReversed().map((turn) => {
       const answered = asked(turn).filter((q) => answer(turn, q.field)).length;
       const when = new Date(turn.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-      const phase = turn.aborted ? ", interrupted" : turn.ended ? "" : ", in progress";
       return el("li", {},
         el("button", { class: "row", "data-key": `row ${turn.id}`, "aria-current": turn.id === selected ? "true" : null, onclick: () => select(turn.id) },
-          el("span", { class: "said" }, turn.message?.slice(0, 120) || "Message unavailable"),
+          el("span", { class: "said" }, turn.message.slice(0, 120)),
           el("span", { class: "dots", role: "img", "aria-label": `${answered} of ${asked(turn).length} answered` },
             ...asked(turn).map((q) => el("i", { class: answer(turn, q.field) ? "done" : null }))),
-          el("span", { class: "when" }, (several() ? `${turn.agent} · ` : "") + when + phase)));
+          el("span", { class: "when" }, several() ? `${turn.agent} · ${when}` : when)));
     }),
   );
   list.scrollTop = top;
@@ -128,19 +137,18 @@ function drawNext(turn) {
 }
 
 function drawEmpty() {
-  const [title, text] = state.annotating
-    ? ["No turns yet", `Send a message in ${state.agent}. It appears here with what Reflex makes of it.`]
-    : ["Annotation is off", "Run /edgee annotate on in Claude Code to label your next turns."];
-  return [el("div", { class: "empty" }, reflexIcon(), el("h2", {}, title), el("p", {}, text))];
+  const text = state.agents.length
+    ? `Send a message in ${state.agent}. It appears here with what Reflex makes of it.`
+    : "Start an annotated session in a terminal, for example: EDGEE_ANNOTATE=1 edgee launch claude";
+  return [el("div", { class: "empty" }, reflexIcon(), el("h2", {}, "No turns yet"), el("p", {}, text))];
 }
 
 function drawTurn(turn) {
-  const long = (turn.message?.length ?? 0) > 280;
-  const message = turn.message ?? "This message is no longer in memory. You can still label the turn.";
+  const long = turn.message.length > 280;
   return [
     el("div", { class: "exchange" },
       el("p", { class: "label" }, several() ? `Your message to ${turn.agent}` : "Your message"),
-      el("blockquote", { class: turn.message == null ? "gone" : null, tabindex: long ? "0" : null }, message),
+      el("blockquote", { tabindex: long ? "0" : null }, turn.message),
       fold(turn, "reply", "Agent reply", turn.reply),
       fold(turn, "before", "Agent reply before this message", turn.before)),
     el("div", { class: "card", "data-reflex": turn.reflex }, ...asked(turn).map((q) => drawQuestion(turn, q))),
@@ -151,9 +159,7 @@ function drawTurn(turn) {
 function drawStatus() {
   const [is, text] = !connected
     ? ["ended", "Disconnected. Reflex stops a while after your last session ends."]
-    : state?.annotating === false
-      ? ["off", "Annotation is off"]
-      : ["live", several() ? "Following your sessions" : "Following your session"];
+    : ["live", several() ? "Following your sessions" : "Following your session"];
   const status = $("status");
   if (status.textContent !== text) status.textContent = text;
   status.dataset.is = is;
@@ -186,11 +192,28 @@ function take(next) {
   // A finished turn gives way to the newest; one still being labeled stays.
   const before = current();
   const added = next.turns.at(-1)?.id !== state?.turns.at(-1)?.id;
-  if (added && following && before && unanswered(before) && before.ended) following = false;
+  if (added && following && before && unanswered(before)) following = false;
   state = next;
   if (text === drawn && !back) return;
   drawn = text;
   draw();
+}
+
+async function request(path, body) {
+  const headers = { authorization: `Bearer ${token}` };
+  if (body) headers["content-type"] = "application/json";
+  const response = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers,
+    body: JSON.stringify(body),
+    redirect: "error",
+  });
+  if (response.status === 401) {
+    token = null;
+    try { sessionStorage.removeItem("reflex"); } catch {}
+    location.reload();
+  }
+  return response;
 }
 
 async function save(id, field, value) {
@@ -202,11 +225,7 @@ async function save(id, field, value) {
   if (turn?.id === id) active = unanswered(turn)?.field ?? field;
   draw();
   try {
-    const response = await fetch("/answer", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ turnId: id, field, value }),
-    });
+    const response = await request("/answer", { turnId: id, field, value });
     const body = await response.json();
     if (!response.ok) throw new Error(body.detail);
     state = body;
@@ -223,10 +242,13 @@ async function save(id, field, value) {
 let timer;
 async function poll() {
   clearTimeout(timer);
+  if (!token) {
+    $("status").dataset.is = "ended";
+    $("status").textContent = "Run `edgee annotate` in a terminal to open this page.";
+    return;
+  }
   try {
-    // In view only while the developer looks at it: a window left open elsewhere is not.
-    const inView = !document.hidden && document.hasFocus();
-    const response = await fetch(`/state?visible=${inView ? 1 : 0}`);
+    const response = await request("/state");
     if (!response.ok) throw new Error(String(response.status));
     const next = await response.json();
     // An answer on its way is newer than what was just read.
@@ -243,7 +265,6 @@ async function poll() {
 
 document.addEventListener("visibilitychange", poll);
 window.addEventListener("focus", poll);
-window.addEventListener("blur", poll);
 
 document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || !current()) return;

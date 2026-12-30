@@ -23,5 +23,9 @@ time = { version = "0.3.47", features = ["formatting", "parsing"] }
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 zstd = "0.13.3"
 
+[target.'cfg(unix)'.dependencies]
+subtle = "2.6.1"
+uuid = { version = "1.23.1", features = ["v4"] }
+
 [dev-dependencies]
 tempfile = "3"

@@ -4,8 +4,8 @@
 //! - [`proxy`]: passes every request on to the gateway and streams the answer back; a request
 //!   that starts a turn (Messages, Chat Completions, Responses or Gemini) carries Reflex's
 //!   label in `x-edgee-reflex`.
-//! - [`session`]: the labeller (behind [`session::Labeller`]) and the turns it labelled, served
-//!   to the Claude Code mod on a Unix socket.
+//! - [`session`]: the labeller (behind [`session::Labeller`]) and the optional annotation
+//!   page, served to the daemon over a Unix socket.
 //! - [`turns`]: which requests start a turn, in each API agents speak, and their labels.
 //! - [`page`]: a session's turns on the annotation page, and the answers given to them.
 //! - [`board`]: the annotation page, served by Reflex's daemon to the developer's browser for
@@ -27,7 +27,7 @@ pub mod daemon;
 pub mod model;
 pub mod page;
 pub mod proxy;
-// The mod socket is Unix only: elsewhere its handler goes unused.
+// The session socket is Unix only: elsewhere its handler goes unused.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub mod session;
 pub mod turns;

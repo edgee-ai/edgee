@@ -32,10 +32,8 @@ pub struct Profile {
     /// Whether to enable Edgee MCP integration (GitHub repo detection, session naming, PR tracking).
     /// When false, no MCP config or system prompt is injected into the coding assistant.
     pub enable_mcp: Option<bool>,
-    /// Whether launches annotate their turns: Claude Code's Edgee mod, and for every agent a page
-    /// the launch serves in the browser, ask how hard each turn was, its kind of work and the
-    /// reaction to it. Off when unset; `annotate = true` turns it on, and `EDGEE_ANNOTATE`
-    /// overrides it.
+    /// Ask about difficulty, kind of work and reaction on Reflex's browser page.
+    /// Off when unset; `EDGEE_ANNOTATE` overrides the profile.
     pub annotate: Option<bool>,
     /// Passphrase for this profile's E2EE debug-log encryption. Overridden by
     /// `EDGEE_DEBUG_LOG_E2EE_PASSPHRASE`

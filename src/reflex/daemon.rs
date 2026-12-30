@@ -11,8 +11,7 @@
 //! [`IDLE`], or with `edgee reflex stop`.
 //!
 //! Its socket, lock and log live in `<data dir>/reflex/`, a folder only this user can open. The
-//! annotation page listens on 127.0.0.1:[`PAGE_PORT`] when it is free: a new daemon serves it at
-//! the same address, so a tab left open goes on.
+//! annotation page prefers 127.0.0.1:[`PAGE_PORT`]. Each daemon issues a new private link.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
@@ -129,6 +128,7 @@ pub async fn run() -> Result<()> {
     let board = board().await;
     daemon::serve(model, about, listener, IDLE, board).await;
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(dir.join("annotate.html"));
     eprintln!("Reflex daemon: stopped");
     drop(lock);
     // A label still running on a blocking thread would keep the runtime from shutting down.
@@ -361,7 +361,7 @@ mod tests {
             state: state.into(),
             error: None,
             questions: vec![],
-            page: None,
+            annotation_page: false,
         }
     }
 
@@ -371,6 +371,22 @@ mod tests {
         assert_eq!(decide(&running, "reflex-1", "auto", 0), Decision::Join);
         let loading = status("reflex-1", "auto", 0, "loading");
         assert_eq!(decide(&loading, "reflex-1", "auto", 0), Decision::Join);
+    }
+
+    #[test]
+    fn a_v1_daemon_without_a_page_survives_launch_and_renewal() {
+        let running: Status = serde_json::from_value(serde_json::json!({
+            "protocol": 1, "edgee": "older", "pid": 42, "run": "reflex-1",
+            "device": "CPU", "setting": "auto", "sessions": 2, "state": "ready"
+        }))
+        .unwrap();
+        assert!(!running.annotation_page);
+        for mine in [0, 1] {
+            assert!(matches!(
+                decide(&running, "reflex-1", "auto", mine),
+                Decision::Share(_)
+            ));
+        }
     }
 
     #[test]

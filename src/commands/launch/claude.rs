@@ -97,8 +97,7 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     let custom_headers = format!(
         "x-edgee-api-key: {api_key}\nx-edgee-session-id: {session_id}{repo_header}{debug_log_header}"
     );
-    cmd.env("ANTHROPIC_BASE_URL", &gateway_url)
-        .env("ANTHROPIC_CUSTOM_HEADERS", &custom_headers);
+    cmd.env("ANTHROPIC_CUSTOM_HEADERS", custom_headers);
 
     // Opt-in (env var or the member's console flag): the Edgee key as bearer skips Claude's
     // login and key prompt, but outranks the user's subscription. A user `ANTHROPIC_API_KEY`
@@ -188,8 +187,6 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     );
     let mcp_config_file = configure_mcp(&mut cmd, config)?;
 
-    let annotate = super::org_reflex::annotates(&creds);
-    let mut annotating = false;
     if use_mcp {
         // The bundled mods drive the Edgee MCP server, so they ride along with
         // it: no MCP, no mods.
@@ -214,78 +211,15 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         for dir in &mod_dirs {
             cmd.arg("--plugin-dir").arg(dir);
         }
-        annotating = annotate && !mod_dirs.is_empty();
     }
-    // The local proxy forwards requests to the gateway, sets the annotation marker
-    // while the mod asks questions and runs Reflex locally when available.
-    #[cfg(all(feature = "reflex", unix))]
-    let (org_reflex, reflex_sources) = super::org_reflex::org_runs_reflex(&creds, "claude").await;
-    #[cfg(all(not(feature = "reflex"), unix))]
-    let (org_reflex, reflex_sources) = (false, None::<crate::api::ReflexSources>);
-    #[cfg(unix)]
-    let proxy_requested = annotating || org_reflex;
-    #[cfg(unix)]
-    let preview_proxy = proxy_requested && super::preview::enabled();
-    #[cfg(unix)]
-    let local_proxy = if preview_proxy {
-        super::preview::note(
-            "ANTHROPIC_BASE_URL shows the upstream gateway. A live launch tries to start a local proxy and supplies its temporary URL and socket to Claude if it starts.",
-        );
-        if org_reflex {
-            super::preview::note(
-                "Your organization enables Reflex Code. A live launch checks the model, installs it if needed and tries to start or reuse the local daemon.",
-            );
-        }
-        if annotating {
-            super::preview::note(
-                "The proxy sets x-edgee-annotate while annotation is on. If the proxy cannot start, Claude sends the header for the whole session.",
-            );
-        }
-        None
-    } else if proxy_requested {
-        let used = crate::local_proxy::Use {
-            annotating,
-            org_reflex,
-        };
-        // The mod can enable annotation later, even when it starts switched off.
-        let page = use_mcp.then(|| crate::local_proxy::PageConfig {
-            api: super::mcp::page_api(token, &session_id),
-            agent_without_mod: None,
-        });
-        super::org_reflex::start_local_proxy(&gateway_url, used, reflex_sources.as_ref(), page)
-            .await
-    } else {
-        None
-    };
-    #[cfg(unix)]
-    let direct = local_proxy.is_none() && !preview_proxy;
-    #[cfg(not(unix))]
-    let direct = true;
-    #[cfg(unix)]
-    if let Some(proxy) = &local_proxy {
-        cmd.env("EDGEE_REFLEX_SOCKET", &proxy.socket)
-            .env("ANTHROPIC_BASE_URL", &proxy.base_url);
-    }
-    if direct {
-        cmd.env_remove("EDGEE_REFLEX_SOCKET");
-    }
-    if annotating {
-        cmd.env("EDGEE_ANNOTATE", "1");
-        if direct {
-            cmd.env(
-                "ANTHROPIC_CUSTOM_HEADERS",
-                annotated_headers(&custom_headers),
-            );
-        }
-    } else {
-        cmd.env_remove("EDGEE_ANNOTATE");
-        if annotate {
-            eprintln!(
-                "{} it needs the Edgee mod, which loads with the Edgee MCP integration (`edgee auth login` turns it on) and Claude Code 2.1.287+.",
-                console::style("Annotation not available:").yellow()
-            );
-        }
-    }
+
+    // Annotation is independent of Claude's MCP integration and bundled mods.
+    let proxy = super::org_reflex::OrgProxy::start(
+        &creds, "claude", &gateway_url, "Claude Code", &session_id,
+    )
+    .await;
+    cmd.env("ANTHROPIC_BASE_URL", proxy.base_url())
+        .env_remove("EDGEE_ANNOTATE");
 
     // Step 6: deliver the org's plugins. `--plugin-dir` loads a directory for
     // this session only and carries skills, subagents, hooks and MCP servers at
@@ -322,19 +256,13 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     super::print_session_stats(&creds, &session_id, "Claude").await;
 
     // `process::exit` runs no destructor: remove the session's socket folder first.
-    #[cfg(unix)]
-    drop(local_proxy);
+    drop(proxy);
 
     if let Some(code) = status.code() {
         std::process::exit(code);
     }
 
     Ok(())
-}
-
-/// The session's gateway headers plus the one marking it annotated.
-fn annotated_headers(headers: &str) -> String {
-    format!("{headers}\nx-edgee-annotate: 1")
 }
 
 /// `--mcp-config=<file>`, wiring the servers of [`mcp_config`] into a session.
@@ -926,14 +854,6 @@ mod tests {
         let without_mods = injected(Some(Path::new("/p")), false);
         assert!(without_mods.contains(&"--append-system-prompt-file=/p".to_string()));
         assert!(without_mods.contains(&format!("--allowedTools={EDGEE_ALLOWED_TOOLS}")));
-    }
-
-    #[test]
-    fn an_annotated_session_adds_its_header_last() {
-        assert_eq!(
-            annotated_headers("x-edgee-api-key: k\nx-edgee-session-id: s"),
-            "x-edgee-api-key: k\nx-edgee-session-id: s\nx-edgee-annotate: 1"
-        );
     }
 
     fn servers(config: &serde_json::Value) -> Vec<&str> {

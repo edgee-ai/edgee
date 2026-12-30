@@ -1,6 +1,5 @@
 //! The annotation page: every annotated session's turns in the developer's browser, served by
-//! Reflex's daemon ([`crate::daemon`]) on 127.0.0.1. It asks what the
-//! mod's band asks, with the message and the agent's reply in view.
+//! Reflex's daemon ([`crate::daemon`]) on 127.0.0.1.
 //!
 //! The page keeps no turns. Each session holds its own ([`crate::page::Page`]) and registers its
 //! socket with its lease on the daemon; the page asks each one for its turns when the browser
@@ -8,9 +7,8 @@
 //! (`POST /v1/page/answer`), which saves it. A turn's id on the page is `<lease>:<turn id>`. A
 //! daemon that restarts loses nothing: the sessions register again with their next lease.
 //!
-//! The page shows the developer's messages, so it answers only requests that name this address
-//! as their host (another site cannot reach it by pointing its own name here), and takes answers
-//! only as JSON from its own origin. Any process on the machine can still read it.
+//! The browser gets a per-daemon bearer token from `edgee annotate` in the URL fragment.
+//! Static assets are public; every read or write of session data requires the token.
 
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
@@ -22,6 +20,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::{header, Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -45,6 +44,7 @@ pub type Registered = (String, PathBuf);
 pub struct Board {
     /// The daemon's address for the browser, `http://127.0.0.1:<port>`.
     origin: String,
+    token: String,
 }
 
 impl Board {
@@ -52,11 +52,13 @@ impl Board {
     pub fn new(origin: &str) -> Self {
         Self {
             origin: origin.trim_end_matches('/').to_string(),
+            token: uuid::Uuid::new_v4().simple().to_string(),
         }
     }
 
-    pub fn url(&self) -> String {
-        self.origin.clone()
+    /// Only hand this link to the CLI over the private daemon socket.
+    pub(crate) fn url(&self) -> String {
+        format!("{}/#{}", self.origin, self.token)
     }
 
     /// Serves the page on `listener`, for the sessions `registered` names when asked.
@@ -92,6 +94,17 @@ impl Board {
         if given(header::HOST) != Some(host) {
             return not_found();
         }
+        if matches!(parts.uri.path(), "/state" | "/answer") {
+            let token = given(header::AUTHORIZATION)
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .unwrap_or_default();
+            if !bool::from(self.token.as_bytes().ct_eq(token.as_bytes())) {
+                return refuse(
+                    StatusCode::UNAUTHORIZED,
+                    "Run `edgee annotate` to open the page",
+                );
+            }
+        }
         match (&parts.method, parts.uri.path()) {
             (&Method::GET, "/") => asset(
                 "text/html; charset=utf-8",
@@ -113,14 +126,7 @@ impl Board {
             (&Method::GET, "/reflex-icon.svg") => {
                 asset("image/svg+xml", include_bytes!("../assets/reflex-icon.svg"))
             }
-            (&Method::GET, "/state") => {
-                let visible = match parts.uri.query() {
-                    Some("visible=1") => Some(true),
-                    Some("visible=0") => Some(false),
-                    _ => None,
-                };
-                reply(StatusCode::OK, merged(registered(), visible).await)
-            }
+            (&Method::GET, "/state") => reply(StatusCode::OK, merged(registered()).await),
             (&Method::POST, "/answer") => {
                 // A form on another site can post here, but not as JSON, and it says its origin.
                 let json =
@@ -162,7 +168,7 @@ async fn answer(sessions: Vec<Registered>, body: &[u8]) -> Response<Full<Bytes>>
     })
     .await;
     match said {
-        Ok((StatusCode::OK, _)) => reply(StatusCode::OK, merged(sessions, None).await),
+        Ok((StatusCode::OK, _)) => reply(StatusCode::OK, merged(sessions).await),
         Ok((StatusCode::NOT_FOUND, _)) | Err(_) => {
             refuse(StatusCode::BAD_GATEWAY, "This session has ended")
         }
@@ -170,18 +176,15 @@ async fn answer(sessions: Vec<Registered>, body: &[u8]) -> Response<Full<Bytes>>
     }
 }
 
-/// Every session's turns, oldest first, as the page draws them; tells each whether the page is
-/// `visible`, when it says.
-async fn merged(sessions: Vec<Registered>, visible: Option<bool>) -> Value {
-    let path = match visible {
-        Some(true) => "http://reflex/v1/page/state?visible=1",
-        Some(false) => "http://reflex/v1/page/state?visible=0",
-        None => "http://reflex/v1/page/state",
-    };
+/// Every session's turns, oldest first, as the page draws them.
+async fn merged(sessions: Vec<Registered>) -> Value {
     let mut asked = tokio::task::JoinSet::new();
     for (lease, socket) in sessions {
         asked.spawn(async move {
-            let said = ask(&socket, STATE_TIMEOUT, |client| client.get(path)).await;
+            let said = ask(&socket, STATE_TIMEOUT, |client| {
+                client.get("http://reflex/v1/page/state")
+            })
+            .await;
             (lease, said)
         });
     }
@@ -193,12 +196,9 @@ async fn merged(sessions: Vec<Registered>, visible: Option<bool>) -> Value {
     }
     views.sort_by(|a, b| a.0.cmp(&b.0));
     let mut agents: Vec<String> = Vec::new();
-    // No session yet: nothing is off, there is just nothing to label.
-    let mut annotating = views.is_empty();
     let mut turns = Vec::new();
     for (lease, mut view) in views {
         let agent = view["agent"].as_str().unwrap_or("your agent").to_string();
-        annotating |= view["annotating"] == true;
         let Value::Array(session_turns) = view["turns"].take() else {
             continue;
         };
@@ -221,7 +221,7 @@ async fn merged(sessions: Vec<Registered>, visible: Option<bool>) -> Value {
         [one] => one.as_str(),
         _ => "your agent",
     };
-    let mut state = json!({"agent": agent, "agents": agents, "annotating": annotating});
+    let mut state = json!({"agent": agent, "agents": agents});
     state["turns"] = Value::Array(turns);
     state
 }

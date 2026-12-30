@@ -14,7 +14,6 @@
   --text: #e9edf5;
   --soft: #97a2bb;
   --blue: #809fff;
-  --amber: #f8ba3a;
   --red: #ff6f91;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -71,7 +70,6 @@ footer { min-height: 40px; border-top: 1px solid var(--line); color: var(--soft)
 .status { display: flex; align-items: center; gap: 8px; color: var(--soft); font-size: 13px; }
 .status::before { content: ""; flex: none; width: 7px; height: 7px; background: currentcolor; }
 .status[data-is="live"]::before { background: var(--blue); }
-.status[data-is="off"] { color: var(--amber); }
 .status[data-is="ended"] { color: var(--red); }
 
 main { display: grid; grid-template-columns: 320px minmax(0, 1fr); }
@@ -115,7 +113,6 @@ blockquote {
   overflow-wrap: anywhere;
 }
 blockquote::before { content: ">"; position: absolute; left: 16px; color: var(--blue); }
-blockquote.gone { color: var(--soft); }
 
 details { border-top: 1px solid var(--line); }
 summary { padding: 9px 16px; color: var(--soft); font-size: 13px; cursor: pointer; }

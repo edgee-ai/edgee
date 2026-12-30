@@ -21,16 +21,28 @@ write a lasting config file rather than a per-launch one. When the proxy cannot 
 talks to the Gateway directly.
 
 While the developer annotates with Reflex Code installed, Reflex Code's local daemon serves one
-page in the browser, on `127.0.0.1`, for every annotated session on the machine. It lists their
+page in the browser, on `127.0.0.1`, for the user's annotated sessions. It lists their
 turns and asks how hard each was, its kind of work and the reaction to the turn before. Each
 session's proxy keeps its own turns and saves the answers given to them; the page reads them on the
-proxy's private socket. Its address stays the same from one launch to the next. Claude Code's mod
-tells the page its turns, and without Reflex Code its band still asks. For other agents, the page
-lists turns as the proxy sees them start and shows each reply once the next message is sent.
-Without Reflex Code those agents are not annotated.
+proxy's private socket. For all agents, including Claude Code, the proxy identifies turns
+from model requests and shows the previous reply when a later request includes it. It
+cannot tell whether a turn was interrupted. Only sessions with a page send
+`x-edgee-annotate: 1` to the Gateway.
 
-Launching an agent prints the annotation URL when available but does not open a browser.
-Run `edgee annotate` in another terminal to open the shared page.
+Annotation requires Reflex Code, not the Claude Code mod or MCP injection. The browser
+is the only place to answer. The proxy saves labels through the Edgee MCP API's
+`annotateTurn` tool. To change annotation mode, relaunch with `EDGEE_ANNOTATE=1` or `0`.
+
+Launching an agent does not open a browser. Run `edgee annotate` in another terminal.
+The CLI gets a private link over the daemon's Unix socket and opens it through a
+user-only redirect file so the token does not appear in process arguments. The tab
+removes the token from the address bar and sends it with reads and saves. The daemon
+issues a new token on restart. Processes running as the same user can still obtain it.
+
+The browser page is optional in Reflex protocol 1. If other sessions are using an older
+daemon without the page, new launches share it rather than interrupt those sessions.
+To enable the page, wait for those sessions to finish, run `edgee reflex stop`, then
+relaunch the annotated agent with the updated CLI.
 
 Requests that Codex, OpenCode or Claude mark as a subagent's are left out; other agents do not mark
 theirs, so a subagent's first message can appear as a turn. Only labels are saved, never text.

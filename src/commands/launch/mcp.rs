@@ -19,7 +19,7 @@ pub(super) fn edgee_http_headers(token: &str, launch_id: &str) -> std::collectio
 }
 
 /// Where the annotation page saves this launch's answers.
-#[cfg(unix)]
+#[cfg(all(feature = "reflex", unix))]
 pub(super) fn page_api(token: &str, launch_id: &str) -> reflex_proxy::page::Api {
     reflex_proxy::page::Api {
         url: crate::config::mcp_base_url(),

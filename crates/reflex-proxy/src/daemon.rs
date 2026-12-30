@@ -6,6 +6,7 @@
 //! daemon. It answers on a Unix socket in a folder only this user can open, over HTTP/1:
 //!
 //! - `GET /v1/status`: [`Status`], what it serves and whether it is ready.
+//! - `GET /v1/page`: the private link for `edgee annotate`, or null without a page.
 //! - `POST /v1/label` with `{"text", "previous", "reply", "questions"}`: the [`Label`], or 503
 //!   with `{"detail"}` while the model loads or when it failed.
 //! - `POST /v1/sessions` with `{"id", "page"}`: a session's lease, taken or renewed; answers
@@ -39,9 +40,9 @@ use crate::model::{Model, Readiness};
 use crate::session::Labeller;
 use crate::{Answer, Ask, Label};
 
-/// The protocol this build speaks: a daemon that speaks another is restarted. 2: the
-/// annotation page.
-pub const PROTOCOL: u32 = 2;
+/// Bump only for incompatible changes: clients replace a daemon on protocol mismatch
+/// even while other sessions hold leases. The annotation page is an optional v1 capability.
+pub const PROTOCOL: u32 = 1;
 
 /// How often a session renews its lease.
 pub const HEARTBEAT: Duration = Duration::from_secs(60);
@@ -93,9 +94,9 @@ pub struct Status {
     /// The questions the model answers; empty until it is ready.
     #[serde(default)]
     pub questions: Vec<String>,
-    /// The annotation page's address, when the daemon serves it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub page: Option<String>,
+    /// The private link itself is never part of status or a lease renewal.
+    #[serde(default)]
+    pub annotation_page: bool,
 }
 
 impl Status {
@@ -139,8 +140,8 @@ struct Daemon {
     /// Each session's lease.
     leases: Arc<Mutex<HashMap<String, Held>>>,
     stop: Arc<Notify>,
-    /// The annotation page's address, when it serves one.
-    page: Option<String>,
+    /// Private browser link. Never log it or include it in `Status`.
+    page: Option<Arc<str>>,
 }
 
 /// A session's lease: when it lapses, and the socket its annotated turns are read on.
@@ -177,7 +178,7 @@ pub async fn serve(
         page: None,
     };
     let board = board.map(|(board, listener)| {
-        daemon.page = Some(board.url());
+        daemon.page = Some(board.url().into());
         let leases = daemon.clone();
         tokio::spawn(board.serve(listener, move || leases.pages()))
     });
@@ -255,6 +256,7 @@ impl Daemon {
         let route = (request.method().clone(), request.uri().path().to_string());
         let (status, body) = match (&route.0, route.1.as_str()) {
             (&Method::GET, "/v1/status") => (StatusCode::OK, json!(self.status())),
+            (&Method::GET, "/v1/page") => (StatusCode::OK, json!(self.page.as_deref())),
             (&Method::POST, "/v1/label") => {
                 match Limited::new(request.into_body(), MAX_BODY).collect().await {
                     Ok(body) => match serde_json::from_slice::<AskBody>(&body.to_bytes()) {
@@ -319,7 +321,7 @@ impl Daemon {
             state: state.to_string(),
             error,
             questions: self.model.questions().unwrap_or_default(),
-            page: self.page.clone(),
+            annotation_page: self.page.is_some(),
         }
     }
 
@@ -413,6 +415,19 @@ async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
         .await?
         .error_for_status()?;
     Ok(response.json().await?)
+}
+
+/// Fetch the browser link over the user's private socket, never over loopback HTTP.
+pub async fn page_url(socket: &Path) -> Result<Option<String>> {
+    let response = client(socket, STATUS_TIMEOUT)?
+        .get("http://reflex/v1/page")
+        .send()
+        .await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        // A daemon predating authenticated browser access.
+        return Ok(None);
+    }
+    Ok(response.error_for_status()?.json().await?)
 }
 
 /// Takes or renews the lease of session `id` on the daemon on `socket`, its turns on the
@@ -611,50 +626,50 @@ mod tests {
         let page = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", page.local_addr().unwrap());
         let board = Board::new(&origin);
-        let url = board.url();
         let model = Model::ready(Simulated);
         let served = tokio::spawn(serve(model, about(), listener, LEASE, Some((board, page))));
-        assert_eq!(
-            status(&socket).await.unwrap().page.as_deref(),
-            Some(url.as_str())
-        );
+        assert!(status(&socket).await.unwrap().annotation_page);
+        let link = page_url(&socket).await.unwrap().unwrap();
+        let (url, token) = link.split_once("/#").unwrap();
+        assert_eq!(url, origin);
+        let read = || {
+            reqwest::Client::new()
+                .get(format!("{url}/state"))
+                .bearer_auth(token)
+                .send()
+        };
         // Session a has a page, its turn on it; b does not.
         let api = crate::page::Api {
             url: "http://127.0.0.1:1".into(),
             headers: HashMap::new(),
             session_id: "sess-a".into(),
         };
-        let page = crate::page::Page::new(url.clone(), api, None).unwrap();
+        let page = crate::page::Page::new(api, "Claude Code").unwrap();
         let session = crate::session::Session::ready(Simulated).with_page(page);
-        let turn = json!({"turns": [{"turnId": "t1", "startedAt": "2026-01-01T00:00:00.000Z"}]});
-        session.sync_page(serde_json::from_value(turn).unwrap());
+        session
+            .observe(
+                crate::turns::Api::Messages,
+                br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"fix it"}]}"#,
+                false,
+            )
+            .unwrap();
         let mine = dir.path().join("session.sock");
         tokio::spawn(session.serve_unix(tokio::net::UnixListener::bind(&mine).unwrap()));
         renew(&socket, "a", Some(&mine)).await.unwrap();
         renew(&socket, "b", None).await.unwrap();
         // A renewal that does not name the socket keeps it.
         renew(&socket, "a", None).await.unwrap();
-        let shown: Value = reqwest::get(format!("{url}/state"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let shown: Value = read().await.unwrap().json().await.unwrap();
         let ids: Vec<_> = shown["turns"]
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t["id"].clone())
             .collect();
-        assert_eq!(ids, [json!("a:t1")]);
+        assert_eq!(ids, [json!("a:turn-0")]);
         // Its socket gone, the session is left out: the page still answers.
         std::fs::remove_file(&mine).unwrap();
-        let shown: Value = reqwest::get(format!("{url}/state"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let shown: Value = read().await.unwrap().json().await.unwrap();
         assert_eq!(shown["turns"], json!([]));
         served.abort();
     }

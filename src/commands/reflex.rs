@@ -381,7 +381,7 @@ fn recommend(gpu: Option<&Trial>, cpu: &Trial, session: reflex::SessionDevice) -
             } else if cpu_s <= 3.0 {
                 "The CPU works, slowly: each suggestion takes a few seconds. Fine for annotating.".to_string()
             } else {
-                format!("The CPU is too slow to help here: set {var}=off to annotate without suggestions.")
+                format!("The CPU is slow. Setting {var}=off also disables browser annotation.")
             };
             (format!("{gpu_note}{speed}"), true)
         }
@@ -859,7 +859,7 @@ fn session_setup() -> String {
         SessionDevice::Auto => "chosen automatically".to_string(),
         SessionDevice::Gpu => format!("{var}=gpu"),
         SessionDevice::Cpu => format!("{var}=cpu"),
-        SessionDevice::Off => return format!("Sessions don't run it: {var}=off, no annotation suggestions"),
+        SessionDevice::Off => return format!("Sessions don't run it: {var}=off, no annotation page"),
     };
     match setting.resolve() {
         Ok(Some((device, dtype))) => format!(

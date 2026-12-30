@@ -1,51 +1,32 @@
-//! Reflex for one Claude Code session: the model, loaded in the background, and the turns it
-//! has labelled. The session's proxy ([`crate::proxy`]) shows it each Messages API request on
-//! its way to the gateway; a request that starts a turn has its message labelled, with the
-//! exchange before it when the model reads one.
+//! Reflex for one coding agent session. The proxy ([`crate::proxy`]) shows it each model
+//! request on its way to the gateway. Reflex labels a new turn's message, with the exchange
+//! before it when the model reads one.
 //!
-//! The Claude Code mod reads a turn's label on a Unix socket in a private folder: `POST
-//! /v1/turn` with `{"text", "turnId"}`, the message it saw start the turn and its own id for it,
-//! claims that turn ([`crate::turns::Turns::claim`]) and answers its label (`run`, `answers`),
-//! 503 when Reflex could not label it (still loading, failed), or 404 when no request started a
-//! turn with that message. `POST /v1/turn/request` with `{"turnId"}` answers `{"requestId"}`,
-//! the gateway's id for the usage row of the turn's first request, once the gateway answered.
-//! `POST /v1/annotate` with `{"on"}` follows `/edgee annotate on|off`: off, the proxy stops
-//! marking the session annotated ([`Session::annotating`]), and stops labelling its turns
-//! unless the organization runs Reflex for the session ([`Session::labels`]). `POST /v1/page`
-//! keeps the annotation page and the mod in step ([`Page::sync`]), 404 without a page.
-//!
-//! Reflex's daemon serves the annotation page ([`crate::board`]) and reads the session's part of
-//! it on the same socket: `GET /v1/page/state` (`?visible=1|0`: whether the page is in view)
-//! answers its turns, and `POST /v1/page/answer` with `{"turnId", "field", "value"}` saves an
-//! answer given on it, 404 without a page.
+//! When the session has an annotation page, Reflex's daemon ([`crate::board`]) reads its
+//! turns over a private Unix socket (`GET /v1/page/state`) and hands it answers from the
+//! developer's browser (`POST /v1/page/answer`).
 //!
 //! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
 //! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
 //! is not labelled. Texts are never logged.
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::model::Model;
-use crate::page::{self, Page};
+use crate::page::Page;
 use crate::turns::{Api, Pending, Prompt, RequestId, Turns};
 use crate::{Ask, Label};
 
-/// The largest request body the mod's socket reads: a message, cut short anyway.
+/// Largest answer accepted over the session socket.
 const MAX_BODY: usize = 1 << 20;
-
-/// How long `/v1/turn` waits for its message's request, then for its label.
-const TURN_WAIT: Duration = Duration::from_secs(60);
 
 fn reply(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
     Response::builder()
@@ -157,31 +138,14 @@ impl Labeller for Simulated {
 }
 
 /// Reflex for a session: cheap to clone, every clone the same.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Session {
     /// What labels its turns: the model, loading or loaded.
     model: Model,
     /// The turns the proxy saw start, and their labels.
     turns: Turns,
-    /// Whether the developer annotates: `/edgee annotate on|off` in the mod switches it.
-    annotating: Arc<AtomicBool>,
-    /// Whether the organization runs Reflex for this session ([`Session::labelling_always`]):
-    /// its turns are labelled whether the developer annotates or not.
-    always: bool,
     /// Shared by the gateway proxy and the session's Unix socket handler.
     page: Option<Arc<Page>>,
-}
-
-impl Default for Session {
-    fn default() -> Self {
-        Self {
-            model: Model::default(),
-            turns: Turns::default(),
-            annotating: Arc::new(AtomicBool::new(true)),
-            always: false,
-            page: None,
-        }
-    }
 }
 
 impl Session {
@@ -200,49 +164,9 @@ impl Session {
     pub fn ready(labeller: impl Labeller) -> Self {
         Self {
             model: Model::ready(labeller),
-            ..Self::default()
+            turns: Turns::default(),
+            page: None,
         }
-    }
-
-    /// A session without Reflex (no model installed, or it is off), `why`: its turns are still
-    /// claimed and their request ids kept, but none is labelled.
-    pub fn without_model(why: &str) -> Self {
-        Self {
-            model: Model::failed(why),
-            ..Self::default()
-        }
-    }
-
-    /// The same session, its turns labelled whether the developer annotates or not: the
-    /// organization runs Reflex for this session.
-    pub fn labelling_always(self) -> Self {
-        Self {
-            always: true,
-            ..self
-        }
-    }
-
-    /// The same session, annotated from the start or not (`on`).
-    pub fn annotated(self, on: bool) -> Self {
-        self.set_annotating(on);
-        self
-    }
-
-    /// Whether the developer annotates this session's turns. Off, the proxy does not tell the
-    /// gateway the session is annotated, and labels a turn only when the organization runs
-    /// Reflex for the session ([`Session::labels`]).
-    pub fn annotating(&self) -> bool {
-        self.annotating.load(Ordering::Relaxed)
-    }
-
-    /// Whether the proxy labels this session's turns: the organization runs Reflex on every
-    /// session, or the developer annotates.
-    pub fn labels(&self) -> bool {
-        self.always || self.annotating()
-    }
-
-    pub fn set_annotating(&self, on: bool) {
-        self.annotating.store(on, Ordering::Relaxed);
     }
 
     /// Attach the annotation page before serving the session.
@@ -251,52 +175,38 @@ impl Session {
         self
     }
 
-    /// The session's turns as the annotation page draws them, `visible` or not when it says;
-    /// None without a page.
-    pub(crate) fn page_state(&self, visible: Option<bool>) -> Option<Value> {
-        let page = self.page.as_ref()?;
-        Some(page.view(&self.turns, self.annotating(), visible))
-    }
-
-    /// Exchanges answers between the mod and the page; None without a page.
-    pub(crate) fn sync_page(&self, sync: page::Sync) -> Option<Value> {
-        Some(self.page.as_ref()?.sync(sync))
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn claim(&self, turn_id: &str, text: &str) {
-        self.turn(text, Some(turn_id)).await;
+    /// Only sessions with a browser annotation page are marked at the gateway.
+    pub fn annotating(&self) -> bool {
+        self.page.is_some()
     }
 
     /// A model request in `api` on its way to the gateway: the label of the turn it starts, if
     /// it starts one. A new turn has Reflex label its message in the background, with the
     /// exchange before it when the model reads one; a resent request shares the first one's.
-    /// Without a mod, the annotation page lists the turn, unless a `subagent` started it.
+    /// Only the developer's turns appear on the annotation page.
     pub fn observe(&self, api: Api, body: &[u8], subagent: bool) -> Option<(Pending, RequestId)> {
         let prompt = Arc::new(Prompt::from_api(api, body)?);
-        let page = self.page.as_deref().filter(|_| !subagent);
-        let turn_id = page.and_then(Page::next_turn);
-        let begun = self.turns.begin_as(prompt.clone(), turn_id.clone());
+        let begun = self.turns.begin(prompt.clone(), subagent);
         if let Some(sender) = begun.sender {
-            if let (Some(page), Some(turn_id)) = (page, turn_id) {
-                page.started(turn_id, &prompt, &self.turns);
+            if let Some(page) = self.page.as_ref().filter(|_| !subagent) {
+                page.started(prompt.clone(), begun.label.clone(), begun.request.clone());
             }
-            let session = self.clone();
+            let model = self.model.clone();
             tokio::task::spawn_blocking(move || {
-                let labelled = session.label(&prompt).map_err(|e| format!("{e:#}"));
+                let labelled = Self::label(&model, &prompt).map_err(|e| format!("{e:#}"));
                 let _ = sender.send(Some(labelled));
             });
         }
         Some((begun.label, begun.request))
     }
 
-    /// Serves the mod's reads of turn labels from `listener` until the task is dropped.
+    /// Serves the annotation page's reads and answers until the task is dropped.
     #[cfg(unix)]
     pub async fn serve_unix(self, listener: tokio::net::UnixListener) {
         while let Ok((stream, _)) = listener.accept().await {
-            let session = self.clone();
+            let page = self.page.clone();
             tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |r| session.clone().handle(r));
+                let service = hyper::service::service_fn(move |r| Self::handle(page.clone(), r));
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                     .await;
@@ -304,143 +214,43 @@ impl Session {
         }
     }
 
-    async fn handle(self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
-        #[derive(Deserialize)]
-        struct Turn {
-            text: String,
-            #[serde(default, rename = "turnId")]
-            turn_id: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct TurnRequest {
-            #[serde(rename = "turnId")]
-            turn_id: String,
-        }
-        #[derive(Deserialize)]
-        struct Annotate {
-            on: bool,
-        }
-        let (parts, body) = request.into_parts();
-        let path = parts.uri.path();
-        let no_page = || {
-            reply(
+    async fn handle(
+        page: Option<Arc<Page>>,
+        request: Request<Incoming>,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        let Some(page) = page else {
+            return Ok(reply(
                 StatusCode::NOT_FOUND,
                 json!({"detail": "This session has no annotation page"}),
-            )
-        };
-        // Reflex's daemon, for the annotation page it serves.
-        if parts.method == Method::GET && path == "/v1/page/state" {
-            let visible = match parts.uri.query() {
-                Some("visible=1") => Some(true),
-                Some("visible=0") => Some(false),
-                _ => None,
-            };
-            return Ok(match self.page_state(visible) {
-                Some(state) => reply(StatusCode::OK, state),
-                None => no_page(),
-            });
-        }
-        let body = match (&parts.method, path) {
-            (
-                &Method::POST,
-                "/v1/turn" | "/v1/turn/request" | "/v1/annotate" | "/v1/page" | "/v1/page/answer",
-            ) => Limited::new(body, MAX_BODY).collect().await,
-            _ => return Ok(reply(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))),
-        };
-        let Ok(body) = body.map(|b| b.to_bytes()) else {
-            return Ok(reply(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({"detail": "Request too large"}),
             ));
         };
-        let (status, body) = if path == "/v1/annotate" {
-            match serde_json::from_slice::<Annotate>(&body) {
-                Ok(annotate) => {
-                    self.set_annotating(annotate.on);
-                    (StatusCode::OK, json!({"on": annotate.on}))
-                }
-                Err(_) => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"detail": "Expected {\"on\": true|false}"}),
-                ),
+        let (parts, body) = request.into_parts();
+        let (status, body) = match (parts.method, parts.uri.path()) {
+            (Method::GET, "/v1/page/state") => (StatusCode::OK, page.view()),
+            (Method::POST, "/v1/page/answer") => {
+                let Ok(body) = Limited::new(body, MAX_BODY).collect().await else {
+                    return Ok(reply(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!({"detail": "Request too large"}),
+                    ));
+                };
+                page.give(&body.to_bytes()).await
             }
-        } else if path == "/v1/page/answer" {
-            match &self.page {
-                Some(page) => page.give(&body, &self.turns).await,
-                None => return Ok(no_page()),
-            }
-        } else if path == "/v1/page" {
-            match serde_json::from_slice(&body).map(|sync| self.sync_page(sync)) {
-                Ok(Some(answer)) => (StatusCode::OK, answer),
-                Ok(None) => return Ok(no_page()),
-                Err(_) => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"detail": "Expected {\"turns\": [...]}"}),
-                ),
-            }
-        } else if path == "/v1/turn" {
-            match serde_json::from_slice::<Turn>(&body) {
-                Ok(turn) => self.turn(&turn.text, turn.turn_id.as_deref()).await,
-                Err(_) => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"detail": "Expected {\"text\": ..., \"turnId\": ...}"}),
-                ),
-            }
-        } else {
-            match serde_json::from_slice::<TurnRequest>(&body) {
-                Ok(turn) => match self.turns.request_id(&turn.turn_id, TURN_WAIT).await {
-                    Some(id) => (StatusCode::OK, json!({"requestId": id})),
-                    None => (
-                        StatusCode::NOT_FOUND,
-                        json!({"detail": "No request id for this turn"}),
-                    ),
-                },
-                Err(_) => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"detail": "Expected {\"turnId\": ...}"}),
-                ),
-            }
+            _ => (StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
         };
         Ok(reply(status, body))
     }
 
-    /// The label of the mod's turn: claimed by its id ([`Turns::claim`]), or for a mod that
-    /// sends none, the newest turn with its text.
-    async fn turn(&self, text: &str, turn_id: Option<&str>) -> (StatusCode, Value) {
-        let labelled = match turn_id {
-            Some(id) => match self.turns.claim(id, text, TURN_WAIT).await {
-                Some((label, _)) => crate::turns::wait(label, TURN_WAIT).await,
-                None => None,
-            },
-            None => self.turns.label(text, TURN_WAIT).await,
-        };
-        match labelled {
-            Some(Ok(label)) => (
-                StatusCode::OK,
-                serde_json::to_value(label).unwrap_or(Value::Null),
-            ),
-            Some(Err(e)) => (StatusCode::SERVICE_UNAVAILABLE, json!({"detail": e})),
-            None => (
-                StatusCode::NOT_FOUND,
-                json!({"detail": "No turn started with this message"}),
-            ),
-        }
-    }
-
     /// Labels a turn's message: its difficulty and kind of work, and its reaction to the
     /// exchange before it when there is one and the model was trained on it.
-    fn label(&self, prompt: &Prompt) -> Result<Label> {
+    fn label(model: &Model, prompt: &Prompt) -> Result<Label> {
         let exchange = prompt.previous.is_some()
-            && self
-                .model
-                .questions()?
-                .iter()
-                .any(|q| q == EXCHANGE_QUESTION);
+            && model.questions()?.iter().any(|q| q == EXCHANGE_QUESTION);
         let mut questions: Vec<String> = MESSAGE_QUESTIONS.map(String::from).to_vec();
         if exchange {
             questions.push(EXCHANGE_QUESTION.to_string());
         }
-        self.model.label(&Ask {
+        model.label(&Ask {
             text: &prompt.text,
             previous: prompt.previous.as_deref().filter(|_| exchange),
             reply: prompt.reply.as_deref().filter(|_| exchange),
@@ -452,6 +262,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use super::*;
     use crate::turns::wait;
@@ -577,15 +388,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_without_a_model_claims_turns_but_labels_none() {
-        let session = Session::without_model("No Reflex model installed");
-        assert!(labelled(&session, &follow_up())
-            .await
-            .unwrap_err()
-            .contains("No Reflex model installed"));
-    }
-
-    #[tokio::test]
     async fn tool_results_start_no_turn() {
         let session = Session::ready(Fake);
         let tool_results = request(json!([
@@ -644,44 +446,5 @@ mod tests {
         assert_eq!(loaded.await.unwrap().unwrap(), "fake-run");
         let next = label(&session, &follow_up()).await;
         assert_eq!(next["run"], "fake-run");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_mod_reads_a_turns_label_on_the_socket() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("reflex.sock");
-        let session = Session::ready(Fake);
-        tokio::spawn(
-            session
-                .clone()
-                .serve_unix(tokio::net::UnixListener::bind(&socket).unwrap()),
-        );
-        session.observe(Api::Messages, &follow_up(), false);
-        let ask = |body: &'static str| {
-            let socket = socket.clone();
-            async move {
-                let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-                let request = format!(
-                    "POST /v1/turn HTTP/1.1\r\nhost: reflex\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(request.as_bytes()).await.unwrap();
-                let mut response = String::new();
-                stream.read_to_string(&mut response).await.unwrap();
-                response
-            }
-        };
-        let response = ask(r#"{"text":"bigger"}"#).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(
-            response.contains(r#""choice":"add a login page""#),
-            "{response}"
-        );
-        assert!(ask(r#"{"words":"bigger"}"#)
-            .await
-            .starts_with("HTTP/1.1 422"));
     }
 }

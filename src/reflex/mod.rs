@@ -287,7 +287,7 @@ pub fn installed_in(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>>
 pub async fn start(
     bundle: PathBuf,
     gateway: &str,
-    used: crate::local_proxy::Use,
+    org_reflex: bool,
     page: Option<crate::local_proxy::PageConfig<'_>>,
 ) -> Result<crate::local_proxy::LocalProxy> {
     let lease = uuid::Uuid::new_v4().to_string();
@@ -295,43 +295,42 @@ pub async fn start(
     let status = joined.status;
     let remote = reflex_proxy::daemon::Remote::new(&daemon::socket()?, &status)?;
     let loading = !status.is_ready();
-    let mut session = used.session(Session::ready(remote));
-    let mut page_url = None;
-    if let (Some(config), Some(url)) = (page, status.page) {
-        match reflex_proxy::page::Page::new(url, config.api, config.agent_without_mod) {
-            Ok(page) => {
-                page_url = Some(page.url());
-                session = session.with_page(page);
-            }
-            Err(e) => eprintln!("  Annotation page not started: {e:#}"),
+    let mut session = Session::ready(remote);
+    if let Some(config) = page {
+        let page = if status.annotation_page {
+            reflex_proxy::page::Page::new(config.api, config.agent)
+        } else {
+            Err(anyhow::anyhow!(
+                "The running daemon has no annotation page. After other sessions finish, run `edgee reflex stop` and relaunch."
+            ))
+        };
+        match page {
+            Ok(page) => session = session.with_page(page),
+            Err(e) if org_reflex => eprintln!("  Annotation off: {e:#}"),
+            Err(e) => return Err(e),
         }
     }
-    let proxy = crate::local_proxy::LocalProxy::serve(session, gateway)?;
-    let socket = page_url.as_ref().map(|_| proxy.socket.clone());
     let info = crate::local_proxy::ReflexInfo {
         loading,
         run: status.run,
         device: Some(status.device),
-        page_url,
         shared: joined.shared,
     };
-    let keep_alive = tokio::spawn(daemon::keep_alive(bundle, lease, socket));
-    Ok(proxy.with_reflex(info, Some(keep_alive)))
+    let mut proxy = crate::local_proxy::LocalProxy::serve(session, gateway, info)?;
+    proxy.keep_alive(daemon::keep_alive(bundle, lease, proxy.page_socket()));
+    Ok(proxy)
 }
 
 /// The same, with [`reflex_proxy::session::Simulated`] in place of a model: for trying a session
 /// end to end without one (`EDGEE_REFLEX_SIMULATE=1`, debug builds only).
 #[cfg(all(unix, debug_assertions))]
-pub fn simulated(
-    gateway: &str,
-    used: crate::local_proxy::Use,
-) -> Result<crate::local_proxy::LocalProxy> {
-    let session = used.session(Session::ready(reflex_proxy::session::Simulated));
+pub fn simulated(gateway: &str) -> Result<crate::local_proxy::LocalProxy> {
+    let session = Session::ready(reflex_proxy::session::Simulated);
     let info = crate::local_proxy::ReflexInfo {
         run: "simulated".into(),
         ..Default::default()
     };
-    Ok(crate::local_proxy::LocalProxy::serve(session, gateway)?.with_reflex(info, None))
+    crate::local_proxy::LocalProxy::serve(session, gateway, info)
 }
 
 /// The Mac's GPU, when this build can use one (the `reflex-metal` feature).

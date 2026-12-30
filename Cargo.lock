@@ -2769,9 +2769,11 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "time",
  "tokio",
+ "uuid",
  "zstd",
 ]
 
