@@ -1,13 +1,17 @@
-//! Reflex's daemon: one model, loaded once, for every Claude Code session on this machine.
+//! Reflex's daemon: one model, loaded once, for every session on this machine, and the
+//! annotation page for all of them ([`crate::board`]).
 //!
-//! The CLI runs it in the background (`edgee reflex daemon`); each `edgee launch claude` keeps
-//! its own proxy and mod socket, and labels its turns with [`Remote`], which asks the daemon.
-//! It answers on a Unix socket in a folder only this user can open, over HTTP/1:
+//! The CLI runs it in the background (`edgee reflex daemon`); each launch keeps its own proxy
+//! (and, when annotating, a session socket), and labels its turns with [`Remote`], which asks
+//! the daemon. It answers on a Unix socket in a folder only this user can open, over HTTP/1:
 //!
 //! - `GET /v1/status`: [`Status`], what it serves and whether it is ready.
+//! - `GET /v1/page/link`: a new one-time link for `edgee reflex annotate`, or null without a
+//!   page. A new path: daemons before one-time links answered `GET /v1/page` with their token.
 //! - `POST /v1/label` with `{"text", "previous", "reply", "questions"}`: the [`Label`], or 503
 //!   with `{"detail"}` while the model loads or when it failed.
-//! - `POST /v1/sessions` with `{"id"}`: a session's lease, taken or renewed; answers [`Status`].
+//! - `POST /v1/sessions` with `{"id", "page"}`: a session's lease, taken or renewed; answers
+//!   [`Status`]. `page`, the session's socket, puts its turns on the annotation page.
 //! - `POST /v1/shutdown`: stops it.
 //!
 //! Each session renews its lease every [`HEARTBEAT`]; a lease lapses after [`LEASE`]. [`Status`]
@@ -19,24 +23,26 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
+use crate::board::{Board, Registered};
 use crate::model::{Model, Readiness};
 use crate::session::Labeller;
 use crate::{Answer, Ask, Label};
 
-/// The protocol this build speaks: a daemon that speaks another is restarted.
+/// Bump only for incompatible changes: clients replace a daemon on protocol mismatch
+/// even while other sessions hold leases. The annotation page is an optional v1 capability.
 pub const PROTOCOL: u32 = 1;
 
 /// How often a session renews its lease.
@@ -89,6 +95,10 @@ pub struct Status {
     /// The questions the model answers; empty until it is ready.
     #[serde(default)]
     pub questions: Vec<String>,
+    /// Whether the daemon serves the annotation page; false from a daemon predating it. The
+    /// private link itself is never part of status or a lease renewal.
+    #[serde(default)]
+    pub annotation_page: bool,
 }
 
 impl Status {
@@ -129,55 +139,86 @@ struct Daemon {
     model: Model,
     about: Arc<About>,
     last_seen: Arc<Mutex<Instant>>,
-    /// Each session's lease: when it lapses.
-    leases: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Each session's lease.
+    leases: Arc<Mutex<HashMap<String, Held>>>,
     stop: Arc<Notify>,
+    /// The annotation page, which hands out the browser's one-time links. Never log one or
+    /// include it in `Status`.
+    board: Option<Board>,
+}
+
+/// A session's lease: when it lapses, and the socket its annotated turns are read on.
+struct Held {
+    until: Instant,
+    page: Option<PathBuf>,
 }
 
 /// A session's lease request.
 #[derive(Debug, Serialize, Deserialize)]
 struct Lease {
     id: String,
+    /// The session's socket, once it has an annotation page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<PathBuf>,
 }
 
 /// Serves `model` on `listener` until asked to stop, or until no session holds a lease and
-/// nothing has asked it anything for `idle`.
-pub async fn serve(model: Model, about: About, listener: tokio::net::UnixListener, idle: Duration) {
-    let daemon = Daemon {
+/// nothing has asked it anything for `idle`; and the annotation page, `board`, on its own
+/// listener. The browser reading the page does not keep the daemon up: the sessions do.
+pub async fn serve(
+    model: Model,
+    about: About,
+    listener: tokio::net::UnixListener,
+    idle: Duration,
+    board: Option<(Board, tokio::net::TcpListener)>,
+) {
+    let mut daemon = Daemon {
         model,
         about: Arc::new(about),
         last_seen: Arc::new(Mutex::new(Instant::now())),
         leases: Arc::new(Mutex::new(HashMap::new())),
         stop: Arc::new(Notify::new()),
+        board: None,
     };
-    loop {
-        let deadline = *daemon.last_seen.lock().unwrap() + idle;
-        tokio::select! {
-            accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { break };
-                let daemon = daemon.clone();
-                tokio::spawn(async move {
-                    let service = hyper::service::service_fn(move |r| daemon.clone().handle(r));
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-            _ = daemon.stop.notified() => break,
-            _ = tokio::time::sleep_until(deadline.into()) => {
-                if daemon.sessions() == 0 && daemon.last_seen.lock().unwrap().elapsed() >= idle {
-                    break;
-                }
-                // Held by a session: look again once the lease could have lapsed.
-                if daemon.sessions() > 0 {
-                    daemon.seen();
-                }
-            }
-        }
+    let board = board.map(|(board, listener)| {
+        daemon.board = Some(board.clone());
+        let leases = daemon.clone();
+        tokio::spawn(board.serve(listener, move || leases.pages()))
+    });
+    daemon.serve(listener, idle).await;
+    if let Some(board) = board {
+        board.abort();
     }
 }
 
 impl Daemon {
+    async fn serve(&self, listener: tokio::net::UnixListener, idle: Duration) {
+        loop {
+            let deadline = *self.last_seen.lock().unwrap() + idle;
+            tokio::select! {
+                stream = crate::accepted(|| listener.accept()) => {
+                    let daemon = self.clone();
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(move |r| daemon.clone().handle(r));
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+                _ = self.stop.notified() => break,
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    if self.sessions() == 0 && self.last_seen.lock().unwrap().elapsed() >= idle {
+                        break;
+                    }
+                    // Held by a session: look again once the lease could have lapsed.
+                    if self.sessions() > 0 {
+                        self.seen();
+                    }
+                }
+            }
+        }
+    }
+
     fn seen(&self) {
         *self.last_seen.lock().unwrap() = Instant::now();
     }
@@ -186,15 +227,27 @@ impl Daemon {
     fn sessions(&self) -> usize {
         let mut leases = self.leases.lock().unwrap();
         let now = Instant::now();
-        leases.retain(|_, until| *until > now);
+        leases.retain(|_, held| held.until > now);
         leases.len()
     }
 
-    fn renew(&self, id: String) {
-        self.leases
-            .lock()
-            .unwrap()
-            .insert(id, Instant::now() + LEASE);
+    /// The sessions on the annotation page: their lease and socket, while the lease holds.
+    fn pages(&self) -> Vec<Registered> {
+        let now = Instant::now();
+        let leases = self.leases.lock().unwrap();
+        leases
+            .iter()
+            .filter(|(_, held)| held.until > now)
+            .filter_map(|(id, held)| Some((id.clone(), held.page.clone()?)))
+            .collect()
+    }
+
+    /// Renews lease `id`; `page`, when given, is where its annotated turns are read from then on.
+    fn renew(&self, id: String, page: Option<PathBuf>) {
+        let mut leases = self.leases.lock().unwrap();
+        let until = Instant::now() + LEASE;
+        let page = page.or_else(|| leases.get(&id).and_then(|held| held.page.clone()));
+        leases.insert(id, Held { until, page });
     }
 
     async fn handle(self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -202,26 +255,29 @@ impl Daemon {
         let route = (request.method().clone(), request.uri().path().to_string());
         let (status, body) = match (&route.0, route.1.as_str()) {
             (&Method::GET, "/v1/status") => (StatusCode::OK, json!(self.status())),
+            (&Method::GET, "/v1/page/link") => {
+                (StatusCode::OK, json!(self.board.as_ref().map(Board::link)))
+            }
             (&Method::POST, "/v1/label") => {
-                match Limited::new(request.into_body(), MAX_BODY).collect().await {
-                    Ok(body) => match serde_json::from_slice::<AskBody>(&body.to_bytes()) {
+                match crate::limited(request.into_body(), MAX_BODY).await {
+                    Some(body) => match serde_json::from_slice::<AskBody>(&body) {
                         Ok(ask) => self.label(ask).await,
                         Err(_) => (
                             StatusCode::UNPROCESSABLE_ENTITY,
                             json!({"detail": "Expected {\"text\": ...}"}),
                         ),
                     },
-                    Err(_) => (
+                    None => (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         json!({"detail": "Request too large"}),
                     ),
                 }
             }
             (&Method::POST, "/v1/sessions") => {
-                match Limited::new(request.into_body(), MAX_BODY).collect().await {
-                    Ok(body) => match serde_json::from_slice::<Lease>(&body.to_bytes()) {
+                match crate::limited(request.into_body(), MAX_BODY).await {
+                    Some(body) => match serde_json::from_slice::<Lease>(&body) {
                         Ok(lease) if !lease.id.is_empty() && lease.id.len() <= 128 => {
-                            self.renew(lease.id);
+                            self.renew(lease.id, lease.page);
                             (StatusCode::OK, json!(self.status()))
                         }
                         _ => (
@@ -229,7 +285,7 @@ impl Daemon {
                             json!({"detail": "Expected {\"id\": ...}"}),
                         ),
                     },
-                    Err(_) => (
+                    None => (
                         StatusCode::PAYLOAD_TOO_LARGE,
                         json!({"detail": "Request too large"}),
                     ),
@@ -242,11 +298,7 @@ impl Daemon {
             _ => (StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
         };
         self.seen();
-        Ok(Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body.to_string())))
-            .expect("a valid response"))
+        Ok(crate::json_reply(status, &body))
     }
 
     fn status(&self) -> Status {
@@ -266,6 +318,7 @@ impl Daemon {
             state: state.to_string(),
             error,
             questions: self.model.questions().unwrap_or_default(),
+            annotation_page: self.board.is_some(),
         }
     }
 
@@ -339,18 +392,9 @@ fn format_label(label: &Label, exchange: bool, wall_ms: f64) -> String {
     line
 }
 
-fn client(socket: &Path, timeout: Duration) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .unix_socket(socket.to_path_buf())
-        // A replaced daemon can still be serving connections to the old socket.
-        .pool_max_idle_per_host(0)
-        .timeout(timeout)
-        .build()?)
-}
-
 /// The status of the daemon on `socket`; an error when none answers.
 pub async fn status(socket: &Path) -> Result<Status> {
-    fetch_status(&client(socket, STATUS_TIMEOUT)?).await
+    fetch_status(&crate::unix_client(socket, STATUS_TIMEOUT)?).await
 }
 
 async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
@@ -363,12 +407,30 @@ async fn fetch_status(client: &reqwest::Client) -> Result<Status> {
     Ok(response.json().await?)
 }
 
-/// Takes or renews the lease of session `id` on the daemon on `socket`: its status, this
-/// session counted.
-pub async fn renew(socket: &Path, id: &str) -> Result<Status> {
-    let response = client(socket, STATUS_TIMEOUT)?
+/// A one-time browser link to the annotation page, over the user's private socket, never over
+/// loopback HTTP. None from a daemon without a page, or from one that predates one-time links.
+pub async fn page_link(socket: &Path) -> Result<Option<String>> {
+    let response = crate::unix_client(socket, STATUS_TIMEOUT)?
+        .get("http://reflex/v1/page/link")
+        .send()
+        .await?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    Ok(response.error_for_status()?.json().await?)
+}
+
+/// Takes or renews the lease of session `id` on the daemon on `socket`, its turns on the
+/// annotation page when it gives its own socket, `page`: the daemon's status, this session
+/// counted.
+pub async fn renew(socket: &Path, id: &str, page: Option<&Path>) -> Result<Status> {
+    let lease = Lease {
+        id: id.to_string(),
+        page: page.map(Path::to_path_buf),
+    };
+    let response = crate::unix_client(socket, STATUS_TIMEOUT)?
         .post("http://reflex/v1/sessions")
-        .json(&Lease { id: id.to_string() })
+        .json(&lease)
         .send()
         .await?
         .error_for_status()?;
@@ -377,7 +439,7 @@ pub async fn renew(socket: &Path, id: &str) -> Result<Status> {
 
 /// Asks the daemon on `socket` to stop.
 pub async fn shutdown(socket: &Path) -> Result<()> {
-    client(socket, STATUS_TIMEOUT)?
+    crate::unix_client(socket, STATUS_TIMEOUT)?
         .post("http://reflex/v1/shutdown")
         .send()
         .await?
@@ -397,7 +459,7 @@ impl Remote {
     /// The daemon on `socket`, which answered `status`. Call it within a Tokio runtime.
     pub fn new(socket: &Path, status: &Status) -> Result<Self> {
         Ok(Self {
-            client: client(socket, LABEL_TIMEOUT)?,
+            client: crate::unix_client(socket, LABEL_TIMEOUT)?,
             run: status.run.clone(),
             runtime: tokio::runtime::Handle::current(),
         })
@@ -460,7 +522,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("daemon.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        tokio::spawn(serve(model, about(), listener, idle));
+        tokio::spawn(serve(model, about(), listener, idle, None));
         (dir, socket)
     }
 
@@ -520,19 +582,92 @@ mod tests {
             about(),
             listener,
             Duration::from_millis(200),
+            None,
         ));
-        let first = renew(&socket, "a").await.unwrap();
+        let first = renew(&socket, "a", None).await.unwrap();
         assert_eq!(first.sessions, 1);
         assert_eq!(first.setting, "auto");
-        assert_eq!(renew(&socket, "b").await.unwrap().sessions, 2);
+        assert_eq!(renew(&socket, "b", None).await.unwrap().sessions, 2);
         assert_eq!(
-            renew(&socket, "a").await.unwrap().sessions,
+            renew(&socket, "a", None).await.unwrap().sessions,
             2,
             "a renewal is no new session"
         );
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(!served.is_finished(), "leased sessions keep it up");
         assert_eq!(status(&socket).await.unwrap().sessions, 2);
+        served.abort();
+    }
+
+    #[tokio::test]
+    async fn it_serves_the_page_for_the_sessions_that_registered_their_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let page = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", page.local_addr().unwrap());
+        let board = Board::new(&origin);
+        let model = Model::ready(Simulated);
+        let served = tokio::spawn(serve(model, about(), listener, LEASE, Some((board, page))));
+        assert!(status(&socket).await.unwrap().annotation_page);
+        let link = page_link(&socket).await.unwrap().unwrap();
+        let (url, code) = link.split_once("/#").unwrap();
+        assert_eq!(url, origin);
+        let redeem = || {
+            reqwest::Client::new()
+                .post(format!("{url}/token"))
+                .header("origin", url)
+                .json(&json!({"code": code}))
+                .send()
+        };
+        // The link's code is no credential: it is spent once for the token.
+        let spent = redeem().await.unwrap();
+        assert_eq!(spent.status(), 200);
+        let token = spent.json::<Value>().await.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(token, code);
+        assert_eq!(redeem().await.unwrap().status(), 401, "once only");
+        let read = || {
+            reqwest::Client::new()
+                .get(format!("{url}/state"))
+                .bearer_auth(&token)
+                .send()
+        };
+        // Session a has a page, its turn on it; b does not.
+        let api = crate::page::Api {
+            url: "http://127.0.0.1:1".parse().unwrap(),
+            client: reqwest::Client::new(),
+        };
+        let page = crate::page::Page::new(api, "Claude Code");
+        let session = crate::session::Session::ready(Simulated).with_page(page);
+        session
+            .observe(
+                crate::turns::Api::Messages,
+                br#"{"tools":[{"name":"Bash"}],"messages":[{"role":"user","content":"fix it"}]}"#,
+                false,
+                None,
+            )
+            .unwrap();
+        let mine = dir.path().join("session.sock");
+        tokio::spawn(session.serve_unix(tokio::net::UnixListener::bind(&mine).unwrap()));
+        renew(&socket, "a", Some(&mine)).await.unwrap();
+        renew(&socket, "b", None).await.unwrap();
+        // A renewal that does not name the socket keeps it.
+        renew(&socket, "a", None).await.unwrap();
+        let shown: Value = read().await.unwrap().json().await.unwrap();
+        let ids: Vec<_> = shown["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!("a:turn-0")]);
+        // Its socket gone, the session is left out: the page still answers.
+        std::fs::remove_file(&mine).unwrap();
+        let shown: Value = read().await.unwrap().json().await.unwrap();
+        assert_eq!(shown["turns"], json!([]));
         served.abort();
     }
 
@@ -546,6 +681,7 @@ mod tests {
             about(),
             listener,
             Duration::from_secs(60),
+            None,
         ));
         shutdown(&socket).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), served)
@@ -560,6 +696,7 @@ mod tests {
             about(),
             listener,
             Duration::from_millis(200),
+            None,
         ));
         tokio::time::timeout(Duration::from_secs(5), idle)
             .await

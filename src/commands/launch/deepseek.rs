@@ -148,8 +148,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         headers["x-edgee-debug-salt"] = json!(debug.salt);
     }
 
-    // Through the local Reflex proxy when the organization runs Reflex for this launch.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, "deepseek", &gateway_url).await;
+    // Through the local proxy when the developer annotates or the organization runs Reflex.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "deepseek", &gateway_url, "DeepSeek Harness", &session_id).await;
     let overlay = serde_yaml::to_string(&build_patch(
         reflex.base_url(),
         model,

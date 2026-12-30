@@ -1,52 +1,32 @@
-//! Reflex for one Claude Code session: the model, loaded in the background, and the turns it
-//! has labelled. The session's proxy ([`crate::proxy`]) shows it each Messages API request on
-//! its way to the gateway; a request that starts a turn has its message labelled, with the
-//! exchange before it when the model reads one.
+//! Reflex for one coding agent session. The proxy ([`crate::proxy`]) shows it each model
+//! request on its way to the gateway. Reflex labels a new turn's message, with the exchange
+//! before it when the model reads one.
 //!
-//! The Claude Code mod reads a turn's label on a Unix socket in a private folder: `POST
-//! /v1/turn` with `{"text", "turnId"}`, the message it saw start the turn and its own id for it,
-//! claims that turn ([`crate::turns::Turns::claim`]) and answers its label (`run`, `answers`),
-//! 503 when Reflex could not label it (still loading, failed), or 404 when no request started a
-//! turn with that message. `POST /v1/turn/request` with `{"turnId"}` answers `{"requestId"}`,
-//! the gateway's id for the usage row of the turn's first request, once the gateway answered.
-//! `POST /v1/annotate` with `{"on"}` follows `/edgee annotate on|off`: off, the proxy stops
-//! marking the session annotated ([`Session::annotating`]), and stops labelling its turns
-//! unless the organization runs Reflex for the session ([`Session::labels`]).
+//! When the session has an annotation page, Reflex's daemon ([`crate::board`]) reads its
+//! turns over a private Unix socket (`GET /v1/page/state`) and hands it answers from the
+//! developer's browser (`POST /v1/page/answer`).
 //!
 //! The labeller is a model loaded in this process ([`Session::load`]) or Reflex's daemon, which
 //! serves one model to every session ([`crate::daemon`]); a turn that starts before it is ready
 //! is not labelled. Texts are never logged.
 
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::model::Model;
+use crate::page::Page;
 use crate::turns::{Api, Pending, Prompt, RequestId, Turns};
 use crate::{Ask, Label, DATA_SENSITIVITY};
 
-/// The largest request body the mod's socket reads: a message, cut short anyway.
+/// Largest answer accepted over the session socket.
 const MAX_BODY: usize = 1 << 20;
-
-/// How long `/v1/turn` waits for its message's request, then for its label.
-const TURN_WAIT: Duration = Duration::from_secs(60);
-
-fn reply(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
-        .expect("a valid response")
-}
 
 /// What Reflex reads on a message alone, and on the exchange before it.
 const MESSAGE_QUESTIONS: [&str; 2] = ["capability", "task_type"];
@@ -156,11 +136,8 @@ pub struct Session {
     model: Model,
     /// The turns the proxy saw start, and their labels.
     turns: Turns,
-    /// Whether the developer annotates: `/edgee annotate on|off` in the mod switches it.
-    annotating: Arc<AtomicBool>,
-    /// Whether the organization runs Reflex for this session ([`Session::labelling_always`]):
-    /// its turns are labelled whether the developer annotates or not.
-    always: bool,
+    /// Shared by the gateway proxy and the session's Unix socket handler.
+    page: Option<Arc<Page>>,
     sensitivity: bool,
 }
 
@@ -169,8 +146,7 @@ impl Default for Session {
         Self {
             model: Model::default(),
             turns: Turns::default(),
-            annotating: Arc::new(AtomicBool::new(true)),
-            always: false,
+            page: None,
             sensitivity: crate::sensitivity_enabled(),
         }
     }
@@ -196,70 +172,56 @@ impl Session {
         }
     }
 
-    /// A session without Reflex (no model installed, or it is off), `why`: its turns are still
-    /// claimed and their request ids kept, but none is labelled.
-    pub fn without_model(why: &str) -> Self {
-        Self {
-            model: Model::failed(why),
-            ..Self::default()
-        }
-    }
-
-    /// The same session, its turns labelled whether the developer annotates or not: the
-    /// organization runs Reflex for this session.
-    pub fn labelling_always(self) -> Self {
-        Self {
-            always: true,
-            ..self
-        }
-    }
-
-    /// The same session, annotated from the start or not (`on`).
-    pub fn annotated(self, on: bool) -> Self {
-        self.set_annotating(on);
+    /// Attach the annotation page before serving the session.
+    pub fn with_page(mut self, page: Page) -> Self {
+        self.page = Some(Arc::new(page));
         self
     }
 
-    /// Whether the developer annotates this session's turns. Off, the proxy does not tell the
-    /// gateway the session is annotated, and labels a turn only when the organization runs
-    /// Reflex for the session ([`Session::labels`]).
+    /// Only sessions with a browser annotation page are marked at the gateway.
     pub fn annotating(&self) -> bool {
-        self.annotating.load(Ordering::Relaxed)
-    }
-
-    /// Whether the proxy labels this session's turns: the organization runs Reflex on every
-    /// session, or the developer annotates.
-    pub fn labels(&self) -> bool {
-        self.always || self.annotating()
-    }
-
-    pub fn set_annotating(&self, on: bool) {
-        self.annotating.store(on, Ordering::Relaxed);
+        self.page.is_some()
     }
 
     /// A model request in `api` on its way to the gateway: the label of the turn it starts, if
     /// it starts one. A new turn has Reflex label its message in the background, with the
     /// exchange before it when the model reads one; a resent request shares the first one's.
-    pub fn observe(&self, api: Api, body: &[u8]) -> Option<(Pending, RequestId)> {
-        let prompt = Prompt::from_api(api, body)?;
-        let begun = self.turns.begin(prompt.clone());
+    /// Only the developer's turns appear on the annotation page.
+    pub fn observe(
+        &self,
+        api: Api,
+        body: &[u8],
+        subagent: bool,
+        conversation: Option<&str>,
+    ) -> Option<(Pending, RequestId)> {
+        let prompt = Arc::new(Prompt::from_api(api, body, conversation)?);
+        let begun = self.turns.begin(prompt.clone(), subagent);
         if let Some(sender) = begun.sender {
-            let session = self.clone();
+            if let Some(page) = self
+                .page
+                .as_ref()
+                .filter(|_| !subagent && prompt.by_developer)
+            {
+                page.started(prompt.clone(), begun.label.clone(), begun.request.clone());
+            }
+            let (model, sensitivity) = (self.model.clone(), self.sensitivity);
             tokio::task::spawn_blocking(move || {
-                let labelled = session.label(&prompt).map_err(|e| format!("{e:#}"));
+                let labelled =
+                    Self::label(&model, &prompt, sensitivity).map_err(|e| format!("{e:#}"));
                 let _ = sender.send(Some(labelled));
             });
         }
         Some((begun.label, begun.request))
     }
 
-    /// Serves the mod's reads of turn labels from `listener` until the task is dropped.
+    /// Serves the annotation page's reads and answers until the task is dropped.
     #[cfg(unix)]
     pub async fn serve_unix(self, listener: tokio::net::UnixListener) {
-        while let Ok((stream, _)) = listener.accept().await {
-            let session = self.clone();
+        loop {
+            let stream = crate::accepted(|| listener.accept()).await;
+            let page = self.page.clone();
             tokio::spawn(async move {
-                let service = hyper::service::service_fn(move |r| session.clone().handle(r));
+                let service = hyper::service::service_fn(move |r| Self::handle(page.clone(), r));
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
                     .await;
@@ -267,101 +229,39 @@ impl Session {
         }
     }
 
-    async fn handle(self, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
-        #[derive(Deserialize)]
-        struct Turn {
-            text: String,
-            #[serde(default, rename = "turnId")]
-            turn_id: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct TurnRequest {
-            #[serde(rename = "turnId")]
-            turn_id: String,
-        }
-        #[derive(Deserialize)]
-        struct Annotate {
-            on: bool,
-        }
-        let route = (request.method().clone(), request.uri().path().to_string());
-        let body = match (&route.0, route.1.as_str()) {
-            (&Method::POST, "/v1/turn" | "/v1/turn/request" | "/v1/annotate") => {
-                Limited::new(request.into_body(), MAX_BODY).collect().await
-            }
-            _ => return Ok(reply(StatusCode::NOT_FOUND, json!({"detail": "Not Found"}))),
-        };
-        let Ok(body) = body.map(|b| b.to_bytes()) else {
-            return Ok(reply(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({"detail": "Request too large"}),
+    async fn handle(
+        page: Option<Arc<Page>>,
+        request: Request<Incoming>,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        let Some(page) = page else {
+            return Ok(crate::json_reply(
+                StatusCode::NOT_FOUND,
+                &json!({"detail": "This session has no annotation page"}),
             ));
         };
-        let (status, body) = if route.1 == "/v1/annotate" {
-            match serde_json::from_slice::<Annotate>(&body) {
-                Ok(annotate) => {
-                    self.set_annotating(annotate.on);
-                    (StatusCode::OK, json!({"on": annotate.on}))
-                }
-                Err(_) => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"detail": "Expected {\"on\": true|false}"}),
-                ),
+        let (parts, body) = request.into_parts();
+        let (status, body) = match (parts.method, parts.uri.path()) {
+            (Method::GET, "/v1/page/state") => (StatusCode::OK, page.view()),
+            (Method::POST, "/v1/page/answer") => {
+                let Some(body) = crate::limited(body, MAX_BODY).await else {
+                    return Ok(crate::json_reply(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &json!({"detail": "Request too large"}),
+                    ));
+                };
+                page.give(&body).await
             }
-        } else if route.1 == "/v1/turn" {
-            match serde_json::from_slice::<Turn>(&body) {
-                Ok(turn) => self.turn(&turn.text, turn.turn_id.as_deref()).await,
-                Err(_) => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"detail": "Expected {\"text\": ..., \"turnId\": ...}"}),
-                ),
-            }
-        } else {
-            match serde_json::from_slice::<TurnRequest>(&body) {
-                Ok(turn) => match self.turns.request_id(&turn.turn_id, TURN_WAIT).await {
-                    Some(id) => (StatusCode::OK, json!({"requestId": id})),
-                    None => (
-                        StatusCode::NOT_FOUND,
-                        json!({"detail": "No request id for this turn"}),
-                    ),
-                },
-                Err(_) => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({"detail": "Expected {\"turnId\": ...}"}),
-                ),
-            }
+            _ => (StatusCode::NOT_FOUND, json!({"detail": "Not Found"})),
         };
-        Ok(reply(status, body))
-    }
-
-    /// The label of the mod's turn: claimed by its id ([`Turns::claim`]), or for a mod that
-    /// sends none, the newest turn with its text.
-    async fn turn(&self, text: &str, turn_id: Option<&str>) -> (StatusCode, Value) {
-        let labelled = match turn_id {
-            Some(id) => match self.turns.claim(id, text, TURN_WAIT).await {
-                Some((label, _)) => crate::turns::wait(label, TURN_WAIT).await,
-                None => None,
-            },
-            None => self.turns.label(text, TURN_WAIT).await,
-        };
-        match labelled {
-            Some(Ok(label)) => (
-                StatusCode::OK,
-                serde_json::to_value(label).unwrap_or(Value::Null),
-            ),
-            Some(Err(e)) => (StatusCode::SERVICE_UNAVAILABLE, json!({"detail": e})),
-            None => (
-                StatusCode::NOT_FOUND,
-                json!({"detail": "No turn started with this message"}),
-            ),
-        }
+        Ok(crate::json_reply(status, &body))
     }
 
     /// Ask only for optional signals the current daemon or local model advertises.
-    fn label(&self, prompt: &Prompt) -> Result<Label> {
-        let supported = self.model.questions()?;
+    fn label(model: &Model, prompt: &Prompt, sensitivity: bool) -> Result<Label> {
+        let supported = model.questions()?;
         let reaction =
             prompt.previous.is_some() && supported.iter().any(|q| q == EXCHANGE_QUESTION);
-        let sensitivity = self.sensitivity && supported.iter().any(|q| q == DATA_SENSITIVITY);
+        let sensitivity = sensitivity && supported.iter().any(|q| q == DATA_SENSITIVITY);
         let exchange = reaction || sensitivity;
         let mut questions: Vec<String> = MESSAGE_QUESTIONS.map(String::from).to_vec();
         if reaction {
@@ -370,7 +270,7 @@ impl Session {
         if sensitivity {
             questions.push(DATA_SENSITIVITY.to_string());
         }
-        self.model.label(&Ask {
+        model.label(&Ask {
             text: &prompt.text,
             previous: prompt.previous.as_deref().filter(|_| exchange),
             reply: prompt.reply.as_deref().filter(|_| exchange),
@@ -382,6 +282,9 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use serde_json::Value;
 
     use super::*;
     use crate::turns::wait;
@@ -501,7 +404,7 @@ mod tests {
     }
 
     async fn labelled(session: &Session, body: &[u8]) -> Result<Label, String> {
-        let (pending, _) = session.observe(Api::Messages, body).unwrap();
+        let (pending, _) = session.observe(Api::Messages, body, false, None).unwrap();
         wait(pending, Duration::from_secs(5)).await.unwrap()
     }
 
@@ -542,15 +445,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_without_a_model_claims_turns_but_labels_none() {
-        let session = Session::without_model("No Reflex model installed");
-        assert!(labelled(&session, &follow_up())
-            .await
-            .unwrap_err()
-            .contains("No Reflex model installed"));
-    }
-
-    #[tokio::test]
     async fn tool_results_start_no_turn() {
         let session = Session::ready(Fake);
         let tool_results = request(json!([
@@ -558,7 +452,9 @@ mod tests {
             {"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a"}]}
         ]));
-        assert!(session.observe(Api::Messages, &tool_results).is_none());
+        assert!(session
+            .observe(Api::Messages, &tool_results, false, None)
+            .is_none());
     }
 
     #[tokio::test]
@@ -600,6 +496,7 @@ mod tests {
                 about,
                 listener,
                 Duration::from_secs(60),
+                None,
             ));
             if session.is_none() {
                 let status = daemon::status(&socket).await.unwrap();
@@ -660,44 +557,5 @@ mod tests {
         assert_eq!(loaded.await.unwrap().unwrap(), "fake-run");
         let next = label(&session, &follow_up()).await;
         assert_eq!(next["run"], "fake-run");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn the_mod_reads_a_turns_label_on_the_socket() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("reflex.sock");
-        let session = Session::ready(Fake);
-        tokio::spawn(
-            session
-                .clone()
-                .serve_unix(tokio::net::UnixListener::bind(&socket).unwrap()),
-        );
-        session.observe(Api::Messages, &follow_up());
-        let ask = |body: &'static str| {
-            let socket = socket.clone();
-            async move {
-                let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-                let request = format!(
-                    "POST /v1/turn HTTP/1.1\r\nhost: reflex\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(request.as_bytes()).await.unwrap();
-                let mut response = String::new();
-                stream.read_to_string(&mut response).await.unwrap();
-                response
-            }
-        };
-        let response = ask(r#"{"text":"bigger"}"#).await;
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(
-            response.contains(r#""choice":"add a login page""#),
-            "{response}"
-        );
-        assert!(ask(r#"{"words":"bigger"}"#)
-            .await
-            .starts_with("HTTP/1.1 422"));
     }
 }

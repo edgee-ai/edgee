@@ -8,30 +8,22 @@
 //! exchange before it. The proxy hands the label to the gateway with the request, and keeps the
 //! id the gateway gives the request's usage row (`x-edgee-request-id`).
 //!
-//! The Claude Code mod claims its turn with its own turn id and the message's text
-//! ([`Turns::claim`]): the oldest turn with that text no one claimed yet, that started at most
-//! [`CLAIM_GRACE`] before the mod asked, or else the next one to start. Two turns with the same
-//! message ("continue") are then two turns, each with its own label and request id, whichever of
-//! the mod and the request comes first. Other agents have no mod: their turns are labelled, and
-//! no one claims them. Texts stay in this process's memory, a few turns deep, and are never
-//! logged.
+//! A resent request shares the original label and request id. Marked subagents never share
+//! turns with the developer, even for identical prompts. Recent turns stay in memory and are
+//! never logged.
 
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 
 use crate::Label;
 
-/// How many recent turns are kept.
-const KEPT: usize = 16;
-
-/// How long before the mod claims its turn the request may have started it: Claude Code's
-/// turn start and its first request race. An older unclaimed turn is one the mod never asked
-/// for (annotation was off), never this one.
-pub const CLAIM_GRACE: Duration = Duration::from_secs(10);
+/// How many recent turns a request may be a resend of.
+const RESENT: usize = 16;
 
 /// Reflex's label for a turn's message, or why there is none (still loading, failed).
 pub type Labelled = Result<Label, String>;
@@ -73,9 +65,14 @@ impl Api {
 /// A message the developer typed, with the exchange before it when there is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
+    /// Distinguish repeated exchanges without retaining the whole conversation.
+    history: u64,
+    /// The same fingerprint just before the previous developer message.
+    previous_history: Option<u64>,
     pub text: String,
-    /// Each text block of the message: the mod knows the message by one of these.
-    pub blocks: Vec<String>,
+    /// Whether the developer wrote it, not the agent on their side (a skill's body, a side
+    /// call): only the developer's go on the annotation page and count as `previous`.
+    pub by_developer: bool,
     /// The developer's message before this one.
     pub previous: Option<String>,
     /// The agent's last reply before this message.
@@ -83,7 +80,7 @@ pub struct Prompt {
 }
 
 /// Who wrote a message of the conversation, whatever the API calls them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Role {
     /// The developer, or a tool's result handed back on their side.
     User,
@@ -94,28 +91,62 @@ enum Role {
 /// One message of the conversation, in any API: who wrote it and its text blocks (trimmed,
 /// empty ones left out). A tool's result is a user message without text; a tool call an
 /// assistant message without text.
+#[derive(Hash)]
 struct Message {
     role: Role,
     texts: Vec<String>,
+    /// It also hands tools' results back: its text is what the agent added mid-turn (Claude
+    /// Code's skill bodies), not the developer's.
+    with_results: bool,
 }
 
 impl Message {
-    fn new(role: Role, texts: Vec<String>) -> Self {
-        Self { role, texts }
+    fn new(role: Role, mut texts: Vec<String>) -> Self {
+        // Agent-injected context can change between attempts of the same turn.
+        if role == Role::User {
+            texts.retain(|t| !ADDED.iter().any(|added| t.starts_with(added)));
+        }
+        Self {
+            role,
+            texts,
+            with_results: false,
+        }
     }
 
-    /// What the developer typed in it: its text, without what agents add to it (system
-    /// reminders, the note that a turn was interrupted, the environment and project
-    /// instructions). Empty for an assistant message.
-    fn typed(&self) -> Vec<String> {
-        if self.role != Role::User {
-            return Vec::new();
+    /// A Messages API user message, from its `content`.
+    fn user(content: &Value) -> Self {
+        Self {
+            with_results: content
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result")),
+            ..Self::new(Role::User, texts(content))
         }
-        self.texts
-            .iter()
-            .filter(|t| !ADDED.iter().any(|added| t.starts_with(added)))
-            .cloned()
-            .collect()
+    }
+
+    fn is_typed(&self) -> bool {
+        self.role == Role::User && !self.texts.is_empty()
+    }
+
+    /// The developer's own message: not one the agent wrote on their side.
+    fn by_developer(&self) -> bool {
+        self.is_typed()
+            && !self.with_results
+            && !self.is_aside()
+            && !WORK_ORDERS
+                .iter()
+                .any(|work| self.texts[0].starts_with(work))
+    }
+
+    /// A side call or handoff the agent wrote on the developer's side: what the agent says
+    /// after it is not its reply to the developer.
+    fn is_aside(&self) -> bool {
+        // Claude Code's quota probe is the whole text.
+        self.is_typed()
+            && !self.with_results
+            && (self.texts == ["quota"]
+                || AGENT_TEXT
+                    .iter()
+                    .any(|agent| self.texts[0].starts_with(agent)))
     }
 }
 
@@ -131,18 +162,53 @@ const ADDED: [&str; 7] = [
     "<INSTRUCTIONS>",
 ];
 
+/// How work the agent hands on starts, as the gateway tells it (`routing/labels/author.rs`): a
+/// skill's body, a subagent's assignment. Labelled as turns, but the developer's turn goes on.
+const WORK_ORDERS: [&str; 2] = [
+    "Base directory for this skill",
+    "Complete assignment thoroughly",
+];
+
+/// How the agents' side calls, handoffs and housekeeping on the developer's side start, as the
+/// gateway tells them (`routing/labels/author.rs`, `routing/dynamic_routing/request.rs`).
+/// Labelled as turns, but not the developer's to annotate, nor part of their exchange.
+const AGENT_TEXT: [&str; 16] = [
+    "You are performing a CONTEXT CHECKPOINT",
+    "Another language model started to solve",
+    "Describe your most recent action",
+    "[SUGGESTION MODE",
+    "The user stepped away",
+    "<recap>",
+    "Generate a session title",
+    "Please write a brief title",
+    "<session>",
+    "<transcript>",
+    "The following is the Codex agent history",
+    "The coordinator sent a message",
+    "Another Claude session sent a message",
+    "[Your previous response had no visible output",
+    "[MESSAGE FROM NON-USER SOURCE",
+    "Read-only investigation of",
+];
+
 impl Prompt {
     /// The new turn a Messages API request body starts, if it starts one; see
     /// [`Prompt::from_api`].
     pub fn from_request(body: &[u8]) -> Option<Self> {
-        Self::from_api(Api::Messages, body)
+        Self::from_api(Api::Messages, body, None)
     }
 
     /// The new turn a request body in `api` starts, if it starts one: its last message is the
     /// developer's, with text of their own. A request that carries tools' results continues a
     /// turn; one without tools is the agent's own (a title, a summary), not the agent's loop.
-    pub fn from_api(api: Api, body: &[u8]) -> Option<Self> {
+    /// `conversation` is the agent's own id for it, from the request's headers, else from its
+    /// body: the same opening message in two conversations (after Claude Code's `/clear`) is
+    /// two turns, not a resend.
+    pub fn from_api(api: Api, body: &[u8], conversation: Option<&str>) -> Option<Self> {
         let body: Value = serde_json::from_slice(body).ok()?;
+        let native = conversation
+            .map(str::to_owned)
+            .or_else(|| native_conversation(&body));
         // Code Assist wraps Gemini's request in `request`.
         let body = match api {
             Api::GenerateContent if body["contents"].is_null() => &body["request"],
@@ -156,39 +222,79 @@ impl Prompt {
             Api::Responses => response_items(body)?,
             Api::GenerateContent => gemini_contents(body)?,
         };
-        Self::from_messages(&messages)
+        let server_side = body["conversation"]
+            .as_str()
+            .or_else(|| body["conversation"]["id"].as_str());
+        Self::from_messages(
+            &messages,
+            [native.as_deref(), server_side],
+            body["previous_response_id"].as_str(),
+        )
     }
 
-    fn from_messages(messages: &[Message]) -> Option<Self> {
+    fn from_messages(
+        messages: &[Message],
+        conversation: [Option<&str>; 2],
+        parent: Option<&str>,
+    ) -> Option<Self> {
         let (last, before) = messages.split_last()?;
-        if last.role != Role::User {
+        if !last.is_typed() {
             return None;
         }
-        let blocks = last.typed();
-        if blocks.is_empty() {
-            return None;
+        // Responses clients can reference server-side history instead of resending it, and
+        // agents name their conversations: neither is in the messages.
+        let mut history = DefaultHasher::new();
+        conversation.hash(&mut history);
+        parent.hash(&mut history);
+        // Hash messages individually so the prefix at each turn is exactly the history
+        // that turn had when it was first observed, independent of later messages.
+        let mut previous = None;
+        let mut previous_history = None;
+        let mut reply = None;
+        // After a side call, until the developer writes again.
+        let mut aside = false;
+        for message in before {
+            if message.by_developer() {
+                previous = Some(message);
+                previous_history = Some(history.finish());
+                reply = None;
+                aside = false;
+            } else if message.is_aside() {
+                aside = true;
+            } else if previous.is_some()
+                && !aside
+                && message.role == Role::Assistant
+                && !message.texts.is_empty()
+            {
+                reply = Some(message);
+            }
+            message.hash(&mut history);
         }
-        let previous = before.iter().rev().find(|m| !m.typed().is_empty());
-        let reply = previous.and_then(|_| {
-            before
-                .iter()
-                .rev()
-                .take_while(|m| m.typed().is_empty())
-                .filter(|m| m.role == Role::Assistant)
-                .map(|m| m.texts.join("\n"))
-                .find(|t| !t.trim().is_empty())
-        });
         Some(Self {
-            text: blocks.join("\n"),
-            previous: previous.map(|m| m.typed().join("\n")),
-            reply,
-            blocks,
+            history: history.finish(),
+            previous_history,
+            text: last.texts.join("\n"),
+            by_developer: last.by_developer(),
+            previous: previous.map(|m| m.texts.join("\n")),
+            reply: reply.map(|m| m.texts.join("\n")),
         })
     }
 
-    fn known_as(&self, text: &str) -> bool {
-        self.text == text || self.blocks.iter().any(|b| b == text)
+    pub(crate) fn follows(&self, candidate: &Self) -> bool {
+        self.previous_history == Some(candidate.history)
+            && self.previous.as_ref() == Some(&candidate.text)
     }
+}
+
+/// The agent's own id for the conversation, when the body carries it: Claude Code's session in
+/// `metadata.user_id` (a JSON string, of which nothing else is kept), Code Assist's
+/// `request.sessionId`.
+fn native_conversation(body: &Value) -> Option<String> {
+    if let Some(id) = body["request"]["sessionId"].as_str() {
+        return Some(id.to_owned());
+    }
+    let user: Value = serde_json::from_str(body["metadata"]["user_id"].as_str()?).ok()?;
+    user["session_id"].as_str().map(str::to_owned)
 }
 
 /// Whether a request offers the model tools: in `tools`, or, in a Responses request, in an
@@ -230,7 +336,7 @@ fn chat_messages(body: &Value) -> Option<Vec<Message>> {
             .as_array()?
             .iter()
             .filter_map(|m| match m["role"].as_str()? {
-                "user" => Some(Message::new(Role::User, texts(&m["content"]))),
+                "user" => Some(Message::user(&m["content"])),
                 "assistant" => Some(Message::new(Role::Assistant, texts(&m["content"]))),
                 "tool" | "function" => Some(Message::new(Role::User, Vec::new())),
                 _ => None,
@@ -307,36 +413,38 @@ fn gemini_contents(body: &Value) -> Option<Vec<Message>> {
 #[derive(Clone)]
 pub struct RequestId(Arc<watch::Sender<Option<String>>>);
 
-impl RequestId {
-    fn new() -> Self {
+impl Default for RequestId {
+    fn default() -> Self {
         Self(Arc::new(watch::channel(None).0))
     }
+}
 
+impl RequestId {
     /// Keeps `id`, unless the turn has one already (a resent request keeps the first's).
     pub fn set(&self, id: &str) {
         self.0.send_if_modified(|kept| {
-            if kept.is_some() {
-                return false;
+            let new = kept.is_none();
+            if new {
+                *kept = Some(id.to_string());
             }
-            *kept = Some(id.to_string());
-            true
+            new
         });
     }
 
-    /// The id, waiting at most `within` for the gateway to answer.
-    pub async fn wait(&self, within: Duration) -> Option<String> {
+    /// The id, if the gateway answered already.
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.borrow().clone()
+    }
+
+    /// Waits at most `within` for the gateway to answer.
+    pub(crate) async fn wait(&self, within: Duration) {
         let mut id = self.0.subscribe();
-        tokio::time::timeout(within, id.wait_for(Option::is_some))
-            .await
-            .ok()?
-            .ok()?;
-        let kept = id.borrow().clone();
-        kept
+        let _ = tokio::time::timeout(within, id.wait_for(Option::is_some)).await;
     }
 }
 
 /// A turn the proxy saw start.
-pub struct Begun {
+pub(crate) struct Begun {
     pub label: Pending,
     /// Takes the label, when the turn is new; None for a resent request.
     pub sender: Option<watch::Sender<Option<Labelled>>>,
@@ -344,28 +452,28 @@ pub struct Begun {
 }
 
 struct Entry {
-    prompt: Prompt,
+    prompt: Arc<Prompt>,
     label: Pending,
-    begun: Instant,
-    /// The mod's id for the turn, once it claimed it.
-    claimed: Option<String>,
+    subagent: bool,
     request: RequestId,
 }
 
 /// The session's recent turns and their labels: cheap to clone, every clone the same.
 #[derive(Clone, Default)]
-pub struct Turns {
+pub(crate) struct Turns {
     entries: Arc<Mutex<VecDeque<Entry>>>,
-    added: Arc<Notify>,
 }
 
 impl Turns {
     /// The turn `prompt` starts: its label, the sender that takes it when the turn is new, and
-    /// where its request id goes. A turn already recorded (Claude Code sent the request again)
-    /// has no sender.
-    pub fn begin(&self, prompt: Prompt) -> Begun {
+    /// where its request id goes. A resent request has no sender.
+    pub(crate) fn begin(&self, prompt: Arc<Prompt>, subagent: bool) -> Begun {
         let mut entries = self.entries.lock().unwrap();
-        if let Some(entry) = entries.iter().find(|e| e.prompt == prompt) {
+        if let Some(entry) = entries
+            .iter()
+            .rev()
+            .find(|e| e.subagent == subagent && e.prompt == prompt)
+        {
             return Begun {
                 label: entry.label.clone(),
                 sender: None,
@@ -373,98 +481,21 @@ impl Turns {
             };
         }
         let (sender, label) = watch::channel(None);
-        let request = RequestId::new();
+        let request = RequestId::default();
+        if entries.len() == RESENT {
+            entries.pop_front();
+        }
         entries.push_back(Entry {
             prompt,
             label: label.clone(),
-            begun: Instant::now(),
-            claimed: None,
+            subagent,
             request: request.clone(),
         });
-        while entries.len() > KEPT {
-            entries.pop_front();
-        }
-        drop(entries);
-        self.added.notify_waiters();
         Begun {
             label,
             sender: Some(sender),
             request,
         }
-    }
-
-    /// The mod's turn `turn_id`, whose message is `text`: the one it claimed before, else the
-    /// oldest unclaimed turn with that text that started at most [`CLAIM_GRACE`] ago, else the
-    /// next one to start, waiting at most `within`. Its label and request id.
-    pub async fn claim(
-        &self,
-        turn_id: &str,
-        text: &str,
-        within: Duration,
-    ) -> Option<(Pending, RequestId)> {
-        let text = text.trim();
-        let asked = Instant::now();
-        let deadline = tokio::time::Instant::now() + within;
-        loop {
-            let added = self.added.notified();
-            tokio::pin!(added);
-            added.as_mut().enable();
-            {
-                let mut entries = self.entries.lock().unwrap();
-                if let Some(e) = entries
-                    .iter()
-                    .find(|e| e.claimed.as_deref() == Some(turn_id))
-                {
-                    return Some((e.label.clone(), e.request.clone()));
-                }
-                if let Some(e) = entries.iter_mut().find(|e| {
-                    e.claimed.is_none() && e.prompt.known_as(text) && e.begun + CLAIM_GRACE >= asked
-                }) {
-                    e.claimed = Some(turn_id.to_string());
-                    return Some((e.label.clone(), e.request.clone()));
-                }
-            }
-            tokio::time::timeout_at(deadline, added).await.ok()?;
-        }
-    }
-
-    /// The request id of the turn the mod claimed as `turn_id`, waiting at most `within` for
-    /// the gateway to answer; None when it claimed no such turn.
-    pub async fn request_id(&self, turn_id: &str, within: Duration) -> Option<String> {
-        let request = self
-            .entries
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|e| e.claimed.as_deref() == Some(turn_id))
-            .map(|e| e.request.clone())?;
-        request.wait(within).await
-    }
-
-    /// The label of the newest turn whose message is `text`: once its request has gone through
-    /// and Reflex has answered, waiting at most `within` for each. For a mod that does not claim
-    /// its turns ([`Turns::claim`]).
-    pub async fn label(&self, text: &str, within: Duration) -> Option<Labelled> {
-        let text = text.trim();
-        let deadline = tokio::time::Instant::now() + within;
-        let label = loop {
-            let added = self.added.notified();
-            tokio::pin!(added);
-            added.as_mut().enable();
-            let found = self
-                .entries
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|e| e.prompt.known_as(text))
-                .map(|e| e.label.clone());
-            if let Some(label) = found {
-                break label;
-            }
-            tokio::time::timeout_at(deadline, added).await.ok()?;
-        };
-        wait(label, within).await
     }
 }
 
@@ -488,6 +519,60 @@ mod tests {
         json!({"model": "m", "tools": [{"name": "Bash"}], "messages": messages})
             .to_string()
             .into_bytes()
+    }
+
+    #[test]
+    fn text_the_agent_adds_mid_turn_is_labelled_but_not_the_developers() {
+        let skill = json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "Launching skill: release"},
+            {"type": "text", "text": "Base directory for this skill: /x\n\nSteps"}
+        ]});
+        let asked = json!({"role": "user", "content": "release the crate"});
+        let call = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]});
+        let mid_turn = Prompt::from_request(&request(json!([asked, call, skill]))).unwrap();
+        assert!(!mid_turn.by_developer);
+        assert_eq!(mid_turn.previous.as_deref(), Some("release the crate"));
+
+        let done = json!({"role": "assistant", "content": "Released 1.2."});
+        let next = Prompt::from_request(&request(json!([
+            asked,
+            call,
+            skill,
+            done,
+            {"role": "user", "content": "thanks"}
+        ])))
+        .unwrap();
+        assert!(next.by_developer);
+        // The reply belongs to the developer's turn, which the next one follows.
+        let first = Prompt::from_request(&request(json!([asked]))).unwrap();
+        assert!(next.follows(&first));
+        assert_eq!(next.reply.as_deref(), Some("Released 1.2."));
+
+        let side_call = Prompt::from_request(&request(json!([
+            {"role": "user", "content": "[SUGGESTION MODE: suggest the next prompt]"}
+        ])))
+        .unwrap();
+        assert!(!side_call.by_developer);
+
+        // What the agent answers a side call is not its reply to the developer.
+        let after_title = Prompt::from_request(&request(json!([
+            asked,
+            done,
+            {"role": "user", "content": "Generate a session title for this conversation"},
+            {"role": "assistant", "content": "Crate release"},
+            {"role": "user", "content": "thanks"}
+        ])))
+        .unwrap();
+        assert_eq!(after_title.reply.as_deref(), Some("Released 1.2."));
+
+        // Only a message that is just `quota` is Claude Code's probe.
+        let quota = |content: Value| {
+            Prompt::from_request(&request(json!([{"role": "user", "content": content}])))
+        };
+        assert!(!quota(json!("quota")).unwrap().by_developer);
+        let asked_more =
+            json!([{"type": "text", "text": "quota"}, {"type": "text", "text": "raise it"}]);
+        assert!(quota(asked_more).unwrap().by_developer);
     }
 
     #[test]
@@ -582,7 +667,8 @@ mod tests {
             {"role": "assistant", "content": "I added /login."},
             {"role": "user", "content": [{"type": "text", "text": "make the button bigger"}]}
         ]});
-        let prompt = Prompt::from_api(Api::ChatCompletions, body.to_string().as_bytes()).unwrap();
+        let prompt =
+            Prompt::from_api(Api::ChatCompletions, body.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "make the button bigger");
         assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
         assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
@@ -592,9 +678,12 @@ mod tests {
             {"role": "assistant", "tool_calls": [{"id": "a"}]},
             {"role": "tool", "tool_call_id": "a", "content": "done"}
         ]});
-        assert!(
-            Prompt::from_api(Api::ChatCompletions, tool_result.to_string().as_bytes()).is_none()
-        );
+        assert!(Prompt::from_api(
+            Api::ChatCompletions,
+            tool_result.to_string().as_bytes(),
+            None
+        )
+        .is_none());
     }
 
     #[test]
@@ -611,7 +700,7 @@ mod tests {
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I added /login."}]},
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "make the button bigger"}]}
         ]});
-        let prompt = Prompt::from_api(Api::Responses, body.to_string().as_bytes()).unwrap();
+        let prompt = Prompt::from_api(Api::Responses, body.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "make the button bigger");
         assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
         assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
@@ -624,15 +713,15 @@ mod tests {
             ]},
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "say hi"}]}
         ]});
-        let prompt = Prompt::from_api(Api::Responses, codex.to_string().as_bytes()).unwrap();
+        let prompt = Prompt::from_api(Api::Responses, codex.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "say hi");
         let no_tools = json!({"input": [
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "title this"}]}
         ]});
-        assert!(Prompt::from_api(Api::Responses, no_tools.to_string().as_bytes()).is_none());
+        assert!(Prompt::from_api(Api::Responses, no_tools.to_string().as_bytes(), None).is_none());
 
         let bare = json!({"tools": [{"type": "function"}], "input": "fix it"});
-        let prompt = Prompt::from_api(Api::Responses, bare.to_string().as_bytes()).unwrap();
+        let prompt = Prompt::from_api(Api::Responses, bare.to_string().as_bytes(), None).unwrap();
         assert_eq!(prompt.text, "fix it");
 
         let output = json!({"tools": [{"type": "function"}], "input": [
@@ -640,7 +729,7 @@ mod tests {
             {"type": "function_call", "call_id": "a"},
             {"type": "function_call_output", "call_id": "a", "output": "ok"}
         ]});
-        assert!(Prompt::from_api(Api::Responses, output.to_string().as_bytes()).is_none());
+        assert!(Prompt::from_api(Api::Responses, output.to_string().as_bytes(), None).is_none());
     }
 
     #[test]
@@ -657,131 +746,98 @@ mod tests {
         let wrapped = json!({"model": "m", "request": direct});
         for body in [direct.clone(), wrapped] {
             let prompt =
-                Prompt::from_api(Api::GenerateContent, body.to_string().as_bytes()).unwrap();
+                Prompt::from_api(Api::GenerateContent, body.to_string().as_bytes(), None).unwrap();
             assert_eq!(prompt.text, "make the button bigger");
             assert_eq!(prompt.previous.as_deref(), Some("add a login page"));
             assert_eq!(prompt.reply.as_deref(), Some("I added /login."));
         }
     }
 
-    fn prompt(text: &str) -> Prompt {
-        Prompt {
-            text: text.into(),
-            blocks: vec![text.into()],
-            previous: None,
-            reply: None,
+    fn prompt(text: &str, previous: Option<&str>) -> Arc<Prompt> {
+        let mut messages = Vec::new();
+        if let Some(previous) = previous {
+            messages.push(json!({"role": "user", "content": previous}));
         }
+        messages.push(json!({"role": "user", "content": text}));
+        Arc::new(Prompt::from_request(&request(Value::Array(messages))).unwrap())
     }
 
-    fn label() -> Labelled {
-        Ok(Label {
-            run: "r".into(),
-            answers: Default::default(),
-            ms: 1.0,
-            tokens: 1,
-        })
-    }
-
-    #[tokio::test]
-    async fn the_mod_reads_a_label_asked_before_the_request_went_through() {
+    #[test]
+    fn a_resent_request_shares_the_label_and_keeps_the_first_request_id() {
         let turns = Turns::default();
-        let reading = tokio::spawn({
-            let turns = turns.clone();
-            async move { turns.label(" go ", Duration::from_secs(5)).await }
-        });
-        tokio::task::yield_now().await;
-        let sender = turns.begin(prompt("go")).sender;
-        let resent = turns.begin(prompt("go"));
-        assert!(
-            resent.sender.is_none(),
-            "a resent request is not labelled again"
-        );
-        sender.unwrap().send(Some(label())).unwrap();
-        assert_eq!(reading.await.unwrap().unwrap().unwrap().run, "r");
-        assert!(wait(resent.label, Duration::from_millis(10))
-            .await
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn an_unknown_message_has_no_label() {
-        let turns = Turns::default();
-        let _turn = turns.begin(prompt("go"));
-        assert!(turns
-            .label("stop", Duration::from_millis(20))
-            .await
-            .is_none());
-    }
-
-    /// A turn whose message is `text`, after the one before it: the same text, another exchange.
-    fn again(text: &str, before: &str) -> Prompt {
-        Prompt {
-            previous: Some(before.into()),
-            ..prompt(text)
-        }
-    }
-
-    fn labelled(run: &str) -> Option<Labelled> {
-        Some(Ok(Label {
-            run: run.into(),
-            answers: Default::default(),
-            ms: 1.0,
-            tokens: 1,
-        }))
-    }
-
-    #[tokio::test]
-    async fn two_turns_with_the_same_message_are_each_their_own() {
-        let turns = Turns::default();
-        let within = Duration::from_millis(200);
-        // The first turn: its request before the mod asks.
-        let first = turns.begin(prompt("continue"));
-        first.sender.unwrap().send(labelled("first")).unwrap();
+        let first = turns.begin(prompt("go", None), false);
+        let resent = turns.begin(prompt("go", None), false);
+        assert!(resent.sender.is_none());
+        assert!(first.label.same_channel(&resent.label));
         first.request.set("req-1");
-        let (label, request) = turns.claim("turn-1", "continue", within).await.unwrap();
-        assert_eq!(wait(label, within).await.unwrap().unwrap().run, "first");
-        assert_eq!(request.wait(within).await.as_deref(), Some("req-1"));
-
-        // The second: the mod asks before its request goes through, and gets it, not the first.
-        let claiming = tokio::spawn({
-            let turns = turns.clone();
-            async move {
-                turns
-                    .claim("turn-2", "continue", Duration::from_secs(5))
-                    .await
-            }
-        });
-        tokio::task::yield_now().await;
-        let second = turns.begin(again("continue", "continue"));
-        second.sender.unwrap().send(labelled("second")).unwrap();
-        second.request.set("req-2");
-        let (label, _) = claiming.await.unwrap().unwrap();
-        assert_eq!(wait(label, within).await.unwrap().unwrap().run, "second");
-        assert_eq!(
-            turns.request_id("turn-2", within).await.as_deref(),
-            Some("req-2")
-        );
-        // Asked again, each turn keeps its own.
-        assert_eq!(
-            turns.request_id("turn-1", within).await.as_deref(),
-            Some("req-1")
-        );
-        let (label, _) = turns.claim("turn-1", "continue", within).await.unwrap();
-        assert_eq!(wait(label, within).await.unwrap().unwrap().run, "first");
+        resent.request.set("req-2");
+        assert_eq!(resent.request.get().as_deref(), Some("req-1"));
     }
 
-    #[tokio::test]
-    async fn a_resent_request_keeps_the_first_request_id() {
+    #[test]
+    fn the_same_message_after_another_exchange_starts_a_new_turn() {
         let turns = Turns::default();
-        let first = turns.begin(prompt("go"));
-        first.request.set("req-1");
-        turns.begin(prompt("go")).request.set("req-2");
-        let within = Duration::from_millis(100);
-        turns.claim("t", "go", within).await.unwrap();
-        assert_eq!(
-            turns.request_id("t", within).await.as_deref(),
-            Some("req-1")
-        );
-        assert!(turns.request_id("other", within).await.is_none());
+        let first = turns.begin(prompt("continue", None), false);
+        let second = turns.begin(prompt("continue", Some("continue")), false);
+        assert!(second.sender.is_some());
+        assert!(!first.label.same_channel(&second.label));
+    }
+
+    #[test]
+    fn responses_with_different_parents_are_not_retries() {
+        let turns = Turns::default();
+        let send = |parent: &str| {
+            let body = json!({
+                "tools": [{"type": "function"}],
+                "previous_response_id": parent,
+                "input": "continue",
+            });
+            let prompt =
+                Prompt::from_api(Api::Responses, body.to_string().as_bytes(), None).unwrap();
+            turns.begin(Arc::new(prompt), false)
+        };
+        let first = send("resp_1");
+        let second = send("resp_2");
+        assert!(!first.label.same_channel(&second.label));
+        assert!(second.label.same_channel(&send("resp_2").label));
+    }
+
+    #[test]
+    fn the_same_opening_message_in_another_conversation_is_a_new_turn() {
+        let turns = Turns::default();
+        let messages = json!([{"role": "user", "content": "fix the build"}]);
+        // Claude Code names its session in a header, or in the body's metadata; `/clear` starts
+        // a new one.
+        let in_header = |session: &str| {
+            let prompt = Prompt::from_api(Api::Messages, &request(messages.clone()), Some(session));
+            turns.begin(Arc::new(prompt.unwrap()), false)
+        };
+        let first = in_header("s1");
+        assert!(in_header("s1").sender.is_none());
+        assert!(in_header("s2").sender.is_some());
+        let in_body = |session: &str| {
+            let user_id = json!({"device_id": "d", "session_id": session}).to_string();
+            let body = json!({
+                "tools": [{"name": "Bash"}],
+                "metadata": {"user_id": user_id},
+                "messages": messages,
+            });
+            let prompt = Prompt::from_api(Api::Messages, body.to_string().as_bytes(), None);
+            turns.begin(Arc::new(prompt.unwrap()), false)
+        };
+        assert!(first.label.same_channel(&in_body("s1").label));
+        assert!(in_body("s3").sender.is_some());
+    }
+
+    #[test]
+    fn a_subagent_cannot_suppress_an_identical_developer_turn() {
+        let turns = Turns::default();
+        let subagent = turns.begin(prompt("go", None), true);
+        subagent.request.set("subagent");
+        let developer = turns.begin(prompt("go", None), false);
+        assert!(developer.sender.is_some());
+        assert!(developer.request.get().is_none());
+        let resent = turns.begin(prompt("go", None), true);
+        assert!(resent.label.same_channel(&subagent.label));
     }
 }

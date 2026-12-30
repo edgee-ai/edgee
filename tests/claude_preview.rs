@@ -11,19 +11,17 @@ async fn preview(org_reflex: bool, annotate: bool) {
     let home = tempfile::tempdir().unwrap();
     let config = home.path().join(".edgee");
     fs::create_dir(&config).unwrap();
-    let credentials = format!(
-        r#"version = 4
+    let credentials = r#"version = 4
 [profiles.preview]
 user_token = "token"
 org_id = "org"
 org_slug = "org"
-enable_mcp = {annotate}
+enable_mcp = false
 [profiles.preview.claude]
 api_key = "key"
 connection = "api"
-"#
-    );
-    fs::write(config.join("credentials.toml"), &credentials).unwrap();
+"#;
+    fs::write(config.join("credentials.toml"), credentials).unwrap();
     let claude = home.path().join("claude");
     fs::write(
         &claude,
@@ -83,7 +81,7 @@ connection = "api"
         "{stdout}"
     );
     assert!(!stdout.contains("EDGEE_REFLEX_SOCKET"), "{stdout}");
-    assert_eq!(stdout.contains("EDGEE_ANNOTATE=1"), annotate);
+    assert!(!stdout.contains("EDGEE_ANNOTATE=1"), "{stdout}");
     assert!(!stdout.contains("x-edgee-annotate: 1"), "{stdout}");
     assert_eq!(
         fs::read_to_string(config.join("credentials.toml")).unwrap(),

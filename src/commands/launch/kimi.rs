@@ -293,8 +293,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
     // `KIMI_MODEL_NAME` is both the model id and the enable switch: unset, none
     // of the others are read; set with a required one missing, kimi fails fast
     // at startup rather than silently talking to Moonshot.
-    // Through the local Reflex proxy when the organization runs Reflex for this launch.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, "kimi", &gateway_url).await;
+    // Through the local proxy when the developer annotates or the organization runs Reflex.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "kimi", &gateway_url, "Kimi Code", &session_id).await;
     let mut cmd = std::process::Command::new(util::resolve_binary("kimi"));
     cmd.env("KIMI_MODEL_NAME", resolve_model())
         .env("KIMI_MODEL_API_KEY", api_key)

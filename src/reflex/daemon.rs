@@ -1,7 +1,7 @@
-//! `edgee reflex daemon`: Reflex's model, loaded once for every Claude Code session on this
-//! machine ([`reflex_proxy::daemon`]).
+//! `edgee reflex daemon`: Reflex's model, loaded once for every session on this machine, and the
+//! annotation page for all of them ([`reflex_proxy::daemon`], [`reflex_proxy::board`]).
 //!
-//! `edgee launch claude` starts it when none answers ([`ensure`]), in the background and on its
+//! `edgee launch` starts it when none answers ([`ensure`]), in the background and on its
 //! own (its own process group, its output in `daemon.log`). A lock file keeps it to one per user.
 //!
 //! Each session holds a lease on it ([`keep_alive`]). A launch that wants another edgee, model
@@ -10,7 +10,8 @@
 //! to what it wants once it is the last session. It stops once no session holds a lease for
 //! [`IDLE`], or with `edgee reflex stop`.
 //!
-//! Its socket, lock and log live in `<data dir>/reflex/`, a folder only this user can open.
+//! Its socket, lock and log live in `<data dir>/reflex/`, a folder only this user can open. The
+//! annotation page prefers 127.0.0.1:[`PAGE_PORT`]. Each daemon issues a new private link.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
@@ -20,6 +21,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use reflex_proxy::board::Board;
 use reflex_proxy::daemon::{self, About, Status, PROTOCOL};
 use reflex_proxy::model::Model;
 
@@ -40,6 +42,12 @@ const START_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a new daemon waits for the one it replaces to let go of the lock.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Where the annotation page listens, when nothing else does.
+pub const PAGE_PORT: u16 = 47_219;
+
+/// How long a new daemon waits for the one it replaces to let go of the page's port.
+const PORT_WAIT: Duration = Duration::from_secs(1);
 
 /// `<data dir>/reflex`, created private.
 pub fn dir() -> Result<PathBuf> {
@@ -117,12 +125,39 @@ pub async fn run() -> Result<()> {
             Err(e) => eprintln!("Reflex daemon: the model did not load: {e:#}"),
         },
     );
-    daemon::serve(model, about, listener, IDLE).await;
+    let board = board().await;
+    daemon::serve(model, about, listener, IDLE, board).await;
     let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_file(dir.join("annotate.html"));
     eprintln!("Reflex daemon: stopped");
     drop(lock);
     // A label still running on a blocking thread would keep the runtime from shutting down.
     std::process::exit(0);
+}
+
+/// The annotation page and where it listens: [`PAGE_PORT`], else any port. None when it cannot
+/// listen: sessions are labelled all the same.
+async fn board() -> Option<(Board, tokio::net::TcpListener)> {
+    let until = Instant::now() + PORT_WAIT;
+    let listener = loop {
+        match tokio::net::TcpListener::bind(("127.0.0.1", PAGE_PORT)).await {
+            Ok(listener) => break Ok(listener),
+            Err(_) if Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(_) => break tokio::net::TcpListener::bind(("127.0.0.1", 0)).await,
+        }
+    };
+    let listener = match listener {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("Reflex daemon: no annotation page: {e}");
+            return None;
+        }
+    };
+    let origin = format!("http://{}", listener.local_addr().ok()?);
+    eprintln!("Reflex daemon: annotation page on {origin}");
+    Some((Board::new(&origin), listener))
 }
 
 /// Takes the lock, waiting a little for a daemon that is stopping.
@@ -168,17 +203,23 @@ fn difference(status: &Status, run: &str, setting: &str) -> Option<String> {
 }
 
 /// Joins the daemon that serves `bundle` as session `lease`, holding `mine` of its leases already
-/// (0 on launch, 1 when renewing): the running one when it serves what this launch wants, or
-/// when other sessions hold it (shared, never cut from under them); else a new one, started in
-/// the background. Its model may still be loading.
-pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
+/// (0 on launch, 1 when renewing), its turns on the annotation page once it gives its socket,
+/// `page`: the running one when it serves what this launch wants, or when other sessions hold
+/// it (shared, never cut from under them); else a new one, started in the background. Its model
+/// may still be loading.
+pub async fn ensure(
+    bundle: &Path,
+    lease: &str,
+    mine: usize,
+    page: Option<&Path>,
+) -> Result<Joined> {
     let socket = socket()?;
     let run = run_of(bundle);
     let setting = SessionDevice::from_env()?.name();
     if let Ok(status) = daemon::status(&socket).await {
         match decide(&status, &run, setting, mine) {
-            Decision::Join => return join(&socket, lease, None).await,
-            Decision::Share(shared) => return join(&socket, lease, Some(shared)).await,
+            Decision::Join => return join(&socket, lease, page, None).await,
+            Decision::Share(shared) => return join(&socket, lease, page, Some(shared)).await,
             Decision::Replace => replace(&socket).await,
         }
     }
@@ -193,7 +234,7 @@ pub async fn ensure(bundle: &Path, lease: &str, mine: usize) -> Result<Joined> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    join(&socket, lease, None).await
+    join(&socket, lease, page, None).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -231,9 +272,14 @@ fn decide(status: &Status, run: &str, setting: &str, mine: usize) -> Decision {
 }
 
 /// Takes the session's lease on the running daemon.
-async fn join(socket: &Path, lease: &str, shared: Option<String>) -> Result<Joined> {
+async fn join(
+    socket: &Path,
+    lease: &str,
+    page: Option<&Path>,
+    shared: Option<String>,
+) -> Result<Joined> {
     Ok(Joined {
-        status: daemon::renew(socket, lease).await?,
+        status: daemon::renew(socket, lease, page).await?,
         shared,
     })
 }
@@ -247,25 +293,32 @@ async fn replace(socket: &Path) {
     }
 }
 
-/// Holds the session's lease while it runs: renews it every [`daemon::HEARTBEAT`]; starts a
-/// new daemon when none answers (it crashed, or was stopped); and switches a daemon set up
-/// otherwise than this launch wants once this session is the last one holding it.
-pub async fn keep_alive(bundle: PathBuf, lease: String) {
+/// Register the session's page socket immediately and on each renewal, including after a
+/// daemon restart. A session without a page already took its lease in `ensure`.
+pub async fn keep_alive(bundle: PathBuf, lease: String, page: Option<PathBuf>) {
     let Ok(socket) = socket() else { return };
     let run = run_of(&bundle);
+    let page = page.as_deref();
+    if page.is_some() {
+        let _ = daemon::renew(&socket, &lease, page).await;
+    }
     loop {
         tokio::time::sleep(daemon::HEARTBEAT).await;
         let Ok(setting) = SessionDevice::from_env().map(SessionDevice::name) else {
             return;
         };
-        match daemon::renew(&socket, &lease).await {
+        match daemon::renew(&socket, &lease, page).await {
+            // A model that failed to load fails again: replacing its daemon on every heartbeat
+            // would only lose the annotation page's browser token. The next launch retries it;
+            // another setup, once no one else holds the daemon, replaces it as usual.
+            Ok(status) if status.is_failed() && difference(&status, &run, setting).is_none() => {}
             Ok(status) => {
                 if decide(&status, &run, setting, 1) == Decision::Replace {
-                    let _ = ensure(&bundle, &lease, 1).await;
+                    let _ = ensure(&bundle, &lease, 1, page).await;
                 }
             }
             Err(_) => {
-                let _ = ensure(&bundle, &lease, 0).await;
+                let _ = ensure(&bundle, &lease, 0, page).await;
             }
         }
     }
@@ -316,6 +369,7 @@ mod tests {
             state: state.into(),
             error: None,
             questions: vec![],
+            annotation_page: false,
         }
     }
 
@@ -325,6 +379,22 @@ mod tests {
         assert_eq!(decide(&running, "reflex-1", "auto", 0), Decision::Join);
         let loading = status("reflex-1", "auto", 0, "loading");
         assert_eq!(decide(&loading, "reflex-1", "auto", 0), Decision::Join);
+    }
+
+    #[test]
+    fn a_v1_daemon_without_a_page_survives_launch_and_renewal() {
+        let running: Status = serde_json::from_value(serde_json::json!({
+            "protocol": 1, "edgee": "older", "pid": 42, "run": "reflex-1",
+            "device": "CPU", "setting": "auto", "sessions": 2, "state": "ready"
+        }))
+        .unwrap();
+        assert!(!running.annotation_page);
+        for mine in [0, 1] {
+            assert!(matches!(
+                decide(&running, "reflex-1", "auto", mine),
+                Decision::Share(_)
+            ));
+        }
     }
 
     #[test]

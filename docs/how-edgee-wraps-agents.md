@@ -10,7 +10,8 @@ In the preview, Reflex Code classifies tasks locally. The agent’s requests sti
 through the configured transport.
 
 When an organization runs Reflex Code for a launch (an admin setting in the console: the whole
-organization, or selected squads, members and coding-agent keys, the launch naming its key), the
+organization, or selected squads, members and coding-agent keys, the launch naming its key), or
+the developer annotates their turns (`EDGEE_ANNOTATE=1`, or `annotate = true` in the profile), the
 launch also starts a local proxy on `127.0.0.1` between the agent and the Gateway, for as long as
 the agent runs. The agent's model base URL points at it, and it passes every request on unchanged,
 adding Reflex Code's label to the first request of each turn the developer starts. It reads the
@@ -18,6 +19,48 @@ Messages API, Chat Completions, Responses and Gemini requests. CLI agents and re
 `edgee launch omp`, `edgee launch cursor` and `edgee launch codex-desktop` do not, because they
 write a lasting config file rather than a per-launch one. When the proxy cannot start, the agent
 talks to the Gateway directly.
+
+While the developer annotates with Reflex Code installed, Reflex Code's local daemon serves one
+page in the browser, on `127.0.0.1`, for the user's annotated sessions. It lists their
+turns and asks how hard each was, its kind of work and the reaction to the turn before. Each
+session's proxy keeps its own turns and saves the answers given to them; the page reads them on the
+proxy's private socket. For all agents, including Claude Code, the proxy identifies turns
+from model requests and shows the previous reply when a later request includes it. It
+cannot tell whether a turn was interrupted. Only sessions with a page send
+`x-edgee-annotate: 1` to the Gateway.
+
+To recognize retries, the proxy compares the prompt and a local fingerprint of the
+conversation history, including `conversation` and `previous_response_id` when supplied. Repeating
+`continue` after another exchange starts a new turn. Resending the same request
+reuses the original turn and its gateway request ID.
+The proxy attaches a reply to an earlier turn only when exactly one retained turn
+matches both the previous prompt and the history leading up to it. Otherwise the
+earlier turn's reply stays blank.
+
+Annotation requires Reflex Code and a signed-in organization, not the Claude Code
+mod or MCP injection. The browser is the only place to answer. The launch proxy
+sends labels and turn metadata, never conversation text, to
+`POST /v1/organizations/:orgId/launch-sessions/:sessionId/turn-annotations`
+using the CLI's user token. Answers appear as saved only after a `204` response.
+To change annotation mode, relaunch with `EDGEE_ANNOTATE=1` or `0`.
+
+Launching an agent does not open a browser. Run `edgee reflex annotate` in another terminal.
+The CLI gets one-time links over the daemon's Unix socket. It opens one through a user-only
+redirect file, so no code appears in process arguments, and prints another for a browser that
+cannot read that file. The page spends the code for the daemon's token, removes it from the
+address bar, and sends the token with reads and saves. The daemon issues a new token on
+restart. Processes running as the same user can still obtain it.
+
+The browser page is optional in Reflex protocol 1. If other sessions are using an older
+daemon without the page, new launches share it rather than interrupt those sessions.
+To enable the page, wait for those sessions to finish, run `edgee reflex stop`, then
+relaunch the annotated agent with the updated CLI.
+
+Requests that Codex, OpenCode or Claude mark as a subagent's are left out; other agents do not mark
+theirs, so a subagent's first message can appear as a turn. Only labels are saved, never text.
+
+[The annotation page](annotation-page.md) diagrams the components, one turn, and the security
+model.
 
 This document answers six questions, mechanism by mechanism, with links to each vendor's own
 documentation. The [FAQ](#faq) answers them in this order:
