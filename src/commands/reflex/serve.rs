@@ -1,6 +1,8 @@
 //! HTTP inference for API clients. A bounded queue feeds one warm model per process.
 
 use std::convert::Infallible;
+use std::future::Future;
+use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,6 +55,14 @@ struct Input {
 }
 
 impl Input {
+    fn parse(body: &[u8]) -> Option<Self> {
+        // Serde also accepts structs encoded as positional arrays.
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
+        serde_json::from_slice(body).ok()
+    }
+
     fn valid_questions(&self, available: &[String]) -> bool {
         self.questions.as_ref().is_none_or(|names| {
             !names.is_empty()
@@ -94,6 +104,14 @@ fn unavailable() -> Reply {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "Restart the Reflex server.",
+    )
+}
+
+fn classification_error(err: anyhow::Error, check: &str) -> Reply {
+    eprintln!("  Classification failed ({err:#}). Run `{check}` to diagnose the model.");
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Classification failed. Check the Reflex server logs.",
     )
 }
 
@@ -190,7 +208,7 @@ struct Api {
 }
 
 impl Api {
-    fn start(address: SocketAddr, model: Classifier) -> Self {
+    fn start(address: SocketAddr, model: Classifier, check: String) -> Self {
         let manifest = &model.bundle.manifest;
         let health = json!({
             "status": "ok",
@@ -203,12 +221,9 @@ impl Api {
         tokio::task::spawn_blocking(move || {
             while let Some(job) = pending.blocking_recv() {
                 if !job.reply.is_closed() {
-                    let result = model.classify(job.input).unwrap_or_else(|_| {
-                        error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Classification failed. Check the model with edgee reflex check.",
-                        )
-                    });
+                    let result = model
+                        .classify(job.input)
+                        .unwrap_or_else(|err| classification_error(err, &check));
                     let _ = job.reply.send(result);
                 }
             }
@@ -270,14 +285,11 @@ impl Api {
             }
             Ok(Ok(body)) => body.to_bytes(),
         };
-        let input: Input = match serde_json::from_slice(&body) {
-            Ok(input) => input,
-            Err(_) => {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "Send a JSON object with text and optional previous, reply and questions.",
-                )
-            }
+        let Some(input) = Input::parse(&body) else {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Send a JSON object with text and optional previous, reply and questions.",
+            );
         };
         if input.text.trim().is_empty() {
             return error(StatusCode::BAD_REQUEST, "Provide nonempty text.");
@@ -318,6 +330,26 @@ fn valid_host<B>(request: &Request<B>, address: SocketAddr) -> bool {
             && (host.eq_ignore_ascii_case("localhost") || local.strip_suffix(":80") == Some(host)))
 }
 
+async fn accept_with_retry<T, F>(mut accept: impl FnMut() -> F) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    loop {
+        match accept().await {
+            Ok(connection) => return Ok(connection),
+            Err(err) => match err.kind() {
+                ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset => continue,
+                ErrorKind::InvalidInput | ErrorKind::Unsupported | ErrorKind::NotConnected => return Err(err),
+                _ => {
+                    // Resource exhaustion (e.g. too many open files) can persist across retries.
+                    eprintln!("  Cannot accept a connection ({err}). Retrying in one second.");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            },
+        }
+    }
+}
+
 async fn serve(listener: TcpListener, api: Api) -> Result<()> {
     let api = Arc::new(api);
     let connections = Arc::new(Semaphore::new(64));
@@ -326,8 +358,8 @@ async fn serve(listener: TcpListener, api: Api) -> Result<()> {
     loop {
         tokio::select! {
             result = &mut stop => return Ok(result?),
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+            accepted = accept_with_retry(|| listener.accept()) => {
+                let (stream, _) = accepted.context("Cannot accept connections. Restart the Reflex server.")?;
                 let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
                 let api = api.clone();
                 tokio::spawn(async move {
@@ -397,15 +429,52 @@ pub(super) async fn run(options: Options) -> Result<()> {
         model.device
     );
     println!("  GET /health · POST /classify · Press Ctrl+C to stop.");
-    serve(listener, Api::start(address, model)).await
+    serve(listener, Api::start(address, model, check)).await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+
     use clap::Parser;
 
     use super::*;
     use crate::commands::reflex::{Action, Options as ReflexOptions};
+
+    #[tokio::test]
+    async fn accept_recovers_from_client_disconnects_and_resource_errors() {
+        let mut attempts = [
+            Err(ErrorKind::ConnectionAborted.into()),
+            Err(ErrorKind::Interrupted.into()),
+            Err(io::Error::other("too many open files")),
+            Ok(42),
+        ]
+        .into_iter();
+        let start = tokio::time::Instant::now();
+        let connection = accept_with_retry(|| ready(attempts.next().unwrap())).await.unwrap();
+        assert_eq!(connection, 42);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn accept_propagates_invalid_listener_errors() {
+        let err = accept_with_retry(|| ready(Err::<(), _>(ErrorKind::InvalidInput.into())))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn classification_errors_keep_model_diagnostics_local() {
+        let check = local_model::check_command(Path::new("/private/custom bundle"));
+        let response = classification_error(anyhow::anyhow!("internal failure"), &check);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "Classification failed. Check the Reflex server logs."})
+        );
+    }
 
     #[test]
     fn serve_defaults_to_loopback_and_accepts_explicit_overrides() {
@@ -483,6 +552,7 @@ mod tests {
                 403,
             ),
             (post().json(&json!({"text":" "})), 400),
+            (post().json(&json!(["Fix it", null, null, null])), 400),
             (post().json(&json!({"text":"test","typo":1})), 400),
             (post().json(&json!({"text":"x".repeat(21)})), 413),
             (
