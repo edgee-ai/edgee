@@ -64,9 +64,10 @@ flowchart LR
 - **Browser** ([`page.js`](../crates/reflex-proxy/assets/page.js)). Polls `/state` every 1.5 s;
   shows a choice as saved only once the API confirmed it.
 - **API** (`api` repo, `pkg/handler/aigateway/turn_annotations.go`, `AnnotateLaunchTurn`).
-  Checks the caller owns the launch from ClickHouse usage identities, then merges the answer
-  into the DynamoDB row `TurnAnnotation#<launch>#<turn start ms>` in the organization's
-  partition. Returns `204`, or `503` until gateway usage identifies the launch.
+  Checks the caller owns the launch: whoever registered it at launch (`cli-version`, before the
+  agent starts), else, for a launch registered without an owner, its ClickHouse usage. Then
+  merges the answer into the DynamoDB row `TurnAnnotation#<launch>#<turn start ms>` in the
+  organization's partition and returns `204`; `503` only while an ownerless launch has no usage.
 - **Gateway labels.** The gateway writes the Reflex label as `edgee_internal:turn:reflex_*` tags
   next to `edgee_internal:turn:start` on the turn's usage row. The ClickHouse view
   `ai_gateway_turn_labels_mv` copies only rows tagged `edgee_internal:turn:start`.
