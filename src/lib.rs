@@ -15,7 +15,7 @@ pub mod commands;
 pub mod config;
 pub mod crypto;
 pub mod git;
-#[cfg(unix)]
+#[cfg(all(feature = "reflex", unix))]
 pub mod local_proxy;
 #[cfg(all(feature = "reflex", unix))]
 pub mod reflex;

@@ -439,8 +439,8 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
             pubkey: values.pubkey,
             salt: values.salt,
         });
-    // Through the local Reflex proxy when the organization runs Reflex for this launch.
-    let reflex = super::org_reflex::OrgProxy::start(&creds, "pi", &gateway_url).await;
+    // Through the local proxy when the developer annotates or the organization runs Reflex.
+    let reflex = super::org_reflex::OrgProxy::start(&creds, "pi", &gateway_url, "Pi", &session_id).await;
     let context = LaunchContext {
         version: CONTRACT_VERSION,
         session_id: session_id.clone(),

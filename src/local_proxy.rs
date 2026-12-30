@@ -1,41 +1,16 @@
-//! The local proxy `edgee launch claude` runs while the developer annotates their turns, and
-//! every launch target runs when the organization runs Reflex for the launch
-//! ([`reflex_proxy::proxy`], [`crate::commands::launch::org_reflex`]): the agent sends its
-//! requests through it to the gateway, and the Claude Code mod reaches it on a Unix socket in a
-//! new folder only this user can open, removed with it when dropped ([`reflex_proxy::session`]).
-//!
-//! It owns `x-edgee-annotate`, so `/edgee annotate off` clears the marker on the next request.
-//! It keeps request ids for the mod's answers and, with Reflex, labels turns on this machine.
-//! An organization can enable local labelling independently of annotation.
+//! A launch owns a gateway proxy. Only annotated sessions need a private Unix socket
+//! for the daemon to read turns and save answers.
 
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use reflex_proxy::session::Session;
+use tokio::task::JoinSet;
 
-/// What the session's proxy is for: the developer annotates, the organization runs Reflex for
-/// this launch (the whole org, or a squad, member or key it covers), or both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Use {
-    /// The developer annotates the session's turns (`EDGEE_ANNOTATE`, `/edgee annotate on`).
-    pub annotating: bool,
-    /// The organization runs Reflex for this launch: its turns are labelled whatever the
-    /// developer annotates.
-    pub org_reflex: bool,
-}
-
-impl Use {
-    /// `session`, set up for this use.
-    pub fn session(self, session: Session) -> Session {
-        let session = session.annotated(self.annotating);
-        if self.org_reflex {
-            session.labelling_always()
-        } else {
-            session
-        }
-    }
-}
+/// The session socket's name in its private folder.
+const SOCKET: &str = "reflex.sock";
 
 /// Reflex as a session's proxy runs it.
 #[derive(Debug, Clone, Default)]
@@ -51,66 +26,54 @@ pub struct ReflexInfo {
 }
 
 pub struct LocalProxy {
-    /// Where the mod claims its turns and switches annotation: `EDGEE_REFLEX_SOCKET`.
-    pub socket: PathBuf,
-    /// Where Claude Code sends its requests: `ANTHROPIC_BASE_URL`.
+    /// The agent's model endpoint.
     pub base_url: String,
-    /// Reflex, when it labels the session's turns.
-    pub reflex: Option<ReflexInfo>,
-    _folder: tempfile::TempDir,
-    /// What keeps the session's model up (its lease on Reflex's daemon), stopped with it.
-    keep_alive: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for LocalProxy {
-    fn drop(&mut self) {
-        if let Some(task) = self.keep_alive.take() {
-            task.abort();
-        }
-    }
+    pub reflex: ReflexInfo,
+    folder: Option<tempfile::TempDir>,
+    /// Dropping the launch aborts its listeners and lease renewal.
+    tasks: JoinSet<()>,
 }
 
 impl LocalProxy {
-    /// Serves `session`'s proxy to `gateway` and its mod socket.
-    pub fn serve(session: Session, gateway: &str) -> Result<Self> {
-        // Created private (tempfile's default follows the umask), before the socket exists.
-        let folder = tempfile::Builder::new()
-            .prefix("edgee-reflex-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let socket = folder.path().join("reflex.sock");
-        let listener = tokio::net::UnixListener::bind(&socket)?;
+    /// Serve model requests and, for an annotated session, the daemon's page requests.
+    pub fn serve(session: Session, gateway: &str, reflex: ReflexInfo) -> Result<Self> {
         let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         proxy_listener.set_nonblocking(true)?;
         let base_url = format!("http://{}", proxy_listener.local_addr()?);
         let proxy_listener = tokio::net::TcpListener::from_std(proxy_listener)?;
-        let proxy = reflex_proxy::proxy::Proxy::new(gateway, session.clone())?;
-        tokio::spawn(session.serve_unix(listener));
-        tokio::spawn(proxy.serve(proxy_listener));
+        let mut tasks = JoinSet::new();
+        let folder = if session.annotating() {
+            let folder = tempfile::Builder::new()
+                .prefix("edgee-reflex-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let listener = tokio::net::UnixListener::bind(folder.path().join(SOCKET))?;
+            tasks.spawn(session.clone().serve_unix(listener));
+            Some(folder)
+        } else {
+            None
+        };
+        let proxy = reflex_proxy::proxy::Proxy::new(gateway, session)?;
+        tasks.spawn(proxy.serve(proxy_listener));
         Ok(Self {
-            socket,
             base_url,
-            reflex: None,
-            _folder: folder,
-            keep_alive: None,
+            reflex,
+            folder,
+            tasks,
         })
     }
 
-    /// The proxy without Reflex, `why`: turns are claimed and their request ids kept, none
-    /// labelled.
-    pub fn without_reflex(gateway: &str, why: &str, used: Use) -> Result<Self> {
-        Self::serve(used.session(Session::without_model(why)), gateway)
+    pub fn annotating(&self) -> bool {
+        self.folder.is_some()
     }
 
-    /// The same proxy, labelling with Reflex as `info` says, kept up by `keep_alive`.
-    pub fn with_reflex(
-        mut self,
-        info: ReflexInfo,
-        keep_alive: Option<tokio::task::JoinHandle<()>>,
-    ) -> Self {
-        self.reflex = Some(info);
-        self.keep_alive = keep_alive;
-        self
+    pub fn page_socket(&self) -> Option<PathBuf> {
+        self.folder.as_ref().map(|dir| dir.path().join(SOCKET))
+    }
+
+    /// Keep the daemon lease alive until the agent exits.
+    pub fn keep_alive(&mut self, renewal: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.spawn(renewal);
     }
 }
 
@@ -120,18 +83,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_serves_from_a_private_folder_removed_after_it() {
-        // No model: the proxy starts anyway, and turns go unlabelled.
-        let used = Use {
-            annotating: true,
-            org_reflex: false,
-        };
-        let proxy = LocalProxy::without_reflex("http://127.0.0.1:1", "no model", used).unwrap();
+        let api = crate::api::ApiClient::with_base_url("token", "http://127.0.0.1:1")
+            .unwrap()
+            .into_annotation_api("org", "s1")
+            .unwrap();
+        let page = reflex_proxy::page::Page::new(api, "Claude Code");
+        // No labeller: `Simulated` is debug-only, and the socket needs none.
+        let session = Session::default().with_page(page);
+        let proxy =
+            LocalProxy::serve(session, "http://127.0.0.1:1", ReflexInfo::default()).unwrap();
         assert!(proxy.base_url.starts_with("http://127.0.0.1:"));
-        assert!(proxy.reflex.is_none());
-        let folder = proxy.socket.parent().unwrap().to_path_buf();
-        assert!(proxy.socket.exists());
+        let socket = proxy.page_socket().unwrap();
+        let folder = socket.parent().unwrap();
+        assert!(socket.exists());
         assert_eq!(
-            std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(folder).unwrap().permissions().mode() & 0o777,
             0o700
         );
         drop(proxy);

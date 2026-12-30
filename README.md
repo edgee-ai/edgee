@@ -113,6 +113,12 @@ You can launch agents through the Gateway without installing a model.
 Running the playground leaves your agent’s routing unchanged.
 [Managed Reflex Code routing](https://www.edgee.ai/reflex-code) is a separate research preview.
 
+With Reflex Code installed on macOS or Linux, start an annotated session with
+`EDGEE_ANNOTATE=1 edgee launch claude`. In another terminal, run `edgee reflex annotate`
+to open the shared page for all annotated sessions in your default browser.
+Annotation is browser-only and does not require the Claude Code mod or MCP injection.
+The page requires a private token. Run `edgee reflex annotate` again after Reflex restarts.
+
 [Gateway overview](https://www.edgee.ai/gateway) · [Reroute a session](docs/cli.md#reroute-a-session-at-launch) · [How the CLI connects agents](docs/how-edgee-wraps-agents.md)
 
 ## Supported agents

@@ -13,12 +13,13 @@
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
 //! - `playground` installs Reflex Code if needed and opens a local browser UI.
-//! - `stop` stops Reflex's daemon.
+//! - `annotate` opens the annotation page of annotated sessions in the browser; `stop` stops
+//!   Reflex's daemon.
 //!
-//! `edgee launch claude`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
-//! profile), labels its Claude Code session's turns with Reflex's daemon, which loads the
-//! installed model once for every session (started by the first, `edgee reflex daemon`,
-//! hidden), and stops once no session has used it for a while.
+//! `edgee launch <agent>`, when it annotates (`EDGEE_ANNOTATE=1`, or `annotate = true` in the
+//! profile) or the organization runs Reflex, labels the session's turns with Reflex's daemon,
+//! which loads the installed model once for every session (started by the first, `edgee reflex
+//! daemon`, hidden), and stops once no session has used it for a while.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -75,11 +76,14 @@ enum Action {
     },
     /// Open the local Reflex Code playground, downloading the model if needed (~1.21 GB)
     Playground(playground::Options),
-    /// Stop Reflex's daemon, which serves the model to your Claude Code sessions (the next
+    /// Open the annotation page of your annotated sessions in your browser
+    #[cfg(unix)]
+    Annotate,
+    /// Stop Reflex's daemon, which serves the model to your sessions (the next
     /// session starts it again)
     #[cfg(unix)]
     Stop,
-    /// Run Reflex's daemon in the foreground (`edgee launch claude` starts it in the background)
+    /// Run Reflex's daemon in the foreground (`edgee launch` starts it in the background)
     #[cfg(unix)]
     #[command(hide = true)]
     Daemon,
@@ -119,8 +123,45 @@ pub async fn run(opts: Options) -> Result<()> {
             Ok(())
         }
         #[cfg(unix)]
+        Action::Annotate => annotate().await,
+        #[cfg(unix)]
         Action::Daemon => reflex::daemon::run().await,
     }
+}
+
+/// Opens the annotation page with one-time links from the daemon. The browser launcher's
+/// arguments can be visible to other users, so it gets only the path of a redirect in the
+/// daemon's private folder, holding one link. Another link is printed, for a browser that
+/// cannot read that folder (snap and Flatpak builds cannot read hidden ones) or that could not
+/// be started from here.
+#[cfg(unix)]
+async fn annotate() -> Result<()> {
+    let socket = reflex::daemon::socket()?;
+    let link = || async {
+        reflex_proxy::daemon::page_link(&socket)
+            .await
+            .context("Cannot reach Reflex. Start an annotated session first, e.g. `EDGEE_ANNOTATE=1 edgee launch claude`")?
+            .context("This Reflex daemon serves no annotation page, or predates one-time links. Run `edgee reflex stop`, then relaunch your annotated agent")
+    };
+    let dir = reflex::daemon::dir()?;
+    let mut redirect = tempfile::NamedTempFile::new_in(&dir)?;
+    write!(
+        redirect,
+        r#"<!doctype html><meta http-equiv="refresh" content="0;url={}">"#,
+        link().await?
+    )?;
+    let path = dir.join("annotate.html");
+    redirect.persist(&path)?;
+    if open::that(&path).is_ok() {
+        println!("  {} the annotation page", style("Opening").green());
+    } else {
+        println!("  {} no browser could be started from here", style("!").yellow());
+    }
+    println!(
+        "  {}",
+        style(format!("Not open? This one-time link works for 2 minutes: {}", link().await?)).dim()
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -386,7 +427,7 @@ fn recommend(gpu: Option<&Trial>, cpu: &Trial, session: reflex::SessionDevice) -
             } else if cpu_s <= 3.0 {
                 "The CPU works, slowly: each suggestion takes a few seconds. Fine for annotating.".to_string()
             } else {
-                format!("The CPU is too slow to help here: set {var}=off to annotate without suggestions.")
+                format!("The CPU is slow. Setting {var}=off also disables browser annotation.")
             };
             (format!("{gpu_note}{speed}"), true)
         }
@@ -890,7 +931,7 @@ fn session_setup() -> String {
         SessionDevice::Auto => "chosen automatically".to_string(),
         SessionDevice::Gpu => format!("{var}=gpu"),
         SessionDevice::Cpu => format!("{var}=cpu"),
-        SessionDevice::Off => return format!("Sessions don't run it: {var}=off, no annotation suggestions"),
+        SessionDevice::Off => return format!("Sessions don't run it: {var}=off, no annotation page"),
     };
     match setting.resolve() {
         Ok(Some((device, dtype))) => format!(
@@ -1045,7 +1086,7 @@ async fn daemon_line() -> String {
     };
     match status {
         None => format!(
-            "{} not running: the next annotated Claude Code session (`EDGEE_ANNOTATE=1`) starts it",
+            "{} not running: the next annotated session (`EDGEE_ANNOTATE=1`) starts it",
             style("Daemon ·").bold()
         ),
         Some(s) => {
