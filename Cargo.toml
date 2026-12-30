@@ -1,10 +1,11 @@
 [package]
 name = "edgee-cli"
-version = "0.22.1"
+version = "0.23.1"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
-homepage = "https://www.edgee.cloud"
+description = "Run Reflex Code locally and launch coding agents through Edgee Gateway."
+homepage = "https://www.edgee.ai"
 repository = "https://github.com/edgee-ai/edgee"
 
 [workspace]
@@ -21,7 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 # External dependencies
-anyhow = "1.0.102"
+anyhow = "1.0.105"
 argon2 = "0.5.3"
 base64 = "0.22"
 clap = { version = "4.6.1", features = ["derive", "env"] }
@@ -38,7 +39,7 @@ uuid = { version = "1.23.1", features = ["v4"] }
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "process", "time", "fs"] }
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "json", "form"] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 tempfile = "3"
 self_update = { version = "0.44.0", default-features = false, optional = true, features = ["reqwest", "rustls"] }
@@ -61,6 +62,8 @@ which = "8"
 # On-device turn classifier (`edgee reflex`), behind the `reflex` feature: Unix only (its daemon
 # and the local proxy's socket), so Windows builds leave it out whatever the features.
 [target.'cfg(unix)'.dependencies]
+hyper = { version = "1.9.0", features = ["server", "http1"], optional = true }
+hyper-util = { version = "0.1.20", features = ["tokio"], optional = true }
 candle-core = { version = "0.11.1", optional = true }
 candle-nn = { version = "0.11.1", optional = true }
 indicatif = { version = "0.18.4", optional = true }
@@ -72,6 +75,6 @@ default = ["self-update", "reflex"]
 self-update = ["dep:self_update"]
 # `edgee reflex`: Edgee's turn classifier, run on this machine (CPU). On by default; a no-op on
 # Windows, where its dependencies are not built.
-reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:indicatif", "dep:reflex-proxy"]
+reflex = ["dep:candle-core", "dep:candle-nn", "dep:tokenizers", "dep:indicatif", "dep:reflex-proxy", "dep:hyper", "dep:hyper-util", "tokio/sync"]
 # ...and on the Mac's GPU
 reflex-metal = ["reflex", "candle-core/metal", "candle-nn/metal"]

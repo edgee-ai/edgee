@@ -49,20 +49,16 @@ jobs:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
 
-  # Reflex (`edgee reflex`, launch's local proxy): its model tests, and its own crate.
-  reflex:
-    name: reflex (tests)
+  # Every crate's tests: the CLI (launch, relay, Reflex...) and reflex-proxy.
+  test:
+    name: cargo test
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          components: clippy
-      - run: "cargo test --lib reflex::"
-      # The local proxy, its sessions and Reflex's daemon: their own crate.
-      - run: cargo test -p reflex-proxy
+      - run: cargo test --workspace
 
   machete:
     name: cargo machete

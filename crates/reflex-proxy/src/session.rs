@@ -23,7 +23,7 @@ use serde_json::json;
 use crate::model::Model;
 use crate::page::Page;
 use crate::turns::{Api, Pending, Prompt, RequestId, Turns};
-use crate::{Ask, Label};
+use crate::{Ask, Label, DATA_SENSITIVITY};
 
 /// Largest answer accepted over the session socket.
 const MAX_BODY: usize = 1 << 20;
@@ -130,7 +130,7 @@ impl Labeller for Simulated {
 }
 
 /// Reflex for a session: cheap to clone, every clone the same.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Session {
     /// What labels its turns: the model, loading or loaded.
     model: Model,
@@ -138,6 +138,18 @@ pub struct Session {
     turns: Turns,
     /// Shared by the gateway proxy and the session's Unix socket handler.
     page: Option<Arc<Page>>,
+    sensitivity: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            model: Model::default(),
+            turns: Turns::default(),
+            page: None,
+            sensitivity: crate::sensitivity_enabled(),
+        }
+    }
 }
 
 impl Session {
@@ -156,8 +168,7 @@ impl Session {
     pub fn ready(labeller: impl Labeller) -> Self {
         Self {
             model: Model::ready(labeller),
-            turns: Turns::default(),
-            page: None,
+            ..Self::default()
         }
     }
 
@@ -193,9 +204,10 @@ impl Session {
             {
                 page.started(prompt.clone(), begun.label.clone(), begun.request.clone());
             }
-            let model = self.model.clone();
+            let (model, sensitivity) = (self.model.clone(), self.sensitivity);
             tokio::task::spawn_blocking(move || {
-                let labelled = Self::label(&model, &prompt).map_err(|e| format!("{e:#}"));
+                let labelled =
+                    Self::label(&model, &prompt, sensitivity).map_err(|e| format!("{e:#}"));
                 let _ = sender.send(Some(labelled));
             });
         }
@@ -244,14 +256,19 @@ impl Session {
         Ok(crate::json_reply(status, &body))
     }
 
-    /// Labels a turn's message: its difficulty and kind of work, and its reaction to the
-    /// exchange before it when there is one and the model was trained on it.
-    fn label(model: &Model, prompt: &Prompt) -> Result<Label> {
-        let exchange =
-            prompt.previous.is_some() && model.questions()?.iter().any(|q| q == EXCHANGE_QUESTION);
+    /// Ask only for optional signals the current daemon or local model advertises.
+    fn label(model: &Model, prompt: &Prompt, sensitivity: bool) -> Result<Label> {
+        let supported = model.questions()?;
+        let reaction =
+            prompt.previous.is_some() && supported.iter().any(|q| q == EXCHANGE_QUESTION);
+        let sensitivity = sensitivity && supported.iter().any(|q| q == DATA_SENSITIVITY);
+        let exchange = reaction || sensitivity;
         let mut questions: Vec<String> = MESSAGE_QUESTIONS.map(String::from).to_vec();
-        if exchange {
+        if reaction {
             questions.push(EXCHANGE_QUESTION.to_string());
+        }
+        if sensitivity {
+            questions.push(DATA_SENSITIVITY.to_string());
         }
         model.label(&Ask {
             text: &prompt.text,
@@ -285,6 +302,7 @@ mod tests {
                 "capability".into(),
                 "task_type".into(),
                 "reaction_context".into(),
+                DATA_SENSITIVITY.into(),
             ]
         }
 
@@ -322,6 +340,19 @@ mod tests {
                     probabilities: BTreeMap::new(),
                 },
             );
+            answers.insert(
+                DATA_SENSITIVITY.into(),
+                Answer::Choice {
+                    choice: if ask.previous.is_some() && ask.reply.is_some() {
+                        "restricted"
+                    } else {
+                        "standard"
+                    }
+                    .into(),
+                    confidence: 0.9,
+                    probabilities: BTreeMap::new(),
+                },
+            );
             answers.retain(|name, _| wanted(name));
             Ok(Label {
                 run: "fake-run".into(),
@@ -332,8 +363,9 @@ mod tests {
         }
     }
 
-    /// Fake, without the reaction: an older bundle.
-    struct NoReaction;
+    struct NoReaction {
+        sensitivity: bool,
+    }
 
     impl Labeller for NoReaction {
         fn run(&self) -> &str {
@@ -341,10 +373,18 @@ mod tests {
         }
 
         fn questions(&self) -> Vec<String> {
-            vec!["capability".into(), "task_type".into()]
+            let mut questions = vec!["capability".into(), "task_type".into()];
+            if self.sensitivity {
+                questions.push(DATA_SENSITIVITY.into());
+            }
+            questions
         }
 
         fn label(&self, ask: &Ask) -> Result<Label> {
+            let supported = self.questions();
+            for name in ask.questions.unwrap_or_default() {
+                anyhow::ensure!(supported.contains(name), "Unsupported question: {name}");
+            }
             Fake.label(ask)
         }
     }
@@ -374,7 +414,8 @@ mod tests {
 
     #[tokio::test]
     async fn labels_a_turns_message_and_its_follow_ups_reaction() {
-        let session = Session::ready(Fake);
+        let mut session = Session::ready(Fake);
+        session.sensitivity = true;
         let first = label(
             &session,
             &request(json!([{"role": "user", "content": "add a login page"}])),
@@ -382,14 +423,25 @@ mod tests {
         .await;
         assert_eq!(first["answers"]["capability"]["tier"], "medium");
         assert_eq!(first["answers"]["task_type"]["choice"], "debugging");
+        assert_eq!(first["answers"][DATA_SENSITIVITY]["choice"], "standard");
         assert!(first["answers"].get("reaction_context").is_none());
 
         let next = label(&session, &follow_up()).await;
         assert_eq!(next["answers"]["capability"]["tier"], "low");
+        assert_eq!(next["answers"][DATA_SENSITIVITY]["choice"], "restricted");
         assert_eq!(
             next["answers"]["reaction_context"]["choice"],
             "add a login page"
         );
+    }
+
+    #[tokio::test]
+    async fn opting_out_of_sensitivity_keeps_other_signals() {
+        let mut session = Session::ready(Fake);
+        session.sensitivity = false;
+        let next = label(&session, &follow_up()).await;
+        assert!(next["answers"].get(DATA_SENSITIVITY).is_none());
+        assert!(next["answers"].get("reaction_context").is_some());
     }
 
     #[tokio::test]
@@ -406,10 +458,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_without_the_reaction_labels_the_message_alone() {
-        let next = label(&Session::ready(NoReaction), &follow_up()).await;
-        assert_eq!(next["answers"]["capability"]["tier"], "low");
-        assert!(next["answers"].get("reaction_context").is_none());
+    async fn sensitivity_preserves_context_without_a_reaction_question() {
+        for (supported, enabled) in [(true, true), (true, false), (false, true)] {
+            let mut session = Session::ready(NoReaction {
+                sensitivity: supported,
+            });
+            session.sensitivity = enabled;
+            let next = label(&session, &follow_up()).await;
+            assert_eq!(next["answers"]["capability"]["tier"], "low");
+            assert!(next["answers"].get(EXCHANGE_QUESTION).is_none());
+            if supported && enabled {
+                assert_eq!(next["answers"][DATA_SENSITIVITY]["choice"], "restricted");
+            } else {
+                assert!(next["answers"].get(DATA_SENSITIVITY).is_none());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sensitivity_tracks_replacements_on_the_same_daemon_socket() {
+        use crate::daemon::{self, About, Remote};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let mut session = None;
+        for (turn, sensitivity) in [true, false, true].into_iter().enumerate() {
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let about = About {
+                edgee: "test".into(),
+                run: format!("model-{turn}"),
+                device: "CPU".into(),
+                setting: "auto".into(),
+            };
+            let server = tokio::spawn(daemon::serve(
+                Model::ready(NoReaction { sensitivity }),
+                about,
+                listener,
+                Duration::from_secs(60),
+                None,
+            ));
+            if session.is_none() {
+                let status = daemon::status(&socket).await.unwrap();
+                let mut s = Session::ready(Remote::new(&socket, &status).unwrap());
+                s.sensitivity = true;
+                session = Some(s);
+            }
+            let body = request(json!([{"role":"user","content":format!("edit {turn}")}]));
+            let answers = labelled(session.as_ref().unwrap(), &body)
+                .await
+                .unwrap()
+                .answers;
+            assert!(answers.contains_key("capability"));
+            assert!(answers.contains_key("task_type"));
+            assert_eq!(answers.contains_key(DATA_SENSITIVITY), sensitivity);
+            daemon::shutdown(&socket).await.unwrap();
+            server.await.unwrap();
+            std::fs::remove_file(&socket).unwrap();
+        }
     }
 
     #[tokio::test]

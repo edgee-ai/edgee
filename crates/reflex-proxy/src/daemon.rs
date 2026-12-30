@@ -452,8 +452,6 @@ pub async fn shutdown(socket: &Path) -> Result<()> {
 pub struct Remote {
     client: reqwest::Client,
     run: String,
-    /// Once the model is ready.
-    questions: Mutex<Vec<String>>,
     runtime: tokio::runtime::Handle,
 }
 
@@ -463,7 +461,6 @@ impl Remote {
         Ok(Self {
             client: crate::unix_client(socket, LABEL_TIMEOUT)?,
             run: status.run.clone(),
-            questions: Mutex::new(status.questions.clone()),
             runtime: tokio::runtime::Handle::current(),
         })
     }
@@ -475,17 +472,11 @@ impl Labeller for Remote {
     }
 
     fn questions(&self) -> Vec<String> {
-        let known = self.questions.lock().unwrap().clone();
-        if !known.is_empty() {
-            return known;
-        }
-        match self.runtime.block_on(fetch_status(&self.client)) {
-            Ok(status) if !status.questions.is_empty() => {
-                *self.questions.lock().unwrap() = status.questions.clone();
-                status.questions
-            }
-            _ => Vec::new(),
-        }
+        // A session can outlive the daemon it joined. Ask once per new turn.
+        self.runtime
+            .block_on(fetch_status(&self.client))
+            .map(|status| status.questions)
+            .unwrap_or_default()
     }
 
     fn label(&self, ask: &Ask) -> Result<Label> {

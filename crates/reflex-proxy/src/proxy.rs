@@ -3,7 +3,7 @@
 //! (Messages, Chat Completions, Responses, Gemini: [`Api`]) to Reflex ([`Session::observe`]),
 //! which labels the turns the developer starts. A request that starts a turn waits for its label, at most
 //! [`LABEL_BUDGET`], and carries it to the gateway in `x-edgee-reflex`
-//! (`tier=…;confidence=…;task=…;reaction=…;run=…`); later, or without one, it goes without.
+//! (`tier=…;confidence=…;task=…;reaction=…;sensitivity=…;run=…`). Late labels are omitted.
 //! Only that one request of a turn waits: the tool loop's do not.
 //!
 //! It listens on 127.0.0.1 only. The agent sends the gateway's headers (the Edgee key among
@@ -25,7 +25,7 @@ use serde_json::json;
 
 use crate::session::Session;
 use crate::turns::{wait, Api};
-use crate::{clean, Answer, Label};
+use crate::{clean, Answer, Label, DATA_SENSITIVITY};
 
 /// Longest a turn's first request waits for Reflex's label before going without it.
 pub const LABEL_BUDGET: Duration = Duration::from_secs(3);
@@ -205,8 +205,7 @@ fn claude_subagent(body: &[u8]) -> bool {
             .is_some_and(|blocks| blocks.iter().any(|b| marks(&b["text"])))
 }
 
-/// A label as `x-edgee-reflex` gives it: `tier=…;confidence=…;task=…;reaction=…;run=…`, each
-/// field only when Reflex answered it. None without a tier.
+/// Send only the fields Reflex answered. None without a tier.
 fn reflex_header(label: &Label) -> Option<HeaderValue> {
     let choice = |question: &str| match label.answers.get(question) {
         Some(Answer::Choice { choice, .. }) => Some(clean(choice)),
@@ -224,6 +223,11 @@ fn reflex_header(label: &Label) -> Option<HeaderValue> {
     ];
     fields.extend(choice("task_type").map(|task| format!("task={task}")));
     fields.extend(choice("reaction_context").map(|reaction| format!("reaction={reaction}")));
+    if let Some(Answer::Choice { choice, .. }) = label.answers.get(DATA_SENSITIVITY) {
+        if matches!(choice.as_str(), "standard" | "restricted") {
+            fields.push(format!("sensitivity={choice}"));
+        }
+    }
     fields.push(format!("run={}", clean(&label.run)));
     HeaderValue::from_str(&fields.join(";")).ok()
 }
@@ -398,7 +402,7 @@ mod tests {
                 probabilities: BTreeMap::new(),
             },
         );
-        let label = Label {
+        let mut label = Label {
             run: "reflex-lite 2026;x".into(),
             answers,
             ms: 12.0,
@@ -408,6 +412,25 @@ mod tests {
             reflex_header(&label).unwrap(),
             "tier=high;confidence=0.83;task=backend;run=reflex-lite2026x"
         );
+        for choice in ["standard", "restricted", "restricted;", "other"] {
+            label.answers.insert(
+                DATA_SENSITIVITY.into(),
+                Answer::Choice {
+                    choice: choice.into(),
+                    confidence: 0.99,
+                    probabilities: BTreeMap::new(),
+                },
+            );
+            let field = match choice {
+                "standard" => ";sensitivity=standard",
+                "restricted" => ";sensitivity=restricted",
+                _ => "",
+            };
+            assert_eq!(
+                reflex_header(&label).unwrap().to_str().unwrap(),
+                format!("tier=high;confidence=0.83;task=backend{field};run=reflex-lite2026x")
+            );
+        }
         let mut no_tier = label;
         no_tier.answers.remove("capability");
         assert!(reflex_header(&no_tier).is_none());

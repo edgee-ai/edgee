@@ -2,12 +2,11 @@
 //!
 //! A bundle (written by `reflex-export` in Edgee's Reflex project) holds a Qwen3 backbone with
 //! its fine-tuning merged in, the tokenizer, a small decision head, and `reflex.json`: the
-//! questions to ask and how to ask them. The CLI keeps no prompt of its own; everything
-//! model-specific comes from the bundle. One forward pass answers every question about a
-//! message: its difficulty (capability tier) and its kind of work.
+//! questions to ask and how to ask them. The experimental data sensitivity question from the
+//! Space can join a message or exchange pass without changing the bundle's reference set.
 //!
-//! Bundles live under `<data dir>/models/reflex/<run>/` and are never downloaded unless asked:
-//! `edgee reflex pull` installs the release Edgee publishes for this machine.
+//! Bundles live under `<data dir>/models/reflex/<run>/`. Install one with `edgee reflex pull`
+//! or let `edgee reflex playground` install Reflex Code when no compatible bundle is available.
 
 #[cfg(unix)]
 pub mod daemon;
@@ -31,6 +30,7 @@ use qwen3::{Backbone, Config};
 use reflex_proxy::session::Labeller;
 #[cfg(unix)]
 use reflex_proxy::session::Session;
+use reflex_proxy::DATA_SENSITIVITY;
 pub use reflex_proxy::{Answer, Ask, Label};
 
 /// The `reflex.json` format this build reads.
@@ -70,7 +70,81 @@ pub struct Question {
     pub reads: Reads,
 }
 
+// Keep the wording and candidate order aligned with the Reflex Code Space's reflex.py.
+fn sensitivity_question(exchange: bool) -> Question {
+    Question {
+        name: DATA_SENSITIVITY.into(),
+        instructions: "Does this task involve confidential information that may require restricted processing?".into(),
+        values: vec!["standard".into(), "restricted".into()],
+        candidates: vec![
+            "Normal: routine software work, public information, synthetic examples, or ordinary internal code without confidential data.".into(),
+            "Restricted: involves credentials, private customer or medical records, financial data, confidential business information, trade secrets, or other sensitive material.".into(),
+        ],
+        reads: if exchange { Reads::Exchange } else { Reads::Message },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SensitivitySource {
+    Native,
+    Space,
+}
+
 impl Manifest {
+    fn sensitivity_source(&self) -> Option<SensitivitySource> {
+        if let Some(q) = self.questions.iter().find(|q| q.name == DATA_SENSITIVITY) {
+            let compatible = self.capability.question != DATA_SENSITIVITY
+                && (q.values == ["standard", "restricted"]
+                    || q.values == ["restricted", "standard"]);
+            return compatible.then_some(SensitivitySource::Native);
+        }
+        (self.name.as_deref() == Some("reflex-code") && self.exchange.is_some())
+            .then_some(SensitivitySource::Space)
+    }
+
+    pub(crate) fn supports_sensitivity(&self) -> bool {
+        self.sensitivity_source().is_some()
+    }
+
+    // The UI expects a sensitivity result even on the first turn. A native exchange
+    // question uses the bundle's placeholders for missing history.
+    pub(crate) fn question_names(&self, include_exchange: bool, sensitivity: bool) -> Vec<String> {
+        self.questions
+            .iter()
+            .filter(|q| {
+                q.name != DATA_SENSITIVITY && (include_exchange || q.reads == Reads::Message)
+            })
+            .map(|q| q.name.clone())
+            .chain(
+                (sensitivity && self.supports_sensitivity()).then(|| DATA_SENSITIVITY.to_owned()),
+            )
+            .collect()
+    }
+
+    fn extra_sensitivity(&self, ask: &Ask) -> Option<Question> {
+        let requested = ask.questions?.iter().any(|name| name == DATA_SENSITIVITY);
+        (requested && self.sensitivity_source() == Some(SensitivitySource::Space))
+            .then(|| sensitivity_question(ask.has_exchange()))
+    }
+
+    /// The model as people read it: `reflex-code 0.2.1`, or the run's name for a bundle
+    /// exported before names and versions.
+    pub fn display_name(&self) -> String {
+        match (&self.name, &self.version) {
+            (Some(name), Some(version)) => format!("{name} {version}"),
+            _ => self.run.clone(),
+        }
+    }
+
+    /// The model as its labels name it, to the gateway and the console: `reflex-code-0.2.1`,
+    /// in the characters a label's `run` may hold (no space), or the run's name without one.
+    pub fn label_name(&self) -> String {
+        match (&self.name, &self.version) {
+            (Some(name), Some(version)) => format!("{name}-{version}"),
+            _ => self.run.clone(),
+        }
+    }
+
     /// Reads `<dir>/reflex.json` and checks it is a manifest this build can serve.
     pub fn read(dir: &Path) -> Result<Self> {
         let path = dir.join("reflex.json");
@@ -230,6 +304,26 @@ pub fn models_dir() -> PathBuf {
         .join("reflex")
 }
 
+/// The name to show for the bundle in `dir`: its manifest's, or the folder's when there is none.
+pub fn name_of(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("reflex.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Manifest>(&text).ok())
+        .map_or_else(
+            || {
+                dir.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            },
+            |m| m.display_name(),
+        )
+}
+
+/// The name to show for the installed model `run`, as the daemon reports it (its folder).
+pub fn name_of_run(run: &str) -> String {
+    name_of(&models_dir().join(run))
+}
+
 /// The installed bundle to use: `EDGEE_REFLEX_MODEL` if set, else the newest installed one
 /// this build can serve.
 pub fn default_bundle() -> Result<PathBuf> {
@@ -307,10 +401,16 @@ pub async fn start(
             eprintln!("  Annotation off: {message}");
         }
     }
+    // `bundle` may live outside the models folder (`EDGEE_REFLEX_MODEL`).
+    let name = if status.run == daemon::run_of(&bundle) {
+        name_of(&bundle)
+    } else {
+        name_of_run(&status.run)
+    };
     let info = crate::local_proxy::ReflexInfo {
-        loading,
-        run: status.run,
+        name,
         device: Some(status.device),
+        loading,
         shared: joined.shared,
     };
     let mut proxy = crate::local_proxy::LocalProxy::serve(session, gateway, info)?;
@@ -324,7 +424,7 @@ pub async fn start(
 pub fn simulated(gateway: &str) -> Result<crate::local_proxy::LocalProxy> {
     let session = Session::ready(reflex_proxy::session::Simulated);
     let info = crate::local_proxy::ReflexInfo {
-        run: "simulated".into(),
+        name: "simulated".into(),
         ..Default::default()
     };
     crate::local_proxy::LocalProxy::serve(session, gateway, info)
@@ -418,11 +518,7 @@ impl Labeller for Bundle {
     }
 
     fn questions(&self) -> Vec<String> {
-        self.manifest
-            .questions
-            .iter()
-            .map(|q| q.name.clone())
-            .collect()
+        self.manifest.question_names(true, true)
     }
 
     fn label(&self, ask: &Ask) -> Result<Label> {
@@ -471,6 +567,11 @@ impl Bundle {
             backbone,
             head,
         })
+    }
+
+    /// Count raw user input before expanding it into questions and attention masks.
+    pub(crate) fn input_tokens(&self, text: &str) -> Result<usize> {
+        Ok(self.token_ids(text)?.len())
     }
 
     fn token_ids(&self, text: &str) -> Result<Vec<u32>> {
@@ -576,6 +677,7 @@ impl Bundle {
     /// share one pass, those on the exchange another.
     pub fn label(&self, ask: &Ask) -> Result<Label> {
         let started = Instant::now();
+        let extra = self.manifest.extra_sensitivity(ask);
         let asked: Vec<&Question> = match ask.questions {
             Some(names) => names
                 .iter()
@@ -583,6 +685,7 @@ impl Bundle {
                     self.manifest
                         .questions
                         .iter()
+                        .chain(extra.iter())
                         .find(|q| &q.name == name)
                         .with_context(|| {
                             format!("Reflex: {} was not trained on {name}", self.manifest.run)
@@ -616,7 +719,7 @@ impl Bundle {
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(Label {
-            run: self.manifest.run.clone(),
+            run: self.manifest.label_name(),
             answers,
             ms: (ms * 10.0).round() / 10.0,
             tokens,
@@ -760,6 +863,100 @@ mod tests {
                          "separator": "", "cut": "", "previous_chars": 1, "reply_chars": 1},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn sensitivity_joins_the_relevant_pass_only_when_requested() {
+        let mut m = manifest();
+        let names = ["capability".to_owned(), DATA_SENSITIVITY.to_owned()];
+        let mut ask = Ask {
+            questions: Some(&names),
+            ..Ask::default()
+        };
+        assert!(m.extra_sensitivity(&ask).is_none());
+        m.name = Some("reflex-code".into());
+        assert_eq!(
+            m.question_names(false, true),
+            ["capability", DATA_SENSITIVITY]
+        );
+        assert_eq!(m.question_names(false, false), ["capability"]);
+        let message = m.extra_sensitivity(&ask).unwrap();
+        assert_eq!(message.reads, Reads::Message);
+        assert_eq!(message.values, ["standard", "restricted"]);
+        assert_eq!(message.candidates.len(), 2);
+
+        ask.previous = Some("Check the staff payroll CSV.");
+        assert_eq!(m.extra_sensitivity(&ask).unwrap().reads, Reads::Exchange);
+        ask.previous = None;
+        ask.reply = Some("I checked the totals.");
+        assert_eq!(m.extra_sensitivity(&ask).unwrap().reads, Reads::Exchange);
+        ask.questions = Some(&names[..1]);
+        assert!(m.extra_sensitivity(&ask).is_none());
+        assert!(m.extra_sensitivity(&Ask::default()).is_none());
+    }
+
+    #[test]
+    fn native_sensitivity_is_requested_once_and_opt_out_keeps_the_manifest_intact() {
+        for exchange in [false, true] {
+            let mut m = manifest();
+            let mut native = sensitivity_question(exchange);
+            if exchange {
+                native.values.reverse();
+                native.candidates.reverse();
+            }
+            m.questions.push(native);
+            m.validate().unwrap();
+            assert!(m.supports_sensitivity());
+            m.name = Some("reflex-code".into());
+            for context in [false, true] {
+                let names = m.question_names(context, true);
+                assert_eq!(names.iter().filter(|n| *n == DATA_SENSITIVITY).count(), 1);
+                let ask = Ask {
+                    questions: Some(&names),
+                    previous: context.then_some("Payroll"),
+                    ..Ask::default()
+                };
+                assert!(m.extra_sensitivity(&ask).is_none());
+                let disabled = m.question_names(context, false);
+                assert!(!disabled.iter().any(|n| n == DATA_SENSITIVITY));
+                assert_eq!(disabled.iter().any(|n| n == "reaction_context"), context);
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_native_sensitivity_is_never_replaced_or_advertised() {
+        let mut m = manifest();
+        m.name = Some("reflex-code".into());
+        let mut native = sensitivity_question(false);
+        native.values = vec!["public".into(), "private".into()];
+        m.questions.push(native);
+        assert!(!m.supports_sensitivity());
+        assert_eq!(
+            m.question_names(true, true),
+            ["capability", "reaction_context"]
+        );
+    }
+
+    #[test]
+    fn a_model_goes_by_its_name_and_version_not_its_training_run() {
+        let mut m = manifest();
+        assert_eq!(
+            (m.display_name(), m.label_name()),
+            ("run-1".into(), "run-1".into())
+        );
+        m.name = Some("reflex-code".into());
+        m.version = Some("0.2.1".into());
+        assert_eq!(m.display_name(), "reflex-code 0.2.1");
+        assert_eq!(m.label_name(), "reflex-code-0.2.1");
+        // What a label's `run` may hold, here and at the API.
+        assert!(is_run_name(&m.label_name()));
+    }
+
+    #[test]
+    fn a_folder_without_a_manifest_goes_by_its_own_name() {
+        let models = tempfile::tempdir().unwrap();
+        assert_eq!(name_of(&models.path().join("run-1")), "run-1");
     }
 
     #[test]

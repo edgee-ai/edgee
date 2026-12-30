@@ -6,13 +6,13 @@
 //!   logged out or on an older API). `pull <bundle>` installs a bundle from a folder, an http(s)
 //!   URL or a Hugging Face repo (`hf://owner/repo[@revision]`). Either way, the bundle's
 //!   `reflex.json` is read first, so one this edgee cannot read is refused before its download,
-//!   and every file is checked against the bundle's `files.json`. Nothing is ever downloaded
-//!   unless asked.
+//!   and every file is checked against the bundle's `files.json`.
 //! - `status` lists the installed models, which one sessions use, where it runs, and whether
 //!   Edgee names another. `rm <run>` removes one.
 //! - `check` tests the installed model on this machine: the bundle's reference messages,
 //!   answered here, against the answers it was exported with, and how fast it is.
 //!
+//! - `playground` installs Reflex Code if needed and opens a local browser UI.
 //! - `annotate` opens the annotation page of annotated sessions in the browser; `stop` stops
 //!   Reflex's daemon.
 //!
@@ -34,6 +34,8 @@ use sha2::{Digest, Sha256};
 
 use crate::api::ApiClient;
 use crate::reflex::{self, Bundle};
+
+mod playground;
 
 #[derive(Debug, clap::Parser)]
 pub struct Options {
@@ -72,6 +74,8 @@ enum Action {
         #[arg(long)]
         model: Option<PathBuf>,
     },
+    /// Open the local Reflex Code playground, downloading the model if needed (~1.21 GB)
+    Playground(playground::Options),
     /// Open the annotation page of your annotated sessions in your browser
     #[cfg(unix)]
     Annotate,
@@ -106,6 +110,7 @@ pub async fn run(opts: Options) -> Result<()> {
             }
         }
         Action::Status => status().await,
+        Action::Playground(options) => playground::run(options).await,
         Action::Rm { model } => remove(&reflex::models_dir(), &model),
         Action::Check { details, model } => check(model, details),
         #[cfg(unix)]
@@ -493,10 +498,16 @@ fn argmax(p: &[f32]) -> usize {
     (0..p.len()).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap_or(0)
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct FileEntry {
     size: u64,
     sha256: String,
+}
+
+impl FileEntry {
+    fn installed_at(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == self.size)
+    }
 }
 
 /// Where a bundle's files are: a folder, or a base URL with the token, if any, its host takes.
@@ -727,24 +738,71 @@ pub async fn install_for_launch(sources: Option<&crate::api::ReflexSources>) -> 
 /// The installed bundle with exactly these files (the same names, sizes and SHA-256 in its
 /// files.json) and each of them there at its size: a pull of it would download it for nothing.
 fn installed_copy(files: &std::collections::BTreeMap<String, FileEntry>, models: &Path) -> Option<PathBuf> {
-    reflex::installed_in(models).ok()?.into_iter().map(|(dir, _)| dir).find(|dir| {
-        let listed: Option<std::collections::BTreeMap<String, FileEntry>> =
-            std::fs::read_to_string(dir.join("files.json")).ok().and_then(|text| serde_json::from_str(&text).ok());
-        listed.as_ref() == Some(files)
-            && files
-                .iter()
-                .all(|(name, entry)| std::fs::metadata(dir.join(name)).is_ok_and(|m| m.len() == entry.size))
-    })
+    reflex::installed_in(models).ok()?.into_iter().map(|(dir, _)| dir)
+        .find(|dir| installed_files(dir).as_ref() == Some(files))
 }
 
-/// Fetches every file in `files` from `source` into a hidden staging folder, checks its size
-/// and SHA-256, checks the manifest, then renames the folder into place under its run name.
+fn listed_files(dir: &Path) -> Option<std::collections::BTreeMap<String, FileEntry>> {
+    serde_json::from_slice(&std::fs::read(dir.join("files.json")).ok()?).ok()
+}
+
+/// Check the install locally without rehashing the weights on every launch.
+fn installed_files(dir: &Path) -> Option<std::collections::BTreeMap<String, FileEntry>> {
+    let listed = listed_files(dir)?;
+    listed.iter().all(|(name, entry)| entry.installed_at(&dir.join(name))).then_some(listed)
+}
+
+/// Explicit pulls and launch updates may replace a bundle with the same run name.
 async fn install(
     source: &Source,
     files: &std::collections::BTreeMap<String, FileEntry>,
     models: &Path,
 ) -> Result<PathBuf> {
-    let listing = serde_json::to_vec_pretty(files)?;
+    let (staging, manifest) = stage(source, files, models).await?;
+    let dest = models.join(&manifest.run);
+    if dest.exists() {
+        if !dest.join("reflex.json").is_file() {
+            bail!(
+                "{} exists and is not a Reflex bundle: not replaced. Move it away and pull again.",
+                dest.display()
+            );
+        }
+        std::fs::remove_dir_all(&dest)?;
+    }
+    std::fs::rename(staging.path(), &dest)?;
+    println!(
+        "  {} {} installed in {}",
+        style("✓").green(),
+        model_name(&manifest),
+        style(dest.display()).dim()
+    );
+    Ok(dest)
+}
+
+/// Verify the entire bundle in a hidden folder before touching any existing installation.
+async fn stage(
+    source: &Source,
+    files: &std::collections::BTreeMap<String, FileEntry>,
+    models: &Path,
+) -> Result<(tempfile::TempDir, reflex::Manifest)> {
+    let staging = stage_files(source, files, models).await?;
+    // Checked before anything is replaced: the run name becomes a folder name.
+    let manifest = reflex::Manifest::read(staging.path()).context("Not installed")?;
+    let dest = models.join(&manifest.run);
+    if dest.parent() != Some(models) {
+        bail!("The bundle's run name {:?} is not a folder name: not installed", manifest.run);
+    }
+    // Written last: a folder with files.json is a complete bundle.
+    std::fs::write(staging.path().join("files.json"), serde_json::to_vec_pretty(files)?)?;
+    Ok((staging, manifest))
+}
+
+/// Stage and verify just the requested files, which may be a partial repair.
+async fn stage_files(
+    source: &Source,
+    files: &std::collections::BTreeMap<String, FileEntry>,
+    models: &Path,
+) -> Result<tempfile::TempDir> {
     std::fs::create_dir_all(models)?;
     remove_stale_staging(models);
     let staging = tempfile::Builder::new()
@@ -774,31 +832,7 @@ async fn install(
         DecimalBytes(total),
         started.elapsed().as_secs_f64()
     );
-    // Checked before anything is replaced: the run name becomes a folder name.
-    let manifest = reflex::Manifest::read(staging.path()).context("Not installed")?;
-    let dest = models.join(&manifest.run);
-    if dest.parent() != Some(models) {
-        bail!("The bundle's run name {:?} is not a folder name: not installed", manifest.run);
-    }
-    if dest.exists() {
-        if !dest.join("reflex.json").is_file() {
-            bail!(
-                "{} exists and is not a Reflex bundle: not replaced. Move it away and pull again.",
-                dest.display()
-            );
-        }
-        std::fs::remove_dir_all(&dest)?;
-    }
-    // Written last: a folder with files.json is a complete bundle.
-    std::fs::write(staging.path().join("files.json"), &listing)?;
-    std::fs::rename(staging.keep(), &dest)?;
-    println!(
-        "  {} {} installed in {}",
-        style("✓").green(),
-        model_name(&manifest),
-        style(dest.display()).dim()
-    );
-    Ok(dest)
+    Ok(staging)
 }
 
 /// One line for the whole bundle, redrawn in place on a terminal (at most 20 times a second)
@@ -844,10 +878,7 @@ fn banner(tagline: &str) {
 
 /// `reflex-lite 0.2.1`, or the run's name for a bundle exported before names and versions.
 fn model_name(m: &reflex::Manifest) -> String {
-    match (&m.name, &m.version) {
-        (Some(name), Some(version)) => format!("{name} {version}"),
-        _ => m.run.clone(),
-    }
+    m.display_name()
 }
 
 /// Removes staging folders a pull left behind when it was stopped (Ctrl-C, a crash) more than
@@ -1070,7 +1101,7 @@ async fn daemon_line() -> String {
             format!(
                 "{} {} on the {} · {state} · {sessions} · pid {} · `edgee reflex stop` stops it",
                 style("Daemon ·").bold(),
-                s.run,
+                reflex::name_of_run(&s.run),
                 s.device,
                 s.pid
             )
@@ -1161,7 +1192,7 @@ mod tests {
     use super::*;
 
     /// A tiny fake bundle: files.json lists every file with its size and SHA-256.
-    fn bundle(dir: &Path, files: &[(&str, &str)]) {
+    pub(super) fn bundle(dir: &Path, files: &[(&str, &str)]) {
         let mut listing = serde_json::Map::new();
         for (name, content) in files {
             std::fs::write(dir.join(name), content).unwrap();

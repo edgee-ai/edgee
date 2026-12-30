@@ -82,8 +82,18 @@ fn unix_client(
 ) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .unix_socket(socket.to_path_buf())
+        // A replaced daemon can still be serving connections to the old socket.
+        .pool_max_idle_per_host(0)
         .timeout(timeout)
         .build()
+}
+
+/// Optional question advertised by daemons that can score the Space's beta signal.
+pub const DATA_SENSITIVITY: &str = "data_sensitivity";
+
+/// Read in the launch or playground process. A daemon can serve sessions with different settings.
+pub fn sensitivity_enabled() -> bool {
+    std::env::var("REFLEX_SENSITIVITY").as_deref() != Ok("0")
 }
 
 /// What to label: a message and, after a turn, the exchange that led to it.
