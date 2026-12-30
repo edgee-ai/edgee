@@ -2,9 +2,8 @@
 //!
 //! A bundle (written by `reflex-export` in Edgee's Reflex project) holds a Qwen3 backbone with
 //! its fine-tuning merged in, the tokenizer, a small decision head, and `reflex.json`: the
-//! questions to ask and how to ask them. The CLI keeps no prompt of its own; everything
-//! model-specific comes from the bundle. One forward pass answers every question about a
-//! message: its difficulty (capability tier) and its kind of work.
+//! questions to ask and how to ask them. The experimental data sensitivity question from the
+//! Space can join a message or exchange pass without changing the bundle's reference set.
 //!
 //! Bundles live under `<data dir>/models/reflex/<run>/`. Install one with `edgee reflex pull`
 //! or let `edgee reflex playground` install Reflex Code when no compatible bundle is available.
@@ -31,6 +30,7 @@ use qwen3::{Backbone, Config};
 use reflex_proxy::session::Labeller;
 #[cfg(unix)]
 use reflex_proxy::session::Session;
+use reflex_proxy::DATA_SENSITIVITY;
 pub use reflex_proxy::{Answer, Ask, Label};
 
 /// The `reflex.json` format this build reads.
@@ -70,7 +70,63 @@ pub struct Question {
     pub reads: Reads,
 }
 
+// Keep the wording and candidate order aligned with the Reflex Code Space's reflex.py.
+fn sensitivity_question(exchange: bool) -> Question {
+    Question {
+        name: DATA_SENSITIVITY.into(),
+        instructions: "Does this task involve confidential information that may require restricted processing?".into(),
+        values: vec!["standard".into(), "restricted".into()],
+        candidates: vec![
+            "Normal: routine software work, public information, synthetic examples, or ordinary internal code without confidential data.".into(),
+            "Restricted: involves credentials, private customer or medical records, financial data, confidential business information, trade secrets, or other sensitive material.".into(),
+        ],
+        reads: if exchange { Reads::Exchange } else { Reads::Message },
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SensitivitySource {
+    Native,
+    Space,
+}
+
 impl Manifest {
+    fn sensitivity_source(&self) -> Option<SensitivitySource> {
+        if let Some(q) = self.questions.iter().find(|q| q.name == DATA_SENSITIVITY) {
+            let compatible = self.capability.question != DATA_SENSITIVITY
+                && (q.values == ["standard", "restricted"]
+                    || q.values == ["restricted", "standard"]);
+            return compatible.then_some(SensitivitySource::Native);
+        }
+        (self.name.as_deref() == Some("reflex-code") && self.exchange.is_some())
+            .then_some(SensitivitySource::Space)
+    }
+
+    pub(crate) fn supports_sensitivity(&self) -> bool {
+        self.sensitivity_source().is_some()
+    }
+
+    // The UI expects a sensitivity result even on the first turn. A native exchange
+    // question uses the bundle's placeholders for missing history.
+    pub(crate) fn question_names(&self, include_exchange: bool, sensitivity: bool) -> Vec<String> {
+        self.questions
+            .iter()
+            .filter(|q| {
+                q.name != DATA_SENSITIVITY && (include_exchange || q.reads == Reads::Message)
+            })
+            .map(|q| q.name.clone())
+            .chain(
+                (sensitivity && self.supports_sensitivity()).then(|| DATA_SENSITIVITY.to_owned()),
+            )
+            .collect()
+    }
+
+    fn extra_sensitivity(&self, ask: &Ask) -> Option<Question> {
+        let requested = ask.questions?.iter().any(|name| name == DATA_SENSITIVITY);
+        (requested && self.sensitivity_source() == Some(SensitivitySource::Space))
+            .then(|| sensitivity_question(ask.has_exchange()))
+    }
+
     /// The model as people read it: `reflex-code 0.2.1`, or the run's name for a bundle
     /// exported before names and versions.
     pub fn display_name(&self) -> String {
@@ -455,11 +511,7 @@ impl Labeller for Bundle {
     }
 
     fn questions(&self) -> Vec<String> {
-        self.manifest
-            .questions
-            .iter()
-            .map(|q| q.name.clone())
-            .collect()
+        self.manifest.question_names(true, true)
     }
 
     fn label(&self, ask: &Ask) -> Result<Label> {
@@ -618,6 +670,7 @@ impl Bundle {
     /// share one pass, those on the exchange another.
     pub fn label(&self, ask: &Ask) -> Result<Label> {
         let started = Instant::now();
+        let extra = self.manifest.extra_sensitivity(ask);
         let asked: Vec<&Question> = match ask.questions {
             Some(names) => names
                 .iter()
@@ -625,6 +678,7 @@ impl Bundle {
                     self.manifest
                         .questions
                         .iter()
+                        .chain(extra.iter())
                         .find(|q| &q.name == name)
                         .with_context(|| {
                             format!("Reflex: {} was not trained on {name}", self.manifest.run)
@@ -802,6 +856,79 @@ mod tests {
                          "separator": "", "cut": "", "previous_chars": 1, "reply_chars": 1},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn sensitivity_joins_the_relevant_pass_only_when_requested() {
+        let mut m = manifest();
+        let names = ["capability".to_owned(), DATA_SENSITIVITY.to_owned()];
+        let mut ask = Ask {
+            questions: Some(&names),
+            ..Ask::default()
+        };
+        assert!(m.extra_sensitivity(&ask).is_none());
+        m.name = Some("reflex-code".into());
+        assert_eq!(
+            m.question_names(false, true),
+            ["capability", DATA_SENSITIVITY]
+        );
+        assert_eq!(m.question_names(false, false), ["capability"]);
+        let message = m.extra_sensitivity(&ask).unwrap();
+        assert_eq!(message.reads, Reads::Message);
+        assert_eq!(message.values, ["standard", "restricted"]);
+        assert_eq!(message.candidates.len(), 2);
+
+        ask.previous = Some("Check the staff payroll CSV.");
+        assert_eq!(m.extra_sensitivity(&ask).unwrap().reads, Reads::Exchange);
+        ask.previous = None;
+        ask.reply = Some("I checked the totals.");
+        assert_eq!(m.extra_sensitivity(&ask).unwrap().reads, Reads::Exchange);
+        ask.questions = Some(&names[..1]);
+        assert!(m.extra_sensitivity(&ask).is_none());
+        assert!(m.extra_sensitivity(&Ask::default()).is_none());
+    }
+
+    #[test]
+    fn native_sensitivity_is_requested_once_and_opt_out_keeps_the_manifest_intact() {
+        for exchange in [false, true] {
+            let mut m = manifest();
+            let mut native = sensitivity_question(exchange);
+            if exchange {
+                native.values.reverse();
+                native.candidates.reverse();
+            }
+            m.questions.push(native);
+            m.validate().unwrap();
+            assert!(m.supports_sensitivity());
+            m.name = Some("reflex-code".into());
+            for context in [false, true] {
+                let names = m.question_names(context, true);
+                assert_eq!(names.iter().filter(|n| *n == DATA_SENSITIVITY).count(), 1);
+                let ask = Ask {
+                    questions: Some(&names),
+                    previous: context.then_some("Payroll"),
+                    ..Ask::default()
+                };
+                assert!(m.extra_sensitivity(&ask).is_none());
+                let disabled = m.question_names(context, false);
+                assert!(!disabled.iter().any(|n| n == DATA_SENSITIVITY));
+                assert_eq!(disabled.iter().any(|n| n == "reaction_context"), context);
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_native_sensitivity_is_never_replaced_or_advertised() {
+        let mut m = manifest();
+        m.name = Some("reflex-code".into());
+        let mut native = sensitivity_question(false);
+        native.values = vec!["public".into(), "private".into()];
+        m.questions.push(native);
+        assert!(!m.supports_sensitivity());
+        assert_eq!(
+            m.question_names(true, true),
+            ["capability", "reaction_context"]
+        );
     }
 
     #[test]
