@@ -94,7 +94,7 @@ struct Breakdown {
 /// All amounts nano-USD.
 #[derive(Serialize, Debug, PartialEq)]
 struct Savings {
-    /// Tool result trimming + tool surface reduction + output brevity.
+    /// Tool result trimming + MCP tool definitions (past usage) + output brevity.
     compression: u64,
     /// Signed routing estimate; `None` when no request carried a priced estimate.
     routing: Option<i64>,

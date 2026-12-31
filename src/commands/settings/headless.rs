@@ -228,7 +228,6 @@ fn states(
 fn resolved_value(t: Technique, resolved: &Compression) -> bool {
     match t {
         Technique::ToolResultTrimming => resolved.tool_result_trimming,
-        Technique::ToolSurfaceReduction => resolved.tool_surface_reduction,
         Technique::OutputBrevity => resolved.output_brevity,
     }
 }
@@ -302,15 +301,15 @@ mod tests {
 
     #[test]
     fn plan_update_keeps_unnamed_nulls_and_values() {
-        let raw = KeyCompression {
-            tool_result_trimming: None,
-            tool_surface_reduction: Some(true),
-            output_brevity: None,
-        };
-        let next = plan_update(raw, &[set(Technique::OutputBrevity, true)]).unwrap();
-        assert_eq!(next.tool_result_trimming, None);
-        assert_eq!(next.tool_surface_reduction, Some(true));
-        assert_eq!(next.output_brevity, Some(true));
+        for unnamed in [None, Some(true)] {
+            let raw = KeyCompression {
+                tool_result_trimming: unnamed,
+                output_brevity: None,
+            };
+            let next = plan_update(raw, &[set(Technique::OutputBrevity, true)]).unwrap();
+            assert_eq!(next.tool_result_trimming, unnamed);
+            assert_eq!(next.output_brevity, Some(true));
+        }
     }
 
     #[test]
@@ -330,13 +329,11 @@ mod tests {
     fn states_report_resolved_value_and_inheritance_separately() {
         let raw = KeyCompression {
             tool_result_trimming: None,
-            tool_surface_reduction: Some(false),
-            output_brevity: Some(true),
+            output_brevity: Some(false),
         };
-        // The org forces tool-surface-reduction on over the key's own `false`.
+        // The org forces output-brevity on over the key's own `false`.
         let resolved = Compression {
             tool_result_trimming: false,
-            tool_surface_reduction: true,
             output_brevity: true,
         };
         let s = states(&raw, &resolved);
@@ -345,13 +342,6 @@ mod tests {
             TechniqueState {
                 enabled: false,
                 inherited: true
-            }
-        );
-        assert_eq!(
-            s["tool-surface-reduction"],
-            TechniqueState {
-                enabled: true,
-                inherited: false
             }
         );
         assert_eq!(
@@ -408,8 +398,9 @@ mod tests {
             v["techniques"]["output-brevity"],
             serde_json::json!({"enabled": false, "inherited": true})
         );
-        for name in ["tool-result-trimming", "tool-surface-reduction"] {
-            assert!(v["techniques"].get(name).is_some(), "missing `{name}`");
-        }
+        assert!(
+            v["techniques"].get("tool-result-trimming").is_some(),
+            "missing `tool-result-trimming`"
+        );
     }
 }

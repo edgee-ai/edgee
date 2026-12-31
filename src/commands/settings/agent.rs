@@ -29,9 +29,7 @@ pub async fn configure(provider: &str, first_run: bool) -> Result<()> {
     let key = login::fetch_provider_key(provider).await?;
     let current = key.compression.unwrap_or_default();
 
-    // Pre-check tool surface reduction only for newly created Claude Code / Codex keys.
-    let tsr_default_on = first_run && matches!(provider, "claude" | "codex");
-    let settings = match run_settings_wizard(label, &current, first_run, tsr_default_on)? {
+    let settings = match run_settings_wizard(label, &current, first_run)? {
         Some(settings) => settings,
         None => {
             println!();
@@ -61,14 +59,10 @@ fn brackets_theme() -> ColorfulTheme {
 
 /// Renders the settings editor pre-filled from the key's current state.
 /// Returns the chosen settings, or `None` if the user aborts.
-///
-/// `tsr_default_on` pre-checks tool surface reduction for a freshly created
-/// Claude Code / Codex key.
 fn run_settings_wizard(
     agent: &str,
     current: &Compression,
     first_run: bool,
-    tsr_default_on: bool,
 ) -> Result<Option<KeySettings>> {
     let theme = brackets_theme();
 
@@ -99,16 +93,10 @@ fn run_settings_wizard(
     }
 
     // --- Compression techniques ---
-    let comp_options: [(&str, bool); 3] = [
+    let comp_options: [(&str, bool); 2] = [
         (
             "Tool results compression — trims verbose tool outputs",
             current.tool_result_trimming,
-        ),
-        (
-            "Tool surface reduction — shrinks tool/MCP definitions sent to the model",
-            // Pre-checked for a fresh Claude Code / Codex key; preserve the saved
-            // choice when reconfiguring.
-            tsr_default_on || current.tool_surface_reduction,
         ),
         (
             "Output brevity — nudges the model toward more concise responses",
@@ -131,8 +119,7 @@ fn run_settings_wizard(
 
     let compression = Compression {
         tool_result_trimming: comp_selected.contains(&0),
-        tool_surface_reduction: comp_selected.contains(&1),
-        output_brevity: comp_selected.contains(&2),
+        output_brevity: comp_selected.contains(&1),
     };
 
     Ok(Some(KeySettings {
@@ -151,10 +138,6 @@ fn print_summary(agent: &str, settings: &KeySettings) {
     println!(
         "      tool results compression   {}",
         on(settings.compression.tool_result_trimming.unwrap_or(false))
-    );
-    println!(
-        "      tool surface reduction      {}",
-        on(settings.compression.tool_surface_reduction.unwrap_or(false))
     );
     println!(
         "      output brevity              {}",

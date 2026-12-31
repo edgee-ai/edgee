@@ -80,6 +80,7 @@ connection = "api"
         stdout.contains("ANTHROPIC_BASE_URL=https://gateway.example.org"),
         "{stdout}"
     );
+    assert!(stdout.contains("ENABLE_TOOL_SEARCH=true"), "{stdout}");
     assert!(!stdout.contains("EDGEE_REFLEX_SOCKET"), "{stdout}");
     assert!(!stdout.contains("EDGEE_ANNOTATE=1"), "{stdout}");
     assert!(!stdout.contains("x-edgee-annotate: 1"), "{stdout}");

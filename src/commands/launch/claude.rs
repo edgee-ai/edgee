@@ -156,15 +156,10 @@ pub async fn run(opts: Options, reroute: &super::reroute::Reroute) -> Result<()>
         crate::config::console_api_base_url(),
     );
 
-    // Force-enable Claude Code's client-side "MCP Tool Search" when the key has
-    // tool_surface_reduction enabled, unless the user has explicitly set it
-    // themselves. Reuses the compression settings already fetched by
-    // `ensure_valid_provider_key` above instead of a second `get_key_by_id` call.
-    let tool_surface_reduction_enabled = key_status
-        .compression
-        .map(|c| c.tool_surface_reduction)
-        .unwrap_or(false);
-    if tool_surface_reduction_enabled && std::env::var_os("ENABLE_TOOL_SEARCH").is_none() {
+    // Claude Code before 2.1.304 turns its MCP tool search off behind a non-Anthropic
+    // `ANTHROPIC_BASE_URL` and sends every MCP tool definition on every request. A value the
+    // user set wins.
+    if std::env::var_os("ENABLE_TOOL_SEARCH").is_none() {
         cmd.env("ENABLE_TOOL_SEARCH", "true");
     }
 

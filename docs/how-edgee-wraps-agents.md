@@ -117,7 +117,8 @@ ANTHROPIC_BASE_URL      = https://<gateway>
 ANTHROPIC_CUSTOM_HEADERS= x-edgee-api-key: …
                           x-edgee-session-id: …
                           x-edgee-repo: …            (when in a git repo)
-ENABLE_TOOL_SEARCH      = true                        (only when tool-surface reduction is on)
+ENABLE_TOOL_SEARCH      = true                        (unless already set: Claude Code before 2.1.304 turns
+                                                       MCP tool search off behind a custom base URL)
 _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL = 1          (plan connection, unless already set: Claude Code
                                                        keeps its model catalog and current /model rows)
 ```

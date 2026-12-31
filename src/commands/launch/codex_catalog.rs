@@ -6,7 +6,8 @@
 //! Kimi, GLM…) never reach the picker and run on fallback metadata. The gateway serves
 //! a Codex-shaped catalog on `/v1/models?catalog=edgee&client_version=…`: the org's
 //! Edgee models, behind OpenAI's own entries when the caller forwards a ChatGPT
-//! credential.
+//! credential. The catalog is also what turns on Codex's tool search for Edgee-served
+//! models, through each entry's `supports_search_tool`.
 //!
 //! How Codex gets it depends on its sign-in, read from `codex login status`:
 //!

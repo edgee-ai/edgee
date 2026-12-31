@@ -400,13 +400,9 @@ pub(crate) fn key_is_expired(expires_at: time::OffsetDateTime) -> bool {
 }
 
 /// Result of [`ensure_valid_provider_key`]: whether the key was (re)created this
-/// call, plus the compression settings already fetched while validating it.
-/// Exposing `compression` here lets callers that need it (e.g. checking
-/// `tool_surface_reduction` before launching an agent) reuse the same
-/// `get_key_by_id` response instead of issuing a second, identical request.
+/// call.
 pub struct ProviderKeyStatus {
     pub created: bool,
-    pub compression: Option<crate::api::Compression>,
 }
 
 /// Ensures the active profile holds an API key that still exists server-side
@@ -416,10 +412,7 @@ pub struct ProviderKeyStatus {
 /// Returns [`ProviderKeyStatus`]: `created` is `true` when a fresh key was
 /// minted this launch — either because the cache was empty (first run for
 /// this agent) or because the cached key is gone or expired — so callers can
-/// (re-)run first-run onboarding. `compression` carries the key's current
-/// server-side compression settings whenever they were fetched as part of
-/// this call (`None` when the key was validated purely from cache, or the
-/// server was unreachable). A cached key is validated by id; only a
+/// (re-)run first-run onboarding. A cached key is validated by id; only a
 /// definitive not-found or expiry triggers re-provisioning. Transient errors
 /// keep the existing key so a network blip never wipes a valid setup.
 ///
@@ -432,7 +425,7 @@ pub struct ProviderKeyStatus {
 /// [`expired_login_action`]).
 pub async fn ensure_valid_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
     if preview::enabled() {
-        return preview_provider_key(provider).await;
+        return preview_provider_key(provider);
     }
     let err = match check_provider_key(provider).await {
         Err(err) if crate::api::is_auth_expired(&err) => err,
@@ -462,10 +455,7 @@ pub async fn ensure_valid_provider_key(provider: &str) -> Result<ProviderKeyStat
                  `edgee auth login`.",
                 style("warning:").yellow().bold()
             );
-            Ok(ProviderKeyStatus {
-                created: false,
-                compression: None,
-            })
+            Ok(ProviderKeyStatus { created: false })
         }
         ExpiredLoginAction::Fail => Err(err),
     }
@@ -547,7 +537,6 @@ async fn check_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
         let key_item = fetch_provider_key(provider).await?;
         return Ok(ProviderKeyStatus {
             created: key_item.created,
-            compression: key_item.compression,
         });
     }
 
@@ -558,10 +547,7 @@ async fn check_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
         creds.org_id.as_deref().filter(|o| !o.is_empty()),
         cached_key_id.as_deref(),
     ) else {
-        return Ok(ProviderKeyStatus {
-            created: false,
-            compression: None,
-        });
+        return Ok(ProviderKeyStatus { created: false });
     };
 
     let client = crate::api::ApiClient::new(token)?;
@@ -572,7 +558,6 @@ async fn check_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
             let key_item = fetch_provider_key(provider).await?;
             Ok(ProviderKeyStatus {
                 created: key_item.created,
-                compression: key_item.compression,
             })
         }
         // Key still exists but has expired → same re-provisioning path as deletion.
@@ -580,22 +565,14 @@ async fn check_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
             let key_item = fetch_provider_key(provider).await?;
             Ok(ProviderKeyStatus {
                 created: key_item.created,
-                compression: key_item.compression,
             })
         }
-        // Key still exists and is valid → keep the cached key, surface its
-        // current compression settings from this same request.
-        Ok(Some(key_item)) => Ok(ProviderKeyStatus {
-            created: false,
-            compression: key_item.compression,
-        }),
+        // Key still exists and is valid → keep the cached key.
+        Ok(Some(_)) => Ok(ProviderKeyStatus { created: false }),
         // Login rejected → the caller decides how to recover.
         Err(err) if crate::api::is_auth_expired(&err) => Err(err),
-        // Server was unreachable → keep the cached key; compression unknown.
-        Err(_) => Ok(ProviderKeyStatus {
-            created: false,
-            compression: None,
-        }),
+        // Server was unreachable → keep the cached key.
+        Err(_) => Ok(ProviderKeyStatus { created: false }),
     }
 }
 
@@ -604,7 +581,7 @@ async fn check_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
 /// Ensures the key exists and persists it into the active profile as a side effect.
 /// Read-only stand-in for [`ensure_valid_provider_key`] under
 /// `edgee print-config`: uses the cached key as is, never mints one.
-async fn preview_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
+fn preview_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
     coding_assistant_name(provider)?;
     let creds = crate::config::read()?;
     if !creds.provider_configured(provider) {
@@ -613,23 +590,7 @@ async fn preview_provider_key(provider: &str) -> Result<ProviderKeyStatus> {
             agent_label(provider)
         );
     }
-    let compression = match (
-        creds.user_token.as_deref().filter(|t| !t.is_empty()),
-        creds.org_id.as_deref().filter(|o| !o.is_empty()),
-        creds.provider(provider).and_then(|p| p.api_key_id.as_deref()),
-    ) {
-        (Some(token), Some(org_id), Some(key_id)) => crate::api::ApiClient::new(token)?
-            .get_key_by_id(org_id, key_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|key| key.compression),
-        _ => None,
-    };
-    Ok(ProviderKeyStatus {
-        created: false,
-        compression,
-    })
+    Ok(ProviderKeyStatus { created: false })
 }
 
 pub async fn fetch_provider_key(provider: &str) -> Result<crate::api::ApiKeyItem> {
