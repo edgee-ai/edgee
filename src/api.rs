@@ -301,7 +301,7 @@ pub struct ApiKeyItem {
 }
 
 /// Compression techniques to apply to a coding-agent key. Each flag maps to a
-/// composable technique on the gateway; the wizard sets all three explicitly so
+/// composable technique on the gateway; the wizard sets both explicitly so
 /// the user's choice fully determines the key configuration.
 ///
 /// The server models these as nullable bools ("inherit from org/group scope"
@@ -311,8 +311,6 @@ pub struct ApiKeyItem {
 pub struct Compression {
     #[serde(default, deserialize_with = "de_bool_lenient")]
     pub tool_result_trimming: bool,
-    #[serde(default, deserialize_with = "de_bool_lenient")]
-    pub tool_surface_reduction: bool,
     #[serde(default, deserialize_with = "de_bool_lenient")]
     pub output_brevity: bool,
 }
@@ -558,7 +556,6 @@ impl GatewayModel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct KeyCompression {
     pub tool_result_trimming: Option<bool>,
-    pub tool_surface_reduction: Option<bool>,
     pub output_brevity: Option<bool>,
 }
 
@@ -566,7 +563,6 @@ impl From<Compression> for KeyCompression {
     fn from(c: Compression) -> Self {
         Self {
             tool_result_trimming: Some(c.tool_result_trimming),
-            tool_surface_reduction: Some(c.tool_surface_reduction),
             output_brevity: Some(c.output_brevity),
         }
     }
@@ -812,9 +808,9 @@ pub struct SessionStats {
     pub total_brevity_requests: u64,
     #[serde(default)]
     pub total_brevity_rate: f64,
-    /// Tool surface reduction (MCP tool catalog consolidated into a single virtual
-    /// search tool): tools-block token size before/after. Absent on session logs
-    /// stored before this field was added, hence the lenient default.
+    /// Savings from MCP tool definitions the gateway collapsed on past sessions:
+    /// tools-block token size before/after. Zero or absent on sessions without
+    /// any, hence the lenient default.
     #[serde(default)]
     pub total_mcp_surface_tokens_before: u64,
     #[serde(default)]
@@ -2057,7 +2053,6 @@ mod tests {
         let settings = KeySettings {
             compression: Compression {
                 tool_result_trimming: true,
-                tool_surface_reduction: false,
                 output_brevity: true,
             }
             .into(),
@@ -2068,7 +2063,6 @@ mod tests {
             serde_json::json!({
                 "compression": {
                     "tool_result_trimming": true,
-                    "tool_surface_reduction": false,
                     "output_brevity": true
                 }
             })
@@ -2080,7 +2074,6 @@ mod tests {
         let settings = KeySettings {
             compression: KeyCompression {
                 tool_result_trimming: None,
-                tool_surface_reduction: Some(false),
                 output_brevity: Some(true),
             },
         };
@@ -2089,7 +2082,6 @@ mod tests {
             serde_json::json!({
                 "compression": {
                     "tool_result_trimming": null,
-                    "tool_surface_reduction": false,
                     "output_brevity": true
                 }
             })
@@ -2101,13 +2093,12 @@ mod tests {
         let item: KeyListItem = serde_json::from_str(
             r#"{"id":"k1","user_id":"u1","coding_assistant":"claude_code","active":true,
                 "expires_at":"0001-01-01T00:00:00Z",
-                "compression":{"tool_result_trimming":null,"tool_surface_reduction":true}}"#,
+                "compression":{"tool_result_trimming":null,"output_brevity":true}}"#,
         )
         .unwrap();
         let c = item.compression.unwrap();
         assert_eq!(c.tool_result_trimming, None);
-        assert_eq!(c.tool_surface_reduction, Some(true));
-        assert_eq!(c.output_brevity, None);
+        assert_eq!(c.output_brevity, Some(true));
     }
 
     #[test]

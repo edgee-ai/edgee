@@ -42,21 +42,18 @@ const PROVIDERS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Technique {
     ToolResultTrimming,
-    ToolSurfaceReduction,
     OutputBrevity,
 }
 
 impl Technique {
-    pub const ALL: [Technique; 3] = [
+    pub const ALL: [Technique; 2] = [
         Technique::ToolResultTrimming,
-        Technique::ToolSurfaceReduction,
         Technique::OutputBrevity,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Technique::ToolResultTrimming => "tool-result-trimming",
-            Technique::ToolSurfaceReduction => "tool-surface-reduction",
             Technique::OutputBrevity => "output-brevity",
         }
     }
@@ -68,7 +65,6 @@ impl Technique {
     pub fn get(self, c: &KeyCompression) -> Option<bool> {
         match self {
             Technique::ToolResultTrimming => c.tool_result_trimming,
-            Technique::ToolSurfaceReduction => c.tool_surface_reduction,
             Technique::OutputBrevity => c.output_brevity,
         }
     }
@@ -76,7 +72,6 @@ impl Technique {
     pub fn set(self, c: &mut KeyCompression, enabled: bool) {
         let slot = match self {
             Technique::ToolResultTrimming => &mut c.tool_result_trimming,
-            Technique::ToolSurfaceReduction => &mut c.tool_surface_reduction,
             Technique::OutputBrevity => &mut c.output_brevity,
         };
         *slot = Some(enabled);
@@ -124,8 +119,7 @@ pub struct Options {
 
     /// Turn a technique on or off without the wizard, e.g.
     /// `--set output-brevity=on`. Repeatable; techniques not named keep their
-    /// current value. Techniques: tool-result-trimming, tool-surface-reduction,
-    /// output-brevity.
+    /// current value. Techniques: tool-result-trimming, output-brevity.
     #[arg(long = "set", value_name = "TECHNIQUE=on|off", value_parser = parse_set)]
     set: Vec<SetArg>,
 }
@@ -268,9 +262,8 @@ mod tests {
     #[test]
     fn technique_set_touches_only_its_own_field() {
         let mut c = KeyCompression::default();
-        Technique::ToolSurfaceReduction.set(&mut c, false);
-        assert_eq!(c.tool_surface_reduction, Some(false));
-        assert_eq!(c.tool_result_trimming, None);
+        Technique::ToolResultTrimming.set(&mut c, false);
+        assert_eq!(c.tool_result_trimming, Some(false));
         assert_eq!(c.output_brevity, None);
     }
 
