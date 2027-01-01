@@ -3,7 +3,7 @@
 //! (Messages, Chat Completions, Responses, Gemini: [`Api`]) to Reflex ([`Session::observe`]),
 //! which labels the turns the developer starts. A request that starts a turn waits for its label, at most
 //! [`LABEL_BUDGET`], and carries it to the gateway in `x-edgee-reflex`
-//! (`tier=…;confidence=…;task=…;reaction=…;sensitivity=…;run=…`). Late labels are omitted.
+//! (`tier=…;confidence=…;score=…;task=…;reaction=…;sensitivity=…;run=…`). Late labels are omitted.
 //! Only that one request of a turn waits: the tool loop's do not.
 //!
 //! It listens on 127.0.0.1 only. The agent sends the gateway's headers (the Edgee key among
@@ -212,7 +212,10 @@ fn reflex_header(label: &Label) -> Option<HeaderValue> {
         _ => None,
     };
     let Some(Answer::Capability {
-        tier, confidence, ..
+        score,
+        tier,
+        confidence,
+        ..
     }) = label.answers.get("capability")
     else {
         return None;
@@ -220,6 +223,8 @@ fn reflex_header(label: &Label) -> Option<HeaderValue> {
     let mut fields = vec![
         format!("tier={}", clean(tier)),
         format!("confidence={:.2}", confidence.clamp(0.0, 1.0)),
+        // Reflex rounds to four decimals; fewer could move the score across its tier's limit.
+        format!("score={:.4}", score.clamp(0.0, 1.0)),
     ];
     fields.extend(choice("task_type").map(|task| format!("task={task}")));
     fields.extend(choice("reaction_context").map(|reaction| format!("reaction={reaction}")));
@@ -388,7 +393,7 @@ mod tests {
         answers.insert(
             "capability".to_string(),
             Answer::Capability {
-                score: 0.4,
+                score: 0.5004,
                 tier: "high".into(),
                 confidence: 0.834,
                 probabilities: vec![],
@@ -410,7 +415,7 @@ mod tests {
         };
         assert_eq!(
             reflex_header(&label).unwrap(),
-            "tier=high;confidence=0.83;task=backend;run=reflex-lite2026x"
+            "tier=high;confidence=0.83;score=0.5004;task=backend;run=reflex-lite2026x"
         );
         for choice in ["standard", "restricted", "restricted;", "other"] {
             label.answers.insert(
@@ -428,7 +433,7 @@ mod tests {
             };
             assert_eq!(
                 reflex_header(&label).unwrap().to_str().unwrap(),
-                format!("tier=high;confidence=0.83;task=backend{field};run=reflex-lite2026x")
+                format!("tier=high;confidence=0.83;score=0.5004;task=backend{field};run=reflex-lite2026x")
             );
         }
         let mut no_tier = label;
@@ -609,7 +614,7 @@ mod tests {
         assert_eq!(seen[1]["annotate"], "1");
         assert_eq!(
             seen[0]["reflex"],
-            "tier=low;confidence=0.75;task=frontend;reaction=correction;run=simulated"
+            "tier=low;confidence=0.75;score=0.0500;task=frontend;reaction=correction;run=simulated"
         );
         assert_eq!(seen[1]["reflex"], Value::Null);
     }
